@@ -27,13 +27,17 @@ class PublicSkillSmokeTests(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertIn("name: source-value-charts", m.group(1))
         for rel in (
+            "GITHUB_URL.txt",
             "scripts/probe_env.py",
             "scripts/extract_source.py",
             "scripts/chart_primitives.py",
             "scripts/svg_edit_guard.py",
             "scripts/verify_figure.py",
+            "scripts/provenance_reconciler.py",
             "references/journal_styles.json",
             "references/method.md",
+            "examples/synthetic_minimal_example.md",
+            "examples/synthetic_table.json",
         ):
             self.assertTrue((SKILL_ROOT / rel).is_file(), f"Missing {rel}")
             self.assertIn(rel, raw)

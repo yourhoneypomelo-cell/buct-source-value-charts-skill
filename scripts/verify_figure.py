@@ -1,859 +1,647 @@
 #!/usr/bin/env python3
-"""Step 4-6: Hardened 6-gate Tier-A/Tier-B QA verifier & result.json assembler (v1.5)."""
+"""Step 4-6: Hardened 6-gate Tier-A/Tier-B QA verifier & result.json assembler (v2.0)."""
 from __future__ import annotations
 
 import sys
 
 sys.dont_write_bytecode = True
 
-import argparse
-import ast
-import json
-import re
-import shutil
-import subprocess
+import argparse, ast, json, re, shutil, subprocess
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+  sys.path.insert(0, str(SCRIPTS_DIR))
 
-import chart_primitives as cp  # noqa: E402
-import probe_env  # noqa: E402
-from probe_env import ensure_utf8_stdio, parse_style_dict, safe_print_json, sha256_file  # noqa: E402
+import chart_primitives as cp
+import probe_env as pe
+from probe_env import ensure_utf8_stdio, parse_style_dict, sha256_file
 
 ensure_utf8_stdio()
 
-NOISE_LAYER_RE = re.compile(
-    r"^(?:figure_1|patch_\d+|line2d_\d+|LineCollection_\d+|xtick_\d+|ytick_\d+|"
-    r"text_\d+|matplotlib\.axis_\d+|AnnotationBbox_\d+|rich_text_\d+)$"
-)
+NOISE_LAYER_RE = cp.NOISE_LAYER_RE
 HOST_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[/\\](?![/\\])|/tmp/|/var/folders/|/Users/|/home/|AppData[/\\]Local[/\\]Temp|Docker[/\\]temp)",
-    re.IGNORECASE,
+  r"(?:(?<![A-Za-z0-9_])[A-Za-z]:(?:\\(?![/\\])|/(?:(?:Users|Windows|Program\s*Files|Temp|AppData|work|data|home)\b|[A-Za-z0-9_.\-\u4e00-\u9fff]{2,}(?:[/\\]|\.[A-Za-z0-9]{1,5}\b)))"
+  r"|(?<![A-Za-z0-9_])/(?:tmp|var/folders|Users|home|root)/|AppData[/\\]Local[/\\]Temp|Docker[/\\]temp)",
+  re.I,
 )
+_HOST_TOK_RE = re.compile(rf"(?:{HOST_PATH_RE.pattern})[^\s'\",}}\]]*", re.I)
+_RAW_TEX_RE = re.compile(r"\\math(?:default|regular|rm|it|bf)\{|\$[^$\n]*(?:\\[A-Za-z]+|[\^_]\{?[A-Za-z0-9+\-]+\}?|[A-Za-z]\s*[=<>])[^$\n]*\$")
+_SHORT_LBL_RE = re.compile(r"^(?:[0-9.*+−\-±%n=<>p\s/]+|NA|N/A|NR|ND|ns|SD[:\s]*NR|r\s*=\s*[\d.\-]+|\d+(?:\.\d+)?\s*[μu]M)$", re.I)
+_SWATCH_TAGS = {"rect", "path", "line", "use", "circle", "polygon"}
+_NONE = {"", "none", "transparent"}
+_WHITE = {"#fff", "#ffffff", "white", "rgb(255,255,255)"}
+_LIGHT = _NONE | {"#cccccc", "#d1d5db", "#e5e7eb"}
+_PPE_MSG = "Auxiliary input file(s) failed parsing (partial_parse_error); primary source(s) verified."
 STRICT_NONEMPTY_KEYS = {"editable_source", "exported_files", "deliverables", "sources", "verification", "export_checks"}
 TERMINAL_STOP_CUE = "QA_GREEN_INSPECT_ONCE_AND_STOP"
+_as_str_list = lambda v: ([v] if v else []) if isinstance(v, str) else list(v or [])
+_isf = lambda p: bool(p and p.is_file())
+_res = lambda **kw: dict(**kw, defects=[], warnings=[])
+_csv = lambda s: [x.strip() for x in (s or "").split(",") if x.strip()]
+_jdump = lambda p, o: p.write_text(json.dumps(o, ensure_ascii=False, indent=2) + "\n", "utf-8")
 
+def _pr():
+  try:
+    import provenance_reconciler as m
+    return m
+  except ImportError:
+    return None
 
-def _auto_pick_list(output_dir: Path, required_files: list[str], suffix: str, explicit_csv: str = "") -> list[Path]:
-    if explicit_csv.strip():
-        return [Path(s) if Path(s).is_absolute() else (output_dir / s) for s in (x.strip() for x in explicit_csv.split(",")) if s]
-    req = [output_dir / rel for rel in required_files if rel.lower().endswith(suffix)]
-    if req:
-        return req
-    found = sorted(output_dir.glob(f"*{suffix}"))
-    return found[:1] if found else []
+def _rel(p, base):
+  try: return p.resolve().relative_to(base.resolve()).as_posix()
+  except ValueError: return p.name
 
+def _jload(p, default=None, enc="utf-8"):
+  if _isf(p):
+    try:
+      d = json.loads(p.read_text(enc))
+      return d if (default is None or isinstance(d, type(default))) else default
+    except Exception:
+      pass
+  return {} if default is None else default
 
-def _strip_host_paths(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        return {k: _strip_host_paths(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_strip_host_paths(v) for v in obj]
-    if isinstance(obj, str) and HOST_PATH_RE.search(obj) and not obj.startswith(("/input/", "/app/work/", "/app/output/", "/skills/")):
-        if " " not in obj.strip() and not obj.startswith(("http://", "https://")):
-            return Path(obj.replace("\\", "/")).name
-        return re.sub(r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[/\\]|/tmp/|/var/folders/|/Users/|/home/)[^\s'\",}\]]+", lambda m: Path(m.group(0).replace("\\", "/")).name, obj)
-    return obj
+def _pick_list(out, req, sfx, exp=""):
+  if exp.strip():
+    return [Path(s) if Path(s).is_absolute() else (out / s) for s in _csv(exp)]
+  return [out / rel for rel in req if rel.lower().endswith(sfx)] or sorted(out.glob(f"*{sfx}"))[:1]
 
+def _pick_json(out, req, exp, kw, fb):
+  if exp:
+    p = Path(exp)
+    return p if (p.is_absolute() or p.exists()) else (out / p)
+  for rel in req:
+    if kw in rel.lower() and rel.lower().endswith(".json") and (out / rel).is_file():
+      return out / rel
+  return (out / fb) if (out / fb).is_file() else next(iter(sorted(out.glob(f"*{kw}*.json"))), None)
 
-def _count_numeric_leaves(obj: Any) -> int:
-    if isinstance(obj, bool):
-        return 0
-    if isinstance(obj, (int, float)):
-        return 1
-    if isinstance(obj, dict):
-        return sum(_count_numeric_leaves(v) for v in obj.values())
-    if isinstance(obj, list):
-        return sum(_count_numeric_leaves(v) for v in obj)
-    return 0
+def _strip_host_paths(obj):
+  if isinstance(obj, dict): return {k: _strip_host_paths(v) for k, v in obj.items()}
+  if isinstance(obj, list): return [_strip_host_paths(v) for v in obj]
+  if isinstance(obj, str) and HOST_PATH_RE.search(obj):
+    st = obj.strip()
+    if " " not in st and not st.startswith(("http://", "https://")) and HOST_PATH_RE.match(st):
+      return Path(st.replace("\\", "/")).name
+    return _HOST_TOK_RE.sub(lambda m: Path(m.group(0).replace("\\", "/")).name, obj)
+  return obj
 
+def _num_leaves(o):
+  if isinstance(o, bool): return 0
+  if isinstance(o, (int, float)): return 1
+  if isinstance(o, dict): return sum(_num_leaves(v) for v in o.values())
+  return sum(_num_leaves(v) for v in o) if isinstance(o, list) else 0
 
 def _is_node_italic(node: Any) -> bool:
-    """CSS-cascade italic check: child explicit `font-style` overrides ancestors (`RF1-01`)."""
-    cur = node
-    while cur is not None:
-        if isinstance(cur.tag, str):
-            st = parse_style_dict(cur.get("style") or "")
-            fs = (st.get("font-style") or cur.get("font-style") or "").lower()
-            if fs in ("italic", "oblique"):
-                return True
-            if fs == "normal":
-                return False
-            fsh = st.get("font", "").lower()
-            if fsh:
-                return ("italic" in fsh) or ("oblique" in fsh)
-        cur = cur.getparent()
-    return False
+  cur = node
+  while cur is not None:
+    if isinstance(cur.tag, str):
+      st = parse_style_dict(cur.get("style") or "")
+      fs = (st.get("font-style") or cur.get("font-style") or "").lower()
+      if fs in ("italic", "oblique"): return True
+      if fs == "normal": return False
+      if (fsh := st.get("font", "").lower()): return ("italic" in fsh) or ("oblique" in fsh)
+    cur = cur.getparent()
+  return False
 
+def _norm_geom(sh, tag):
+  if tag not in ("path", "polygon"): return ""
+  toks = re.findall(r"[A-Za-z]|[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", sh.get("d" if tag == "path" else "points") or "")
+  cmds, nums = "".join(t for t in toks if t[0].isalpha()), [float(t) for t in toks if not t[0].isalpha()]
+  if tag == "path" and (not cmds or any(c in "HhVvAa" for c in cmds) or len(nums) < 2):
+    return f"{cmds}:{len(nums)}" if cmds else ""
+  return "" if len(nums) < 2 else f"{cmds}:{tuple(round(nums[i] - (nums[1] if i % 2 else nums[0]), 1) for i in range(min(len(nums), 16)))}"
 
-# Gate 2: SVG DOM, Typography (leaf-<tspan>), Legend Diversity & Preservation
-def audit_svg_dom(svg_path: Path, require_text: list[str], forbid_text: list[str], require_italic: list[str], orig_svg_path: Path | None = None) -> dict[str, Any]:
-    from lxml import etree  # type: ignore
-
-    res: dict[str, Any] = {"exists": svg_path.is_file(), "valid_xml": False, "viewBox": None, "svg_sha256": None, "text_count": 0, "layer_count": 0, "total_svg_groups": 0, "layers": [], "raster_image_count": 0, "data_source_annotated_count": 0, "has_replacement_char": False, "svg_cjk_chars": [], "missing_required_texts": [], "found_forbidden_texts": [], "missing_italic_symbols": [], "defects": [], "warnings": []}
-    D = res["defects"]
-    if not svg_path.is_file() or svg_path.stat().st_size < 100:
-        D.append(f"SVG missing/empty: {svg_path.name}")
-        return res
-    res["svg_sha256"] = sha256_file(svg_path)
-    raw_text = svg_path.read_text(encoding="utf-8", errors="replace")
-    if "\ufffd" in raw_text:
-        res["has_replacement_char"] = True
-        D.append("SVG contains U+FFFD")
+# Gate 2: SVG DOM, Typography (leaf-<tspan>), Glyph/TeX Audit & Legend Diversity
+def audit_svg_dom(svg_path: Path, require_text: list[str], forbid_text: list[str], require_italic: list[str], orig_svg_path: Path | None = None, preserve_ids: list[str] | None = None) -> dict[str, Any]:
+  from lxml import etree
+  r = _res(exists=svg_path.is_file(), valid_xml=False, viewBox=None, svg_sha256=None, text_count=0, layer_count=0, total_svg_groups=0, layers=[], raster_image_count=0, data_source_annotated_count=0, has_replacement_char=False, svg_cjk_chars=[], missing_required_texts=[], found_forbidden_texts=[], missing_italic_symbols=[], raw_tex_texts=[], missing_glyphs=[])
+  D, W = r["defects"], r["warnings"]
+  if not _isf(svg_path) or svg_path.stat().st_size < 100: return D.append(f"SVG missing/empty: {svg_path.name}") or r
+  r["svg_sha256"] = sha256_file(svg_path)
+  raw = svg_path.read_text("utf-8", "replace")
+  if "\ufffd" in raw: r["has_replacement_char"] = True; D.append("SVG contains U+FFFD")
+  pk = dict(huge_tree=True, resolve_entities=False)
+  try: root, r["valid_xml"] = etree.fromstring(raw.encode("utf-8"), parser=etree.XMLParser(remove_blank_text=False, recover=False, **pk)), True
+  except Exception as exc: return D.append(f"SVG XML parse failed: {exc}") or r
+  xp = lambda n, t: n.xpath(f".//*[local-name()='{t}']")
+  r["viewBox"] = root.get("viewBox")
+  if not r["viewBox"]: D.append("SVG missing viewBox")
+  layers = [g.get("id") for g in root.xpath(".//*[local-name()='g' and @id]") if isinstance(g.tag, str) and g.get("id")]
+  r.update(total_svg_groups=len(layers), layers=[ly for ly in layers if not NOISE_LAYER_RE.match(ly)][:40], layer_count=len(layers))
+  if len(layers) < 2: D.append(f"SVG layers={len(layers)} < 2")
+  imgs, o_imgs = xp(root, "image"), 0
+  r["raster_image_count"] = len(imgs)
+  if _isf(orig_svg_path):
+    try: o_imgs = len(xp(etree.parse(str(orig_svg_path), etree.XMLParser(**pk)).getroot(), "image"))
+    except Exception: pass
+  if len(imgs) > o_imgs: D.append(f"SVG embeds {len(imgs) - o_imgs} new raster <image>(s)")
+  r["data_source_annotated_count"] = len(root.xpath(".//*[@data-source-file or @data-source-row or @data-value]"))
+  def _walk(nd):
+    it = _is_node_italic(nd)
+    if nd.text and (nd.text.strip() or "\n" not in nd.text): yield nd.text, it
+    for ch in nd:
+      if isinstance(ch.tag, str): yield from _walk(ch)
+      if ch.tail and (ch.tail.strip() or "\n" not in ch.tail): yield ch.tail, it
+  texts, runs, cjk = [], [], set()
+  for t in xp(root, "text"):
+    if not isinstance(t.tag, str) or not (txt := "".join(t.itertext()).strip()): continue
+    texts.append(txt); cjk.update(ch for ch in txt if "\u4e00" <= ch <= "\u9fff")
+    for it, grp in groupby(_walk(t), key=lambda x: x[1]):
+      if (s := "".join(x[0] for x in grp).strip()): runs.append((s, it))
+  r["text_count"], r["svg_cjk_chars"] = len(texts), sorted(cjk)[:120]
+  if len(texts) < 6: D.append(f"SVG has only {len(texts)} real <text> element(s) (<6)")
+  if (rt := [tx for tx in texts if _RAW_TEX_RE.search(tx)]): r["raw_tex_texts"] = rt[:8]; D.append(f"SVG raw TeX/mathdefault: {rt[:4]}")
+  joined = "\n".join(texts)
+  for k, src, fn, msg in (("missing_required_texts", require_text, lambda x: x not in joined, "SVG missing required text"), ("found_forbidden_texts", forbid_text, lambda x: x in joined, "SVG contains forbidden text"), ("missing_italic_symbols", require_italic, lambda x: not any((x in s and it) for s, it in runs), "Required italic lacks leaf styling")):
+    if (hits := [x for x in src if x and fn(x)]): r[k] = hits; D.append(f"{msg}: {hits}")
+  for lg in root.xpath(".//*[local-name()='g' and (@id='legend' or starts-with(@id, 'legend_'))]"):
+    if (n_ent := sum(1 for tn in xp(lg, "text") if isinstance(tn.tag, str) and "".join(tn.itertext()).strip())) < 2: continue
+    sigs = []
+    for sh in lg.iter():
+      if not isinstance(sh.tag, str) or (tag := sh.tag.rsplit("}", 1)[-1]) not in _SWATCH_TAGS: continue
+      st = parse_style_dict(sh.get("style") or "")
+      p, o = (lambda k: (st.get(k) or sh.get(k) or "").lower()), (lambda k: st.get(k) or sh.get(k) or "")
+      fill, stroke, sw, dash = (p(k) for k in ("fill", "stroke", "stroke-width", "stroke-dasharray"))
+      href, mk = sh.get("{http://www.w3.org/1999/xlink}href") or sh.get("href") or "", p("marker-mid") or p("marker-start") or p("marker-end")
+      if (fill in _WHITE and stroke in _LIGHT and not dash and not href) or (fill in _NONE and stroke in _NONE and not href): continue
+      sigs.append((tag, fill, stroke, sw, dash, o("fill-opacity") or st.get("opacity") or "", o("stroke-opacity"), href, mk, _norm_geom(sh, tag)))
+    u = len(set(sigs))
+    if len(sigs) >= 2 and u < min(n_ent, len(sigs)) and (u == 1 or len(sigs) == n_ent): D.append(f"Legend '{lg.get('id')}' duplicate swatch styles ({u}/{n_ent})")
+  if (prm := _pr()) and hasattr(prm, "audit_svg_font_glyphs"):
     try:
-        root = etree.fromstring(raw_text.encode("utf-8"), parser=etree.XMLParser(remove_blank_text=False, huge_tree=True, resolve_entities=False, recover=False))
-        res["valid_xml"] = True
-    except Exception as exc:
-        D.append(f"SVG XML parse failed: {exc}")
-        return res
-    res["viewBox"] = root.get("viewBox")
-    if not res["viewBox"]:
-        D.append("SVG missing viewBox")
-    all_layers = [g.get("id") for g in root.xpath(".//*[local-name()='g' and @id]") if isinstance(g.tag, str) and g.get("id")]
-    res.update({"total_svg_groups": len(all_layers), "layers": [ly for ly in all_layers if not NOISE_LAYER_RE.match(ly)][:40], "layer_count": len(all_layers)})
-    if len(all_layers) < 2:
-        D.append(f"SVG layers={len(all_layers)} < 2")
-    imgs = root.xpath(".//*[local-name()='image']")
-    res["raster_image_count"] = len(imgs)
-    orig_imgs = 0
-    if orig_svg_path and orig_svg_path.is_file():
-        try:
-            orig_imgs = len(etree.parse(str(orig_svg_path), etree.XMLParser(huge_tree=True, resolve_entities=False)).getroot().xpath(".//*[local-name()='image']"))
-        except Exception:
-            orig_imgs = 0
-    if len(imgs) > orig_imgs:
-        D.append(f"SVG embeds {len(imgs) - orig_imgs} new raster <image>(s)")
-    res["data_source_annotated_count"] = len(root.xpath(".//*[@data-source-file or @data-source-row or @data-value]"))
-    full_texts: list[str] = []
-    leaf_runs: list[tuple[str, bool]] = []
-    cjk_chars: set[str] = set()
-    for t in root.xpath(".//*[local-name()='text']"):
-        if not isinstance(t.tag, str):
-            continue
-        txt = "".join(t.itertext()).strip()
-        if not txt:
-            continue
-        full_texts.append(txt)
-        cjk_chars.update(ch for ch in txt if "\u4e00" <= ch <= "\u9fff")
-        tspans = [ts for ts in t.xpath(".//*[local-name()='tspan']") if isinstance(ts.tag, str)]
-        if tspans:
-            if t.text and t.text.strip():
-                leaf_runs.append((t.text.strip(), _is_node_italic(t)))
-            for ts in tspans:
-                stxt = "".join(ts.itertext()).strip()
-                if stxt:
-                    leaf_runs.append((stxt, _is_node_italic(ts)))
-                if ts.tail and ts.tail.strip():
-                    leaf_runs.append((ts.tail.strip(), _is_node_italic(t)))
-        else:
-            leaf_runs.append((txt, _is_node_italic(t)))
-
-    res["text_count"] = len(full_texts)
-    res["svg_cjk_chars"] = sorted(cjk_chars)[:120]
-    if len(full_texts) < 6:
-        res["defects"].append(f"SVG has only {len(full_texts)} real <text> element(s) (<6)")
-
-    joined = "\n".join(full_texts)
-    res["missing_required_texts"] = [r for r in require_text if r and r not in joined]
-    if res["missing_required_texts"]:
-        res["defects"].append(f"SVG missing required text tokens: {res['missing_required_texts']}")
-    res["found_forbidden_texts"] = [f for f in forbid_text if f and f in joined]
-    if res["found_forbidden_texts"]:
-        res["defects"].append(f"SVG contains forbidden text tokens: {res['found_forbidden_texts']}")
-    res["missing_italic_symbols"] = [s for s in require_italic if s and not any((s in rt and it) for rt, it in leaf_runs)]
-    if res["missing_italic_symbols"]:
-        res["defects"].append(f"Required italic symbols lack leaf italic styling: {res['missing_italic_symbols']}")
-
-    for lg in root.xpath(".//*[local-name()='g' and (@id='legend' or starts-with(@id, 'legend_'))]"):
-        n_entries = sum(1 for tn in lg.xpath(".//*[local-name()='text']") if isinstance(tn.tag, str) and "".join(tn.itertext()).strip())
-        if n_entries < 2:
-            continue
-        sigs: list[tuple[str, ...]] = []
-        for sh in lg.xpath(".//*[local-name()='rect' or local-name()='path' or local-name()='line' or local-name()='use']"):
-            if not isinstance(sh.tag, str):
-                continue
-            st = parse_style_dict(sh.get("style") or "")
-            fill = (st.get("fill") or sh.get("fill") or "").lower()
-            stroke = (st.get("stroke") or sh.get("stroke") or "").lower()
-            dash = (st.get("stroke-dasharray") or sh.get("stroke-dasharray") or "").lower()
-            fop = st.get("fill-opacity") or sh.get("fill-opacity") or st.get("opacity") or ""
-            sop = st.get("stroke-opacity") or sh.get("stroke-opacity") or ""
-            href = sh.get("{http://www.w3.org/1999/xlink}href") or sh.get("href") or ""
-            is_white = fill in ("#fff", "#ffffff", "white", "rgb(255,255,255)")
-            no_stroke = not stroke or stroke in ("none", "transparent", "#cccccc", "#d1d5db", "#e5e7eb")
-            if (is_white and no_stroke and not dash and not href) or ((not fill or fill in ("none", "transparent")) and (not stroke or stroke in ("none", "transparent")) and not href):
-                continue
-            sigs.append((fill, stroke, dash, fop, sop, href))
-        if len(sigs) >= 2 and len(set(sigs)) < min(n_entries, len(sigs)):
-            if len(set(sigs)) == 1 or len(sigs) == n_entries:
-                res["defects"].append(f"Legend '{lg.get('id')}' has duplicate swatch styles ({len(set(sigs))} unique for {n_entries} entries)")
-    return res
-
+      try: gr = prm.audit_svg_font_glyphs(svg_path, preserve_ids=preserve_ids) or {}
+      except TypeError: gr = prm.audit_svg_font_glyphs(svg_path) or {}
+      r["missing_glyphs"] = list(gr.get("missing_glyphs") or []); D.extend(gr.get("defects") or []); W.extend(gr.get("warnings") or [])
+    except Exception: pass
+  return r
 
 # Gate 3: 4-Tier PDF Compliance (fitz -> Poppler -> pypdf -> pdfplumber)
 def audit_pdf(pdf_path: Path | None, width_bounds_mm: tuple[float, float] | None = None, svg_cjk_chars: list[str] | None = None) -> dict[str, Any]:
-    res: dict[str, Any] = {"exists": bool(pdf_path and pdf_path.is_file()), "valid": False, "backend": "unavailable", "pages": 0, "width_mm": None, "height_mm": None, "fonts_count": 0, "extractable_chars": 0, "cjk_retention_ratio": None, "width_ok": True, "defects": [], "warnings": []}
-    D, W = res["defects"], res["warnings"]
-    if not pdf_path or not pdf_path.is_file() or pdf_path.stat().st_size < 200:
-        D.append(f"PDF missing/empty: {pdf_path.name if pdf_path else 'none'}")
-        return res
-    extracted_text = ""
+  r = _res(exists=_isf(pdf_path), valid=False, backend="unavailable", pages=0, width_mm=None, height_mm=None, fonts_count=0, extractable_chars=0, cjk_retention_ratio=None, width_ok=True)
+  D, W = r["defects"], r["warnings"]
+  if not _isf(pdf_path) or pdf_path.stat().st_size < 200:
+    D.append(f"PDF missing/empty: {pdf_path.name if pdf_path else 'none'}")
+    return r
+  mm, txt, sp = lambda x: round(float(x) * 25.4 / 72.0, 2), "", str(pdf_path)
+  def _ok(bk, pgs, w, h, fc, tx):
+    nonlocal txt
+    txt = (tx or "").strip()
+    r.update(backend=bk, pages=pgs, width_mm=mm(w), height_mm=mm(h), fonts_count=fc, extractable_chars=len(txt), valid=True)
+  def _run(cmd):
+    if not shutil.which(cmd[0]): return None
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+    return p.stdout if p.returncode == 0 else None
+  _pf = lambda: None if (o := _run(["pdffonts", sp])) is None else sum(1 for ln in o.splitlines()[2:] if (m := re.search(r"\s+(yes|no)\s+(?:yes|no)\s+(?:yes|no)\s+\d+\s+\d+\s*$", ln)) and m.group(1) == "yes")
+  try:
+    import fitz
+    with fitz.open(sp) as doc:
+      r.update(backend="fitz", pages=len(doc))
+      if len(doc):
+        pg, emb = doc[0], _pf()
+        _ok("fitz", len(doc), pg.rect.width, pg.rect.height, emb if emb is not None else sum(1 for f in pg.get_fonts(full=True) if len(f) > 1 and str(f[1]).lower() not in ("", "n/a")), pg.get_text("text"))
+  except Exception: pass
+  if not r["valid"] and any(shutil.which(c) for c in ("pdfinfo", "pdffonts", "pdftotext")):
     try:
-        import fitz  # type: ignore
-
-        doc = fitz.open(str(pdf_path))
-        try:
-            res["backend"], res["pages"] = "fitz", len(doc)
-            if len(doc) >= 1:
-                pg = doc[0]
-                res["width_mm"], res["height_mm"] = round(pg.rect.width * 25.4 / 72.0, 2), round(pg.rect.height * 25.4 / 72.0, 2)
-                res["fonts_count"] = len(pg.get_fonts(full=True))
-                extracted_text = (pg.get_text("text") or "").strip()
-                res["extractable_chars"], res["valid"] = len(extracted_text), True
-        finally:
-            doc.close()
-    except Exception:
-        pass
-    if not res["valid"] and any(shutil.which(c) for c in ("pdfinfo", "pdffonts", "pdftotext")):
-        try:
-            got_any = False
-            if shutil.which("pdfinfo"):
-                p_info = subprocess.run(["pdfinfo", str(pdf_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
-                if p_info.returncode == 0:
-                    got_any = True
-                    if (m := re.search(r"^Pages:\s*(\d+)", p_info.stdout, re.MULTILINE)):
-                        res["pages"] = int(m.group(1))
-                    if (ms := re.search(r"^Page size:\s*([0-9.]+)\s*x\s*([0-9.]+)\s*pts", p_info.stdout, re.MULTILINE)):
-                        mr = re.search(r"^Page rot:\s*(\d+)", p_info.stdout, re.MULTILINE)
-                        wp, hp = float(ms.group(1)), float(ms.group(2))
-                        if mr and int(mr.group(1)) in (90, 270):
-                            wp, hp = hp, wp
-                        res["width_mm"], res["height_mm"] = round(wp * 25.4 / 72.0, 2), round(hp * 25.4 / 72.0, 2)
-            if shutil.which("pdffonts"):
-                p_f = subprocess.run(["pdffonts", str(pdf_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
-                if p_f.returncode == 0:
-                    got_any = True
-                    res["fonts_count"] = sum(1 for ln in p_f.stdout.splitlines()[2:] if (m := re.search(r"\s+(yes|no)\s+(yes|no)\s+(yes|no)\s+\d+\s+\d+\s*$", ln)) and m.group(1) == "yes")
-            if shutil.which("pdftotext"):
-                p_t = subprocess.run(["pdftotext", "-enc", "UTF-8", str(pdf_path), "-"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
-                if p_t.returncode == 0:
-                    got_any = True
-                    extracted_text = (p_t.stdout or "").strip()
-                    res["extractable_chars"] = len(extracted_text)
-            if got_any and res["pages"] >= 1:
-                res["backend"], res["valid"] = "poppler", True
-        except Exception:
-            pass
-    if not res["valid"] or res["pages"] < 1:
-        try:
-            import pypdf  # type: ignore
-
-            reader = pypdf.PdfReader(str(pdf_path))
-            res["backend"], res["pages"] = (res["backend"] if res["valid"] else "pypdf"), len(reader.pages)
-            if len(reader.pages) >= 1:
-                pg = reader.pages[0]
-                res["width_mm"], res["height_mm"] = round(float(pg.mediabox.width) * 25.4 / 72.0, 2), round(float(pg.mediabox.height) * 25.4 / 72.0, 2)
-                extracted_text = (pg.extract_text() or "").strip()
-                res["extractable_chars"], res["fonts_count"], res["valid"] = len(extracted_text), len((pg.get("/Resources") or {}).get("/Font") or {}), True
-        except Exception:
-            pass
-    if not res["valid"]:
-        try:
-            import pdfplumber  # type: ignore
-
-            with pdfplumber.open(str(pdf_path)) as pdf:
-                res["backend"], res["pages"] = "pdfplumber", len(pdf.pages)
-                if len(pdf.pages) >= 1:
-                    pg = pdf.pages[0]
-                    res["width_mm"], res["height_mm"] = round(float(pg.width) * 25.4 / 72.0, 2), round(float(pg.height) * 25.4 / 72.0, 2)
-                    extracted_text = (pg.extract_text() or "").strip()
-                    res["extractable_chars"], res["fonts_count"], res["valid"] = len(extracted_text), len({c.get("fontname") for c in (pg.chars or []) if c.get("fontname")}), True
-        except Exception:
-            pass
-    if not res["valid"]:
-        (W if pdf_path.read_bytes().startswith(b"%PDF") else D).append("All 4 PDF backends unavailable" if pdf_path.read_bytes().startswith(b"%PDF") else f"Invalid PDF header: {pdf_path.name}")
-        return res
-    if res["pages"] != 1:
-        D.append(f"PDF pages={res['pages']} != 1")
-    if res["fonts_count"] < 1:
-        D.append("PDF has 0 embedded fonts")
-    if res["extractable_chars"] < 10:
-        D.append(f"PDF chars={res['extractable_chars']} < 10")
-    if svg_cjk_chars:
-        distinct = set(svg_cjk_chars)
-        retained = sum(1 for ch in distinct if ch in extracted_text)
-        ratio = retained / max(len(distinct), 1)
-        res["cjk_retention_ratio"] = round(ratio, 3)
-        if ratio < 0.5:
-            D.append(f"PDF CJK retention {retained}/{len(distinct)} ({ratio:.0%}) < 50%")
-    if width_bounds_mm is not None and res["width_mm"] is not None:
-        lo, hi = width_bounds_mm
-        if not (lo <= res["width_mm"] <= hi):
-            res["width_ok"] = False
-            D.append(f"PDF width {res['width_mm']}mm outside [{lo},{hi}]")
-    return res
-
+      if (o := _run(["pdfinfo", sp])) is not None:
+        if (m := re.search(r"^Pages:\s*(\d+)", o, re.M)): r["pages"] = int(m.group(1))
+        if (ms := re.search(r"^Page size:\s*([\d.]+)\s*x\s*([\d.]+)\s*pts", o, re.M)):
+          mr, wp, hp = re.search(r"^Page rot:\s*(\d+)", o, re.M), float(ms.group(1)), float(ms.group(2))
+          if mr and int(mr.group(1)) in (90, 270): wp, hp = hp, wp
+          r.update(width_mm=mm(wp), height_mm=mm(hp))
+      if (emb := _pf()) is not None: r["fonts_count"] = emb
+      if (o := _run(["pdftotext", "-enc", "UTF-8", sp, "-"])) is not None: txt, r["extractable_chars"] = o.strip(), len(o.strip())
+      if r["pages"] >= 1: r.update(backend="poppler", valid=True)
+    except Exception: pass
+  if not r["valid"] or r["pages"] < 1:
+    try:
+      import pypdf
+      rd = pypdf.PdfReader(sp)
+      bk = r["backend"] if r["valid"] else "pypdf"
+      r.update(backend=bk, pages=len(rd.pages))
+      if rd.pages:
+        pg = rd.pages[0]
+        _ok(bk, len(rd.pages), pg.mediabox.width, pg.mediabox.height, len((pg.get("/Resources") or {}).get("/Font") or {}), pg.extract_text())
+    except Exception: pass
+  if not r["valid"]:
+    try:
+      import pdfplumber
+      with pdfplumber.open(sp) as pdf:
+        r.update(backend="pdfplumber", pages=len(pdf.pages))
+        if pdf.pages:
+          pg = pdf.pages[0]
+          _ok("pdfplumber", len(pdf.pages), pg.width, pg.height, len({c.get("fontname") for c in (pg.chars or []) if c.get("fontname")}), pg.extract_text())
+    except Exception: pass
+  if not r["valid"]:
+    is_pdf = pdf_path.read_bytes()[:4] == b"%PDF"
+    (W if is_pdf else D).append("All 4 PDF backends unavailable" if is_pdf else f"Invalid PDF header: {pdf_path.name}")
+    return r
+  D.extend(msg for cond, msg in ((r["pages"] != 1, f"PDF pages={r['pages']} != 1"), (r["fonts_count"] < 1, "PDF has 0 embedded fonts"), (r["extractable_chars"] < 10, f"PDF chars={r['extractable_chars']} < 10")) if cond)
+  if svg_cjk_chars:
+    dist = set(svg_cjk_chars)
+    ret = sum(1 for ch in dist if ch in txt)
+    rat = ret / max(len(dist), 1)
+    r["cjk_retention_ratio"] = round(rat, 3)
+    if rat < 0.5: D.append(f"PDF CJK retention {ret}/{len(dist)} ({rat:.0%}) < 50%")
+  if width_bounds_mm and r["width_mm"] is not None and not (width_bounds_mm[0] <= r["width_mm"] <= width_bounds_mm[1]):
+    r["width_ok"] = False
+    D.append(f"PDF width {r['width_mm']}mm outside [{width_bounds_mm[0]},{width_bounds_mm[1]}]")
+  return r
 
 # Gate 4: PNG & PPTX
-def audit_png(png_path: Path | None, min_dpi: int = 300, eff_width_mm: float = 90.0) -> dict[str, Any]:
-    res: dict[str, Any] = {"exists": bool(png_path and png_path.is_file()), "valid": False, "px_width": 0, "px_height": 0, "dpi": None, "non_blank": False, "edge_dark_ratio": 0.0, "border_clip_suspected": False, "defects": [], "warnings": []}
-    D, W = res["defects"], res["warnings"]
-    if not png_path or not png_path.is_file() or png_path.stat().st_size < 200:
-        D.append(f"PNG missing/empty: {png_path.name if png_path else 'none'}")
-        return res
-    try:
-        import numpy as np  # type: ignore
-        from PIL import Image  # type: ignore
-
-        with Image.open(png_path) as im:
-            im.load()
-            w, h = im.size
-            dpi_info = im.info.get("dpi")
-            dpi_val = round(float(dpi_info[0]), 1) if (isinstance(dpi_info, tuple) and dpi_info) else None
-            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
-                rgba = im.convert("RGBA")
-                rgb_im = Image.new("RGB", rgba.size, (255, 255, 255))
-                rgb_im.paste(rgba, mask=rgba.split()[3])
-            else:
-                rgb_im = im.convert("RGB")
-            arr = np.asarray(rgb_im, dtype=np.float32)
-            std = float(arr.std())
-            edges = [arr[:2, :, :], arr[-2:, :, :], arr[:, :2, :], arr[:, -2:, :]]
-            edge_ratio = sum(int((e.mean(axis=2) < 180).sum()) for e in edges) / max(sum(e.shape[0] * e.shape[1] for e in edges), 1)
-            min_px_w = max(600, int(eff_width_mm / 25.4 * 250))
-            tier_a_clip = 0.015 < edge_ratio < 0.45
-            res.update({"valid": True, "px_width": w, "px_height": h, "min_px_width": min_px_w, "dpi": dpi_val, "pixel_std": round(std, 2), "non_blank": std > 4.0, "edge_dark_ratio": round(edge_ratio, 4), "border_clip_suspected": tier_a_clip})
-            if std <= 4.0:
-                D.append(f"PNG blank (std={std:.2f})")
-            if w < min_px_w:
-                D.append(f"PNG width {w}px < {min_px_w}px")
-            if dpi_val is None or dpi_val < (min_dpi - 10):
-                D.append(f"PNG DPI={dpi_val} < {min_dpi}")
-            if tier_a_clip:
-                D.append(f"PNG border dark {edge_ratio:.2%} > 1.5%")
-            elif 0.003 < edge_ratio <= 0.015:
-                W.append(f"PNG border dark {edge_ratio:.2%} (Tier-B 0.3-1.5%)")
-    except Exception as exc:
-        D.append(f"PNG audit error: {exc}")
-    return res
-
+def audit_png(png_path: Path | None, min_dpi: int = 300, eff_width_mm: float = 90.0, is_preserve_edit: bool = False) -> dict[str, Any]:
+  r = _res(exists=_isf(png_path), valid=False, px_width=0, px_height=0, dpi=None, non_blank=False, edge_dark_ratio=0.0, border_clip_suspected=False)
+  D, W = r["defects"], r["warnings"]
+  if not _isf(png_path) or png_path.stat().st_size < 200: return D.append(f"PNG missing/empty: {png_path.name if png_path else 'none'}") or r
+  try:
+    import numpy as np
+    from PIL import Image
+    with Image.open(png_path) as im:
+      im.load()
+      w, h, di = *im.size, im.info.get("dpi")
+      dpi = round(float(di[0]), 1) if (isinstance(di, tuple) and di) else None
+      arr = np.asarray(cp._to_rgb_white(im) if hasattr(cp, "_to_rgb_white") else im.convert("RGB"), dtype=np.float32)
+      std, edges = float(arr.std()), (arr[:2], arr[-2:], arr[:, :2], arr[:, -2:])
+      er = sum(int((e.mean(2) < 180).sum()) for e in edges) / max(sum(e.size // 3 for e in edges), 1)
+      min_w = max(600, int(eff_width_mm / 25.4 * 250)) if eff_width_mm > 50.0 else int(eff_width_mm / 25.4 * 250)
+      clip = 0.015 < er < 0.45
+      r.update(valid=True, px_width=w, px_height=h, min_px_width=min_w, dpi=dpi, pixel_std=round(std, 2), non_blank=std > 4.0, edge_dark_ratio=round(er, 4), border_clip_suspected=clip)
+      D.extend(msg for cond, msg in ((std <= 4.0, f"PNG blank (std={std:.2f})"), (w < min_w, f"PNG width {w}px < {min_w}px"), (dpi is None or dpi < min_dpi - 10, f"PNG DPI={dpi} < {min_dpi}")) if cond)
+      if clip: (W if is_preserve_edit else D).append(f"PNG border dark {er:.2%} > 1.5%" + (" (preserve-edit)" if is_preserve_edit else ""))
+      elif 0.003 < er <= 0.015: W.append(f"PNG border dark {er:.2%} (Tier-B 0.3-1.5%)")
+  except Exception as exc: D.append(f"PNG audit error: {exc}")
+  return r
 
 def audit_pptx(pptx_path: Path | None) -> dict[str, Any]:
-    if not pptx_path:
-        return {"skipped": True, "defects": [], "warnings": []}
-    res: dict[str, Any] = {"exists": pptx_path.is_file(), "valid": False, "slides": 0, "defects": [], "warnings": []}
-    if not pptx_path.is_file() or pptx_path.stat().st_size < 1000:
-        res["defects"].append(f"PPTX missing or empty: {pptx_path.name}")
-        return res
-    try:
-        from pptx import Presentation  # type: ignore
+  if not pptx_path: return _res(skipped=True)
+  r = _res(exists=pptx_path.is_file(), valid=False, slides=0, picture_count=0, chart_count=0, text_chars=0)
+  D, W = r["defects"], r["warnings"]
+  if not _isf(pptx_path) or pptx_path.stat().st_size < 1000: return D.append(f"PPTX missing/empty: {pptx_path.name}") or r
+  try:
+    from pptx import Presentation
+    prs = Presentation(str(pptx_path))
+    shs = [sh for sl in prs.slides for sh in sl.shapes]
+    pics, chts, tchs = sum(1 for sh in shs if getattr(sh, "shape_type", None) == 13), sum(1 for sh in shs if getattr(sh, "shape_type", None) == 3), sum(len((getattr(sh, "text", "") or "").strip()) for sh in shs if getattr(sh, "has_text_frame", False))
+    r.update(slides=len(prs.slides), picture_count=pics, chart_count=chts, text_chars=tchs)
+    if not prs.slides or not any(len(sl.shapes) > 0 for sl in prs.slides): D.append("PPTX has 0 non-empty slides")
+    elif pics + chts < 1: D.append("PPTX has 0 embedded picture (shape_type==13) or chart (shape_type==3) shapes")
+    else:
+      r["valid"] = True
+      if tchs == 0: W.append("PPTX has 0 text/caption characters")
+  except Exception as exc: D.append(f"PPTX open failed: {exc}")
+  return r
 
-        prs = Presentation(str(pptx_path))
-        res["slides"] = len(prs.slides)
-        if len(prs.slides) < 1 or not any(len(sl.shapes) > 0 for sl in prs.slides):
-            res["defects"].append("PPTX has 0 non-empty slides")
-        else:
-            res["valid"] = True
-    except Exception as exc:
-        res["defects"].append(f"PPTX open failed: {exc}")
-    return res
-
-
-# Gate 5: Physical-pt Chromium Geometry, Text-vs-Graphic DOM Order & Real CJK Tofu
+# Gate 5: Physical-pt Chromium Geometry, 2D OBB/SAT Rotated Overlaps, Text-Graphic DOM Order & .notdef
 _GATE5_JS = r"""async()=>{
 await document.fonts.ready;const svg=document.querySelector('svg');if(!svg)return{error:'no_svg'};
-const sr=svg.getBoundingClientRect();const domIdx=new Map();let di=0;for(const n of svg.querySelectorAll('*'))domIdx.set(n,di++);
-const cv=document.createElement('canvas');cv.width=40;cv.height=40;const ctx=cv.getContext('2d');
-function gsig(ch,fs){ctx.clearRect(0,0,40,40);ctx.fillStyle='#000';ctx.font=fs;ctx.textBaseline='top';ctx.fillText(ch,4,4);const d=ctx.getImageData(0,0,40,40).data;let ink=0,h=0;for(let i=3;i<d.length;i+=4){const a=d[i]>20?1:0;ink+=a;h=(h*31+(a?i:0))%1000000007;}return{ink,h};}
-const items=[],tofuChars=[],cf=new Map();
-for(const el of svg.querySelectorAll('text')){
+const M=Math,P=parseFloat,A=M.abs,H=M.hypot,B=e=>e.getBoundingClientRect(),C=e=>getComputedStyle(e),G=e=>(e&&e.getAttribute('id'))||'',Q=(e,s)=>e.querySelectorAll(s);
+const sr=B(svg),dm=new Map();Q(svg,'*').forEach((n,i)=>dm.set(n,i));
+const cv=document.createElement('canvas');cv.width=cv.height=40;const x2=cv.getContext('2d');
+const gs=(c,f)=>{x2.clearRect(0,0,40,40);x2.fillStyle='#000';x2.font=f;x2.textBaseline='top';x2.fillText(c,4,4);const d=x2.getImageData(0,0,40,40).data;let k=0,h=0;for(let i=3;i<d.length;i+=4){const a=d[i]>20?1:0;k+=a;h=(h*31+(a?i:0))%1000000007;}return{k,h};};
+const prj=(a,x,y)=>{let l=1e9,h=-1e9;for(const v of a){const s=v[0]*x+v[1]*y;if(s<l)l=s;if(s>h)h=s;}return[l,h];};
+const sat=(p,q)=>{const z=pl=>{const pr=[];for(let k=0;k<2;k++){const[x1,y1]=pl[k],[x2,y2]=pl[k+1],dx=x2-x1,dy=y2-y1,L=H(dx,dy);if(L<1e-6)return;const nx=-dy/L,ny=dx/L,[a0,a1]=prj(p,nx,ny),[b0,b1]=prj(q,nx,ny),ov=M.min(a1,b1)-M.max(a0,b0);if(ov<=0)return;pr.push(ov);}return pr;};const u=z(p),v=u&&z(q);return v&&(u[0]*u[1]<=v[0]*v[1]?u:v);};
+const it=[],ob=[],oa=[],tc=[],cf=new Map();
+const ck=(s,ow)=>{const gh=s.match(/[\u4e00-\u9fff\u0391-\u03c9\u2070-\u209f\u2200-\u22ff±×÷°µ]/g);if(!gh)return;const f=`24px ${C(ow).fontFamily||'sans-serif'}`;let nd=cf.get(f);if(!nd)cf.set(f,nd=gs('\u0378',f));for(const ch of[...new Set(gh)].slice(0,12)){const sg=gs(ch,f);if((sg.k===0||(nd.k>0&&sg.k===nd.k&&sg.h===nd.h))&&!tc.includes(ch))tc.push(ch);}};
+const wn=(nd,ow)=>{for(const c of nd.childNodes){if(c.nodeType===3){const s=(c.nodeValue||'').trim();if(s)ck(s,ow);}else if(c.nodeType===1)wn(c,c);}};
+for(const el of Q(svg,'text')){
 const txt=(el.textContent||'').trim();if(!txt)continue;
-const cs=window.getComputedStyle(el);if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity||'1')===0)continue;
-const r=el.getBoundingClientRect();let rot=false,fScale=1.0;
-try{const ctm=el.getCTM();if(ctm&&Math.abs(ctm.a)>0.05&&Math.abs(ctm.b)>0.05)rot=true;const sc=el.getScreenCTM();if(sc)fScale=Math.hypot(sc.b,sc.d)||Math.hypot(sc.a,sc.c)||1.0;}catch(e){}
-let halo=false;const hs=[];
-if(el.parentElement&&el.parentElement.tagName.toLowerCase()==='g'){hs.push(el.parentElement);const gp=el.parentElement.parentElement;if(gp&&gp.tagName.toLowerCase()==='g'&&gp.querySelectorAll('text').length===1)hs.push(gp);}
-for(const sc of hs){if(halo)break;for(const sib of sc.querySelectorAll('path,rect')){const scs=window.getComputedStyle(sib);const f=(scs.fill||'').replace(/\s+/g,'').toLowerCase();const op=parseFloat(scs.opacity||'1')*parseFloat(scs.fillOpacity||'1');if(op>=0.5&&(f==='rgb(255,255,255)'||f==='#ffffff'||f==='white')){const br=sib.getBoundingClientRect();if(br.width>=r.width*0.75&&br.height>=r.height*0.65&&br.width<=r.width*2.5&&br.height<=r.height*2.5){halo=true;break;}}}}
-const ancIds=[];let inLeg=false,cur=el.parentElement;
-while(cur&&cur!==svg){const cid=cur.getAttribute('id')||'';if(cid){ancIds.push(cid);if(cid==='legend'||cid.startsWith('legend_'))inLeg=true;}cur=cur.parentElement;}
-const hasCJK=/[\u4e00-\u9fff]/.test(txt);
-if(hasCJK){const fstr=`24px ${cs.fontFamily||'sans-serif'}`;let nd=cf.get(fstr);if(!nd){nd=gsig('\uffff',fstr);cf.set(fstr,nd);}for(const ch of txt.match(/[\u4e00-\u9fff]/g).slice(0,3)){const sg=gsig(ch,fstr);if((sg.ink===0||(sg.ink===nd.ink&&sg.h===nd.h))&&!tofuChars.includes(ch))tofuChars.push(ch);}}
-items.push({id:el.getAttribute('id')||'',parentId:(el.parentElement&&el.parentElement.getAttribute('id'))||'',ancIds,inLegend:inLeg,rotated:rot,hasOwnHalo:halo,domIdx:domIdx.get(el)||0,text:txt,x:r.left-sr.left,y:r.top-sr.top,w:r.width,h:r.height,fontSize:parseFloat(cs.fontSize||'0')*fScale,hasCJK});
+const cs=C(el);if(cs.display==='none'||cs.visibility==='hidden'||P(cs.opacity||1)===0)continue;
+const r=B(el),rx=r.left-sr.left,ry=r.top-sr.top;let rot=false,fs=1,sc=null;
+try{const c=el.getCTM();if(c&&((A(c.a)>1e-3&&A(c.b)>1e-3)||(A(c.c)>1e-3&&A(c.d)>1e-3)))rot=true;sc=el.getScreenCTM();if(sc)fs=H(sc.b,sc.d)||H(sc.a,sc.c)||1;}catch(e){}
+let o=[[rx,ry],[rx+r.width,ry],[rx+r.width,ry+r.height],[rx,ry+r.height]];
+if(rot&&sc){try{const b=el.getBBox();if(b.width>0&&b.height>0){const tp=(u,v)=>[sc.a*u+sc.c*v+sc.e-sr.left,sc.b*u+sc.d*v+sc.f-sr.top];o=[tp(b.x,b.y),tp(b.x+b.width,b.y),tp(b.x+b.width,b.y+b.height),tp(b.x,b.y+b.height)];}}catch(e){}}
+ob.push(o);oa.push(H(o[1][0]-o[0][0],o[1][1]-o[0][1])*H(o[2][0]-o[1][0],o[2][1]-o[1][1]));
+let hl=false;const pe=el.parentElement;
+if(pe&&/^g$/i.test(pe.tagName))for(const s of[pe,pe.parentElement].filter(e=>e&&/^g$/i.test(e.tagName)&&(e===pe||Q(e,'text').length===1))){if(hl)break;for(const sb of Q(s,'path,rect')){const z=C(sb),f=(z.fill||'').replace(/\s+/g,'').toLowerCase();if(P(z.opacity||1)*P(z.fillOpacity||1)>=.5&&/^(rgb\(255,255,255\)|#fff(fff)?|white)$/.test(f)){const br=B(sb);if(br.width>=r.width*.75&&br.height>=r.height*.65&&br.width<=r.width*2.5&&br.height<=r.height*2.5){hl=true;break;}}}}
+const ai=[];let il=false,cur=pe;
+while(cur&&cur!==svg){const id=G(cur);if(id){ai.push(id);if(id==='legend'||id.startsWith('legend_'))il=true;}cur=cur.parentElement;}
+const tss=[...Q(el,'tspan')].filter(n=>(n.textContent||'').trim()),hd=[...el.childNodes].some(c=>c.nodeType===3&&(c.nodeValue||'').trim());
+const ns=(hd||!tss.length?[{n:el,s:P(cs.fontSize||0)*fs,d:1}]:[]).concat(tss.map(n=>({n,s:P(C(n).fontSize||0)*fs,d:0})));
+const mx=M.max(...ns.map(a=>a.s)),mx0=mx/(fs||1),bN=ns.find(a=>a.s>=mx*.95&&a.n.hasAttribute('y')),bY=bN?P(bN.n.getAttribute('y')):NaN;
+const sub=a=>{if(a.d||a.s>=mx*.85||a.s<mx*.55||(a.n.textContent||'').trim().length>4)return 0;const n=a.n,ga=k=>n.getAttribute(k),dy=P(ga('dy')||0);let d;return/sub|super/i.test(C(n).baselineShift||ga('baseline-shift')||'')||(dy&&!n.hasAttribute('x')&&A(dy)<mx0*.85)||(!isNaN(bY)&&n.hasAttribute('y')&&(d=A(P(ga('y'))-bY))>.5&&d<mx0*.9);};
+const eff=ns.filter(a=>!sub(a)),fSz=M.min(...(eff.length?eff:ns).map(a=>a.s));
+const cj=/[\u4e00-\u9fff]/.test(txt);wn(el,el);
+it.push({id:G(el),parentId:G(pe),ancIds:ai,inLegend:il,rotated:rot,hasOwnHalo:hl,domIdx:dm.get(el)||0,text:txt,x:rx,y:ry,w:r.width,h:r.height,fontSize:fSz,hasCJK:cj});
 }
-const lines=[];
-for(const el of svg.querySelectorAll('line,path')){
-const cs=window.getComputedStyle(el);if(cs.display==='none'||cs.visibility==='hidden')continue;
-const st=(cs.stroke||'').toLowerCase();if(!st||st==='none'||st==='transparent'||parseFloat(cs.strokeWidth||'0')<=0.1)continue;
-let skip=false,anc=el.parentElement;const pGId=(anc&&anc.getAttribute('id'))||'';
-while(anc&&anc!==svg){const aid=(anc.getAttribute('id')||'').toLowerCase();if(aid.includes('tick')||aid.includes('axis')||aid.includes('grid')||aid.includes('legend')||aid.includes('text_')){skip=true;break;}anc=anc.parentElement;}
-if(skip)continue;const r=el.getBoundingClientRect();const isH=r.height<=3.0&&r.width>=30.0,isV=r.width<=3.0&&r.height>=20.0;if(!isH&&!isV)continue;
-const dash=(cs.strokeDasharray||'').trim();lines.push({domIdx:domIdx.get(el)||0,parentGId:pGId,x:r.left-sr.left,y:r.top-sr.top,w:r.width,h:r.height,isHoriz:isH,isDashed:Boolean(dash&&dash!=='none')});
+const rv={};
+for(let i=0;i<it.length;i++){const a=it[i];for(let j=i+1;j<it.length;j++){const b=it[j];if(!a.rotated&&!b.rotated)continue;if(a.x+a.w<=b.x||b.x+b.w<=a.x||a.y+a.h<=b.y||b.y+b.h<=a.y)continue;const ov=sat(ob[i],ob[j]);if(ov)rv[`${i},${j}`]=[ov[0],ov[1],M.min(oa[i],oa[j])];}}
+const ln=[];
+for(const el of Q(svg,'line,path')){
+const cs=C(el),st=(cs.stroke||'').toLowerCase();if(cs.display==='none'||cs.visibility==='hidden'||!st||st==='none'||st==='transparent'||P(cs.strokeWidth||0)<=.1)continue;
+let sk=false,anc=el.parentElement;const pg=G(anc);
+while(anc&&anc!==svg){if(/tick|axis|grid|legend|text_/i.test(G(anc))){sk=true;break;}anc=anc.parentElement;}
+if(sk)continue;const r=B(el),iH=r.height<=3&&r.width>=30,iV=r.width<=3&&r.height>=20;if(!iH&&!iV)continue;
+const d=(cs.strokeDasharray||'').trim();ln.push({domIdx:dm.get(el)||0,parentGId:pg,x:r.left-sr.left,y:r.top-sr.top,w:r.width,h:r.height,isHoriz:iH,isDashed:Boolean(d&&d!=='none')});
 }
-return{svgW:sr.width,svgH:sr.height,wMm:__W_MM__,items,lines,tofuChars};
+return{svgW:sr.width,svgH:sr.height,wMm:__W_MM__,items:it,lines:ln,tofuChars:tc,rotOv:rv};
 }"""
 
+def _extract_browser_geometry(svg_path, fontconfig_file=None):
+  from playwright.sync_api import sync_playwright
+  svg_c, (w_mm, h_mm) = cp.sanitize_svg_for_html5(svg_path), cp.parse_svg_dimensions_mm(svg_path)
+  html = f"<!doctype html><html><head><meta charset='utf-8'><style>html,body{{margin:0;padding:0;background:#fff}}body>svg{{display:block;width:{w_mm}mm;height:{h_mm}mm}}</style></head><body>{svg_c}</body></html>"
+  with sync_playwright() as p:
+    br = pe.launch_chromium_safe(p, fontconfig_file=fontconfig_file)
+    try:
+      pg = br.new_page(viewport={"width": max(800, int(round(w_mm * 96 / 25.4)) + 40), "height": max(600, int(round(h_mm * 96 / 25.4)) + 40)})
+      pg.set_default_timeout(15000)
+      pg.route("**/*", lambda r: r.abort() if r.request.url.startswith(("http://", "https://")) else r.continue_())
+      pg.set_content(html, wait_until="load")
+      return pg.evaluate(_GATE5_JS.replace("__W_MM__", str(w_mm)))
+    finally: br.close()
 
-def _extract_browser_geometry(svg_path: Path, fontconfig_file: str | None = None) -> dict[str, Any]:
-    from playwright.sync_api import sync_playwright  # type: ignore
+def _pair_ov(a, b, i, j, rov, p2p):
+  if a.get("rotated") or b.get("rotated"):
+    if not (ro := rov.get(f"{i},{j}")): return None
+    ox, oy, ma = ro[0] * p2p, ro[1] * p2p, max(ro[2] * p2p * p2p, 1.0)
+  else:
+    ox, oy = (min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])) * p2p, (min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])) * p2p
+    ma = max(min(a["w"] * a["h"], b["w"] * b["h"]) * p2p * p2p, 1.0)
+  return None if (ox <= 0.4 or oy <= 0.4) else (ox, oy, ox * oy, (ox * oy) / ma)
 
-    svg_clean = cp.sanitize_svg_for_html5(svg_path)
-    w_mm, h_mm = cp.parse_svg_dimensions_mm(svg_path)
-    html = f"<!doctype html><html><head><meta charset='utf-8'><style>html,body{{margin:0;padding:0;background:#fff;}}body>svg{{display:block;width:{w_mm}mm;height:{h_mm}mm;}}</style></head><body>{svg_clean}</body></html>"
-    with sync_playwright() as p:
-        browser = probe_env.launch_chromium_safe(p, fontconfig_file=fontconfig_file)
-        try:
-            page = browser.new_page(viewport={"width": max(800, int(round(w_mm * 96.0 / 25.4)) + 40), "height": max(600, int(round(h_mm * 96.0 / 25.4)) + 40)})
-            page.set_default_timeout(15000)
-            page.route("**/*", lambda r: r.abort() if r.request.url.startswith(("http://", "https://")) else r.continue_())
-            page.set_content(html, wait_until="load")
-            return page.evaluate(_GATE5_JS.replace("__W_MM__", str(w_mm)))
-        finally:
-            browser.close()
-
+def _find_cuts(items, lines, p2p):
+  cuts = []
+  for it in items:
+    if it["inLegend"] or it["w"] <= 2 or it["h"] <= 2 or any(("tick" in a.lower() or "axis" in a.lower()) for a in it["ancIds"]) or not _SHORT_LBL_RE.match(it["text"]): continue
+    tx, ty, tw, th = it["x"], it["y"], it["w"], it["h"]
+    for ln in lines:
+      if (ln["parentGId"] and ln["parentGId"] == it["parentId"] and ln["parentGId"].startswith("text_")) or (it["hasOwnHalo"] and ln["domIdx"] < it["domIdx"]): continue
+      hm = ln["isHoriz"]
+      p0, p1, lp, ls = (ty, th, ln["y"], ln["h"]) if hm else (tx, tw, ln["x"], ln["w"])
+      q0, q1, lq, lt = (tx, tw, ln["x"], ln["w"]) if hm else (ty, th, ln["y"], ln["h"])
+      if (p0 + p1 * 0.18) <= (lp + 0.5 * ls) <= (p0 + p1 * 0.82) and (sp := (min(q0 + q1, lq + lt) - max(q0, lq)) * p2p) > 4.0:
+        cuts.append({"text": it["text"], "kind": ("dashed_ref_line" if ln["isDashed"] else "horizontal_line") if hm else "vertical_line", "span_pt": round(sp, 2)})
+        break
+  return cuts
 
 def audit_browser_geometry(svg_path: Path, fontconfig_file: str | None = None, orig_svg_path: Path | None = None, preserve_ids: list[str] | None = None) -> dict[str, Any]:
-    res: dict[str, Any] = {
-        "executed": False, "text_count_rendered": 0, "min_font_pt": None, "overlaps": [], "tier_b_overlaps": [],
-        "text_graphic_cuts": [], "clipped_texts": [], "tiny_texts": [], "tier_b_small_texts": [],
-        "cjk_tofu_chars": [], "error": None, "defects": [], "warnings": [],
-    }
-    if not svg_path.is_file():
-        res["error"] = "svg_missing"
-        return res
-    try:
-        data = _extract_browser_geometry(svg_path, fontconfig_file=fontconfig_file)
-        if not isinstance(data, dict) or data.get("error"):
-            res["error"] = str(data)
-            res["warnings"].append(f"Browser geometry audit did not execute: {res['error']}")
-            return res
-        res["executed"] = True
-        svg_w, svg_h, w_mm = float(data["svgW"]), float(data["svgH"]), float(data.get("wMm") or 180.0)
-        px_to_pt = ((w_mm * 72.0 / 25.4) / svg_w) if svg_w > 1.0 else (72.0 / 96.0)
-        items, lines = data.get("items") or [], data.get("lines") or []
-        res["text_count_rendered"] = len(items)
-        res["cjk_tofu_chars"] = list(data.get("tofuChars") or [])
-
-        frozen_set = set(preserve_ids or [])
-        orig_pairs: set[tuple[str, str]] = set()
-        if orig_svg_path and orig_svg_path.is_file() and frozen_set:
-            try:
-                oitems = (_extract_browser_geometry(orig_svg_path, fontconfig_file=fontconfig_file) or {}).get("items") or []
-                for i in range(len(oitems)):
-                    for j in range(i + 1, len(oitems)):
-                        a, b = oitems[i], oitems[j]
-                        if (min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])) * px_to_pt > 0.8 and (min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])) * px_to_pt > 0.8:
-                            orig_pairs.add(tuple(sorted((a["text"], b["text"]))))
-            except Exception:
-                pass
-
-        min_fp: float | None = None
-        svg_w_pt, svg_h_pt = svg_w * px_to_pt, svg_h * px_to_pt
-        for it in items:
-            xp, yp, wp, hp = it["x"] * px_to_pt, it["y"] * px_to_pt, it["w"] * px_to_pt, it["h"] * px_to_pt
-            fp = float(it.get("fontSize") or 0.0) * px_to_pt
-            if fp > 0:
-                min_fp = fp if min_fp is None else min(min_fp, fp)
-            if wp > 0 and hp > 0:
-                if xp < -2.5 or yp < -2.5 or (xp + wp) > (svg_w_pt + 2.5) or (yp + hp) > (svg_h_pt + 2.5):
-                    res["clipped_texts"].append({"text": it["text"], "box_pt": [round(xp, 1), round(yp, 1), round(wp, 1), round(hp, 1)]})
-                if 0 < fp < 6.0:
-                    res["tiny_texts"].append({"text": it["text"], "font_pt": round(fp, 2)})
-                elif 6.0 <= fp < 7.0:
-                    res["tier_b_small_texts"].append({"text": it["text"], "font_pt": round(fp, 2)})
-        res["min_font_pt"] = round(min_fp, 2) if min_fp is not None else None
-
-        for i in range(len(items)):
-            a = items[i]
-            if a["w"] <= 0.5 or a["h"] <= 0.5:
-                continue
-            for j in range(i + 1, len(items)):
-                b = items[j]
-                if b["w"] <= 0.5 or b["h"] <= 0.5 or (a["inLegend"] and b["inLegend"]):
-                    continue
-                if frozen_set and (set(a["ancIds"]) & frozen_set) and (set(b["ancIds"]) & frozen_set) and tuple(sorted((a["text"], b["text"]))) in orig_pairs:
-                    continue
-                ax1, ay1, ax2, ay2 = a["x"], a["y"], a["x"] + a["w"], a["y"] + a["h"]
-                bx1, by1, bx2, by2 = b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"]
-                if a["rotated"]:
-                    ax1, ay1, ax2, ay2 = ax1 + a["w"] * 0.22, ay1 + a["h"] * 0.22, ax2 - a["w"] * 0.22, ay2 - a["h"] * 0.22
-                if b["rotated"]:
-                    bx1, by1, bx2, by2 = bx1 + b["w"] * 0.22, by1 + b["h"] * 0.22, bx2 - b["w"] * 0.22, by2 - b["h"] * 0.22
-                ox, oy = (min(ax2, bx2) - max(ax1, bx1)) * px_to_pt, (min(ay2, by2) - max(ay1, by1)) * px_to_pt
-                if ox <= 0.4 or oy <= 0.4:
-                    continue
-                area = ox * oy
-                ratio = area / max(min((ax2 - ax1) * (ay2 - ay1), (bx2 - bx1) * (by2 - by1)) * (px_to_pt ** 2), 1.0)
-                if ox > 0.8 and oy > 0.8 and area > 5.0 and ratio > 0.06:
-                    res["overlaps"].append({"a": a["text"], "b": b["text"], "overlap_pt": [round(ox, 2), round(oy, 2)], "area_pt2": round(area, 2), "ratio": round(ratio, 3)})
-                elif ox > 0.4 and oy > 0.4 and area > 1.5:
-                    res["tier_b_overlaps"].append({"a": a["text"], "b": b["text"], "area_pt2": round(area, 2)})
-
-        for it in items:
-            in_axis_tick = any(("tick" in a.lower() or "axis" in a.lower()) for a in it["ancIds"])
-            if it["inLegend"] or in_axis_tick or it["w"] <= 2.0 or it["h"] <= 2.0:
-                continue
-            is_short_lbl = bool(re.match(r"^[0-9.*+−\-±%n=<>p\s/]+$", it["text"]) or re.match(r"^(?:NA|N/A|NR|ND|ns|SD[:\s]*NR|r\s*=\s*[\d.\-]+|\d+(?:\.\d+)?\s*[μu]M)$", it["text"], re.IGNORECASE))
-            if not is_short_lbl:
-                continue
-            tx1, ty1, tx2, ty2 = it["x"], it["y"], it["x"] + it["w"], it["y"] + it["h"]
-            for ln in lines:
-                if ln["parentGId"] and ln["parentGId"] == it["parentId"] and ln["parentGId"].startswith("text_"):
-                    continue
-                if it["hasOwnHalo"] and ln["domIdx"] < it["domIdx"]:
-                    continue
-                if ln["isHoriz"]:
-                    cy = ln["y"] + 0.5 * ln["h"]
-                    if (ty1 + it["h"] * 0.18) <= cy <= (ty2 - it["h"] * 0.18):
-                        span = (min(tx2, ln["x"] + ln["w"]) - max(tx1, ln["x"])) * px_to_pt
-                        if span > 4.0:
-                            res["text_graphic_cuts"].append({"text": it["text"], "kind": "dashed_ref_line" if ln["isDashed"] else "horizontal_line", "span_pt": round(span, 2)})
-                            break
-                else:
-                    cx = ln["x"] + 0.5 * ln["w"]
-                    if (tx1 + it["w"] * 0.18) <= cx <= (tx2 - it["w"] * 0.18):
-                        span = (min(ty2, ln["y"] + ln["h"]) - max(ty1, ln["y"])) * px_to_pt
-                        if span > 4.0:
-                            res["text_graphic_cuts"].append({"text": it["text"], "kind": "vertical_line", "span_pt": round(span, 2)})
-                            break
-
-        D, W = res["defects"], res["warnings"]
-        for k, msg in (
-            ("overlaps", f"Gate 5 text overlaps ({len(res['overlaps'])}): {res['overlaps'][:4]}"),
-            ("text_graphic_cuts", f"Gate 5 text sliced by line ({len(res['text_graphic_cuts'])}): {res['text_graphic_cuts'][:4]}"),
-            ("clipped_texts", f"Gate 5 clipped texts ({len(res['clipped_texts'])}): {res['clipped_texts'][:4]}"),
-            ("tiny_texts", f"Gate 5 tiny texts (<6pt): {res['tiny_texts'][:4]}"),
-            ("cjk_tofu_chars", f"Gate 5 CJK tofu (.notdef): {res['cjk_tofu_chars'][:8]}"),
-        ):
-            if res[k]:
-                D.append(msg)
-        if res["tier_b_overlaps"]:
-            W.append(f"Tier-B text grazing ({len(res['tier_b_overlaps'])})")
-        if res["tier_b_small_texts"]:
-            W.append(f"Tier-B small labels (6-7pt): {len(res['tier_b_small_texts'])}")
-    except Exception as exc:
-        res["error"] = f"{type(exc).__name__}: {exc}"
-        res["warnings"].append(f"Browser geometry skipped: {res['error']}")
-    return res
-
+  r = _res(executed=False, text_count_rendered=0, min_font_pt=None, overlaps=[], tier_b_overlaps=[], text_graphic_cuts=[], clipped_texts=[], tiny_texts=[], tier_b_small_texts=[], cjk_tofu_chars=[], error=None)
+  if not _isf(svg_path):
+    r["error"] = "svg_missing"
+    return r
+  try:
+    data = _extract_browser_geometry(svg_path, fontconfig_file)
+    if not isinstance(data, dict) or data.get("error"):
+      r["error"] = str(data)
+      r["warnings"].append(f"Browser geometry did not execute: {r['error']}")
+      return r
+    sw, sh, w_mm = float(data["svgW"]), float(data["svgH"]), float(data.get("wMm") or 180.0)
+    p2p = ((w_mm * 72.0 / 25.4) / sw) if sw > 1.0 else (72.0 / 96.0)
+    items, lines, rov = data.get("items") or [], data.get("lines") or [], data.get("rotOv") or {}
+    r.update(executed=True, text_count_rendered=len(items), cjk_tofu_chars=list(data.get("tofuChars") or []))
+    fset, opairs, ocuts = set(preserve_ids or []), set(), set()
+    if _isf(orig_svg_path):
+      try:
+        od = _extract_browser_geometry(orig_svg_path, fontconfig_file) or {}
+        oi, ol, oro, ow = od.get("items") or [], od.get("lines") or [], od.get("rotOv") or {}, float(od.get("svgW") or 0.0)
+        op2p = ((float(od.get("wMm") or w_mm) * 72.0 / 25.4) / ow) if ow > 1.0 else p2p
+        ocuts = {(c["text"], c["kind"]) for c in _find_cuts(oi, ol, op2p)}
+        if fset:
+          for i in range(len(oi)):
+            for j in range(i + 1, len(oi)):
+              if (ov := _pair_ov(oi[i], oi[j], i, j, oro, op2p)) and ov[0] > 0.8 and ov[1] > 0.8: opairs.add(tuple(sorted((oi[i]["text"], oi[j]["text"]))))
+      except Exception: pass
+    min_fp, sw_pt, sh_pt = None, sw * p2p, sh * p2p
+    for it in items:
+      xp, yp, wp, hp, fp = it["x"] * p2p, it["y"] * p2p, it["w"] * p2p, it["h"] * p2p, float(it.get("fontSize") or 0.0) * p2p
+      if fp > 0: min_fp = fp if min_fp is None else min(min_fp, fp)
+      if wp > 0 and hp > 0:
+        if xp < -2.5 or yp < -2.5 or (xp + wp) > (sw_pt + 2.5) or (yp + hp) > (sh_pt + 2.5): r["clipped_texts"].append({"text": it["text"], "box_pt": [round(xp, 1), round(yp, 1), round(wp, 1), round(hp, 1)]})
+        if 0 < fp < 6.0: r["tiny_texts"].append({"text": it["text"], "font_pt": round(fp, 2)})
+        elif 6.0 <= fp < 7.0: r["tier_b_small_texts"].append({"text": it["text"], "font_pt": round(fp, 2)})
+    r["min_font_pt"] = round(min_fp, 2) if min_fp is not None else None
+    _in_f = lambda x: bool((set(x["ancIds"]) | ({x["id"]} if x.get("id") else set())) & fset)
+    for i, a in enumerate(items):
+      if a["w"] <= 0.5 or a["h"] <= 0.5: continue
+      for j in range(i + 1, len(items)):
+        b = items[j]
+        if b["w"] <= 0.5 or b["h"] <= 0.5 or (fset and _in_f(a) and _in_f(b) and tuple(sorted((a["text"], b["text"]))) in opairs) or not (ov := _pair_ov(a, b, i, j, rov, p2p)): continue
+        ox, oy, ar, rat = ov
+        bl, mo = a["inLegend"] and b["inLegend"], 2.5 if (a["inLegend"] and b["inLegend"]) else 0.8
+        if ox > mo and oy > mo and ar > 5.0 and rat > 0.06: r["overlaps"].append({"a": a["text"], "b": b["text"], "overlap_pt": [round(ox, 2), round(oy, 2)], "area_pt2": round(ar, 2), "ratio": round(rat, 3)})
+        elif not bl and ox > 0.4 and oy > 0.4 and ar > 1.5: r["tier_b_overlaps"].append({"a": a["text"], "b": b["text"], "area_pt2": round(ar, 2)})
+    r["text_graphic_cuts"] = [c for c in _find_cuts(items, lines, p2p) if (c["text"], c["kind"]) not in ocuts]
+    for k, lb, n in (("overlaps", "text overlaps", 4), ("text_graphic_cuts", "text sliced by line", 4), ("clipped_texts", "clipped texts", 4), ("tiny_texts", "tiny texts (<6pt)", 4), ("cjk_tofu_chars", "CJK/sci tofu (.notdef)", 8)):
+      if r[k]: r["defects"].append(f"Gate 5 {lb} ({len(r[k])}): {r[k][:n]}")
+    for k, lb in (("tier_b_overlaps", "Tier-B text grazing"), ("tier_b_small_texts", "Tier-B small labels (6-7pt)")):
+      if r[k]: r["warnings"].append(f"{lb} ({len(r[k])})")
+  except Exception as exc:
+    r["error"] = f"{type(exc).__name__}: {exc}"
+    r["warnings"].append(f"Browser geometry skipped: {r['error']}")
+  return r
 
 # Gate 6: Script AST Hygiene
 def audit_script_reproducibility(script_path: Path | None) -> dict[str, Any]:
-    res: dict[str, Any] = {"exists": False, "syntax_ok": False, "path": None, "defects": [], "warnings": []}
-    if script_path is None:
-        return res
-    res["path"] = script_path.name
-    if not script_path.is_file() or script_path.stat().st_size < 20:
-        res["defects"].append(f"Reproducible script missing/empty: {script_path.name}")
-        return res
-    res["exists"] = True
-    try:
-        tree = ast.parse(script_path.read_text(encoding="utf-8", errors="replace"))
-        res["syntax_ok"] = True
-    except SyntaxError as exc:
-        res["defects"].append(f"Script syntax error in {script_path.name}: {exc}")
-        return res
-    doc_ids = {id(n.body[0].value) for n in ast.walk(tree) if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.body and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
-    install_rx = re.compile(r"\b(?:pip|pip3|conda|apt-get|npm)\s+install\b", re.IGNORECASE)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
-            val = node.value
-            if install_rx.search(val):
-                res["defects"].append(f"Script contains forbidden install command: {val[:60]!r}")
-            elif HOST_PATH_RE.search(val) and not val.startswith(("/input", "/app/", "/skills/")):
-                res["defects"].append(f"Script hardcodes host/temp path: {val[:80]!r}")
-    return res
+  r = _res(exists=False, syntax_ok=False, path=None)
+  if script_path is None: return r
+  r["path"], D = script_path.name, r["defects"]
+  if not _isf(script_path) or script_path.stat().st_size < 20: return D.append(f"Reproducible script missing/empty: {script_path.name}") or r
+  r["exists"] = True
+  src_txt = script_path.read_text("utf-8", "replace")
+  try: tree, r["syntax_ok"] = ast.parse(src_txt), True
+  except SyntaxError as exc: return D.append(f"Script syntax error in {script_path.name}: {exc}") or r
+  docs = {id(n.body[0].value) for n in ast.walk(tree) if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.body and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+  inst, fb_re, reads_led, has_fb, has_io = re.compile(r"\b(?:pip|pip3|conda|apt-get|npm)\s+install\b", re.I), re.compile(r"\b(?:extract_source|probe_env)\b"), False, False, False
+  src_lns = src_txt.splitlines()
+  for node in ast.walk(tree):
+    if (isinstance(node, ast.Import) and any(fb_re.search(a.name) for a in node.names)) or (isinstance(node, ast.ImportFrom) and fb_re.search(node.module or "")) or (isinstance(node, ast.Name) and node.id in ("extract_source", "probe_env")): has_fb = True
+    elif isinstance(node, ast.Call) and ((isinstance(node.func, ast.Name) and node.func.id == "open") or (isinstance(node.func, ast.Attribute) and node.func.attr in ("read_text", "read_bytes", "load"))): has_io = True
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+      v = node.value
+      if "source_ledger.json" in v and "--ledger" not in (src_lns[node.lineno - 1] if getattr(node, "lineno", 0) and node.lineno <= len(src_lns) else ""): reads_led = True
+      if fb_re.search(v): has_fb = True
+      if inst.search(v): D.append(f"Script contains forbidden install: {v[:60]!r}")
+      elif HOST_PATH_RE.search(v): D.append(f"Script hardcodes host/temp path: {v[:80]!r}")
+  if reads_led and has_io and not has_fb: D.append("Script reads work/source_ledger.json without extract_source fallback (breaks clean-dir rerun); read raw input_dir/materials/ directly or auto-run extract_source.extract_all(input_dir)")
+  return r
 
+def _write_result(args, out_d, cid, req_f, req_k, led, p_st, paths, map_obj, sha_stale, pres_ids, pres_a, aud, g1_d, _gates):
+  svg_p, map_p, diff_p = paths
+  sa, pa, ga, ba = aud
+  res_p = out_d / "result.json"
+  ld = _jload(res_p, {})
+  ex = {} if (not ld or (ld.get("status") == "incomplete" and any("Initialized skeleton" in str(x) for x in _as_str_list(ld.get("change_log"))))) else ld
+  c_meta = _jload(Path(args.meta_json), {}) if args.meta_json else {}
+  ex.update(c_meta)
+  tf = [f for f in req_f if f != "result.json"] or sorted(p.name for p in out_d.iterdir() if p.is_file() and p.name != "result.json")
+  delivs = [dict(file=rel, size_bytes=(out_d / rel).stat().st_size, sha256=sha256_file(out_d / rel)) for rel in tf if (out_d / rel).is_file() and (out_d / rel).stat().st_size > 0]
+  srcs = [dict(file=s["relpath"], sha256=s["sha256"], size_bytes=s["size_bytes"]) for s in (led.get("sources") or [])] or list(ex.get("sources") or [])
+  mcs = led.get("missing_cells") or []
+  mc_tot = int(led.get("missing_cells_total") or len(mcs))
+  seen, miss_i, om_ex = set(), [], max(0, mc_tot - len(mcs))
+  for s in [str(x) for x in _as_str_list(c_meta.get("missing_information") or ([] if led else ex.get("missing_information")))] + [f"{m.get('source_file', '')} row={m.get('row_number', m.get('row_index'))} col={m.get('column')} raw={m.get('raw_value')!r} (omitted)" for m in mcs]:
+    if s not in seen:
+      seen.add(s)
+      if len(miss_i) < 40: miss_i.append(s)
+      else: om_ex += 1
+  if om_ex > 0: miss_i.append(f"... and {om_ex} more omitted missing cell(s) (total={mc_tot}; see source_ledger.json)")
+  sg, pg, gg, bg = sa.get, pa.get, ga.get, ba.get
+  svg_sha, emap = sg("svg_sha256"), dict(map_obj)
+  sha_ok = bool(svg_sha) and not sha_stale
+  if _isf(svg_p):
+    emap.update(svg_file=_rel(svg_p, out_d), total_svg_groups=sg("total_svg_groups", 0), svg_layers=sg("layers", []))
+    if not sha_stale:
+      emap["svg_sha256"] = svg_sha
+      if _isf(map_p):
+        _jdump(map_p, emap)
+        mrel = _rel(map_p, out_d)
+        for d in delivs:
+          if d["file"] == mrel: d["size_bytes"], d["sha256"] = map_p.stat().st_size, sha256_file(map_p)
+  dd = _jload(diff_p, {})
+  pres_v = pres_a.get("preserved_regions", []) if pres_a else (dd.get("preserved_regions") if dd.get("preserved_regions") is not None else ex.get("preserved_regions"))
+  chg = _as_str_list(c_meta.get("change_log") or dd.get("changed_elements") or ex.get("change_log")) or [f"Generated and verified deliverables for {cid}"]
+  ed_src = c_meta.get("editable_source") or (_rel(svg_p, out_d) if _isf(svg_p) else ex.get("editable_source", ""))
+  tbl_p = next((out_d / f for f in req_f if "table" in f.lower() and f.lower().endswith(".json") and (out_d / f).is_file()), None)
+  asm = dict(
+    ex, case_id=cid, editable_source=ed_src, exported_files=[d["file"] for d in delivs], deliverables=delivs,
+    sources=srcs, source_records=c_meta.get("source_records") or srcs, change_log=chg, missing_information=miss_i,
+    export_checks=dict(svg_valid=sg("valid_xml", False), svg_text_count=sg("text_count", 0), svg_layers=sg("layers", []), total_svg_groups=sg("total_svg_groups", 0), pdf_valid=pg("valid", False), pdf_backend=pg("backend"), pdf_width_mm=pg("width_mm"), pdf_height_mm=pg("height_mm"), pdf_fonts_count=pg("fonts_count", 0), pdf_extractable_chars=pg("extractable_chars", 0), png_valid=gg("valid", False), png_px=[gg("px_width", 0), gg("px_height", 0)], png_dpi=gg("dpi"), png_non_blank=gg("non_blank", False), png_border_clip_suspected=gg("border_clip_suspected", False)),
+  )
+  for k, p in (("element_mapping_path", map_p), ("edit_diff_path", diff_p), ("extracted_table_path", tbl_p)):
+    if _isf(p): asm.setdefault(k, _rel(p, out_d))
+  if "anomalies_detected" in req_k and "anomalies_detected" not in c_meta and not asm.get("anomalies_detected"): asm["anomalies_detected"] = miss_i
+  if emap: asm["element_mapping"] = emap
+  if pres_v is not None: asm["preserved_regions"] = pres_v
+  for rk in req_k:
+    if rk in ("parse_status", "case_status", "status", "verification_proof", "verification", "uncertainty"): continue
+    if rk not in asm or asm.get(rk) is None: g1_d.append(f"Required result.json key missing/null: {rk}")
+    elif (rk in STRICT_NONEMPTY_KEYS or (rk == "preserved_regions" and pres_ids)) and not asm.get(rk): g1_d.append(f"Required result.json key empty: {rk}")
+  gates, fail_g, ta_blk, all_w, ok_all, c_st = _gates()
+  unc = [u for u in _as_str_list(ex.get("uncertainty")) if "not yet completed" not in str(u) and not str(u).startswith(("Failed QA gate ", "All 6 QA gates passed", "Auxiliary input file(s) failed parsing"))]
+  if p_st == "partial_parse_error": unc.append(_PPE_MSG)
+  for fg in fail_g:
+    if (m := f"Failed QA gate {fg}: {gates[fg]['defects']}") not in unc: unc.append(m)
+  for s in led.get("sources") or []:
+    if (s.get("extracted") or {}).get("ocr_used") and (m := f"OCR fallback used for PDF {s['relpath']}; verified against primary source.") not in unc: unc.append(m)
+  unc = unc or ["All 6 QA gates passed (0 Tier-A blockers); missing source cells omitted without fabrication."]
+  u_rec = int(led["units_reconciled_count"] if led.get("units_reconciled_count") is not None else sum(int((s.get("extracted") or {}).get("units_reconciled_count") or len((s.get("extracted") or {}).get("unit_reconciliations") or [])) for s in (led.get("sources") or [])))
+  ba_ex, ovs, cuts, clps = bg("executed", False), bg("overlaps", []), bg("text_graphic_cuts", []), bg("clipped_texts", [])
+  asm.update(
+    parse_status=p_st, case_status=c_st, status=c_st, uncertainty=unc,
+    verification_proof=dict(
+      parse_status=p_st, case_status=c_st,
+      source_integrity=dict(ledger_sha256_locked=bool(srcs), source_files_verified=len(srcs), units_reconciled_count=u_rec, na_cells_omitted_verified=mc_tot),
+      svg_edit_preservation=dict(mode="preserve_edit" if pres_ids else "create", preserved_regions_verified=sum(1 for r in (pres_v or []) if isinstance(r, dict) and r.get("preserved")), svg_sha256_consistent=sha_ok),
+      visual_geometry_audit=dict(engine="chromium_getBoundingClientRect" if ba_ex else "svg_dom_fallback", tier_a_text_overlaps=len(ovs), tier_a_text_graphic_cuts=len(cuts), clipped_texts=len(clps), min_font_pt=bg("min_font_pt"), cjk_tofu_verified_zero=bool(ba_ex and not bg("cjk_tofu_chars")), png_dpi=gg("dpi"), pdf_embedded_fonts=pg("fonts_count", 0)),
+      qa_tier_summary=dict(tier_a_blockers=ta_blk, tier_b_warnings=len(all_w)),
+    ),
+    verification=dict(all_gates_passed=ok_all, tier_a_blockers=ta_blk, tier_b_warnings=len(all_w), failed_gates=fail_g, warnings=all_w[:15], browser_geometry_executed=ba_ex, browser_overlaps=ovs, browser_text_graphic_cuts=cuts, browser_clipped_texts=clps, gates={k: v["passed"] for k, v in gates.items()}, qa_report="qa_report.json"),
+  )
+  _jdump(res_p, _strip_host_paths(asm))
+  return gates, fail_g, ta_blk, all_w, ok_all, c_st
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Hardened 6-gate Tier-A/B QA verifier & result.json assembler (v1.5).")
-    for fl in ("--input-dir", "--work-dir", "--output-dir"):
-        ap.add_argument(fl, required=True)
-    for fl in ("--svg", "--pdf", "--png", "--pptx", "--script", "--mapping", "--edit-diff", "--ledger", "--preserve-orig", "--preserve-ids", "--require-text", "--forbid-text", "--require-italic", "--meta-json"):
-        ap.add_argument(fl, default="")
-    ap.add_argument("--skip-browser", action="store_true")
-    ap.add_argument("--write-result", action="store_true")
-    args = ap.parse_args()
-
-    input_dir, work_dir, output_dir = Path(args.input_dir).resolve(), Path(args.work_dir).resolve(), Path(args.output_dir).resolve()
-    work_dir.mkdir(parents=True, exist_ok=True)
-    probe_env.ensure_writable_mplconfig(work_dir)
-
-    case_data = json.loads((input_dir / "case.json").read_text(encoding="utf-8-sig")) if (input_dir / "case.json").is_file() else {}
-    resolved = probe_env.resolve_contract_aliases(case_data)
-    required_files, required_keys, constraints = resolved["required_files"], resolved["required_result_keys"], resolved["constraints"]
-    case_id = case_data.get("case_id", input_dir.name)
-    env_probe = json.loads((work_dir / "env_probe.json").read_text(encoding="utf-8")) if (work_dir / "env_probe.json").is_file() else {}
-    fontconfig_file = (env_probe.get("fonts") or {}).get("fontconfig_file")
-
-    svg_list = _auto_pick_list(output_dir, required_files, ".svg", args.svg)
-    pdf_list = _auto_pick_list(output_dir, required_files, ".pdf", args.pdf)
-    png_list = _auto_pick_list(output_dir, required_files, ".png", args.png)
-    pptx_list = _auto_pick_list(output_dir, required_files, ".pptx", args.pptx)
-    script_list = _auto_pick_list(output_dir, required_files, ".py", args.script)
-    svg_p, pdf_p, png_p, pptx_p, script_p = (lst[0] if lst else None for lst in (svg_list, pdf_list, png_list, pptx_list, script_list))
-
-    mapping_p = Path(args.mapping) if args.mapping else (output_dir / "element_mapping.json" if (output_dir / "element_mapping.json").is_file() else None)
-    diff_p = Path(args.edit_diff) if args.edit_diff else (output_dir / "edit_diff.json" if (output_dir / "edit_diff.json").is_file() else None)
-    ledger_p = Path(args.ledger) if args.ledger else (work_dir / "source_ledger.json" if (work_dir / "source_ledger.json").is_file() else None)
-    ledger = json.loads(ledger_p.read_text(encoding="utf-8")) if (ledger_p and ledger_p.is_file()) else {}
-    parse_status = str(ledger.get("parse_status") or env_probe.get("parse_status") or "ok")
-
-    # Gate 1
-    missing_files, invalid_json_files, gate1_defects, gate1_warnings = [], [], [], []
-    for rel in required_files:
-        if rel == "result.json" and args.write_result:
-            continue
-        fp = output_dir / rel
-        if not fp.is_file() or fp.stat().st_size == 0:
-            missing_files.append(rel)
-        elif rel.lower().endswith(".json"):
-            try:
-                json.loads(fp.read_text(encoding="utf-8"))
-            except Exception as exc:
-                invalid_json_files.append(f"{rel}: {exc}")
-    if missing_files:
-        gate1_defects.append(f"Missing/empty required files: {missing_files}")
-    if invalid_json_files:
-        gate1_defects.append(f"Invalid JSON deliverables: {invalid_json_files}")
-
-    forb_texts = [x.strip() for x in args.forbid_text.split(",") if x.strip()]
-    for rel in required_files:
-        if "table" in rel.lower() and rel.lower().endswith(".json") and (output_dir / rel).is_file():
-            try:
-                tobj = json.loads((output_dir / rel).read_text(encoding="utf-8", errors="replace"))
-                if _count_numeric_leaves(tobj) < 1:
-                    gate1_defects.append(f"{rel} contains 0 numeric values")
-                traw = json.dumps(tobj, ensure_ascii=False)
-                for ft in forb_texts:
-                    if ft and ft in traw:
-                        gate1_defects.append(f"{rel} contains forbidden token {ft!r}")
-            except Exception:
-                pass
-
-    # Gate 2
-    preserve_orig_p = Path(args.preserve_orig).resolve() if args.preserve_orig else None
-    preserve_ids_list = [x.strip() for x in args.preserve_ids.split(",") if x.strip()] or [str(x).strip() for x in (constraints.get("frozen_untouched_ids") or []) if str(x).strip()]
-    if preserve_orig_p is None and preserve_ids_list:
-        in_svgs = [fp for fp, _ in probe_env.walk_material_files(input_dir) if fp.suffix.lower() == ".svg"]
-        preserve_orig_p = in_svgs[0] if in_svgs else None
-
-    req_texts = [x.strip() for x in args.require_text.split(",") if x.strip()]
-    req_italics = [x.strip() for x in args.require_italic.split(",") if x.strip()]
-    svg_audit = audit_svg_dom(svg_p, req_texts, forb_texts, req_italics, orig_svg_path=preserve_orig_p) if svg_p else {"exists": False, "defects": ["No SVG output found"], "warnings": []}
-    for extra_svg in svg_list[1:]:
-        svg_audit["defects"].extend(f"{extra_svg.name}: {d}" for d in audit_svg_dom(extra_svg, [], forb_texts, []).get("defects", []))
-
-    preserve_audit: dict[str, Any] | None = None
-    if preserve_orig_p and preserve_ids_list and svg_p and svg_p.is_file():
-        import svg_edit_guard
-
-        preserve_audit = svg_edit_guard.verify_preservation_and_diff(preserve_orig_p, svg_p, preserve_ids_list)
-        if not preserve_audit["source_preserving_verified"]:
-            svg_audit["defects"].extend(preserve_audit["violations"])
-    elif diff_p and diff_p.is_file():
-        try:
-            ddata = json.loads(diff_p.read_text(encoding="utf-8"))
-            if ddata.get("source_preserving_verified") is False:
-                svg_audit["defects"].append(f"edit_diff.json reports violations: {ddata.get('violations')}")
-        except Exception:
-            pass
-
-    # Gate 3 & 4
-    raw_tw = constraints.get("target_width_mm") if constraints.get("target_width_mm") is not None else constraints.get("width_mm")
-    width_bounds = (float(raw_tw) - float(constraints.get("width_tolerance_mm", 12.0)), float(raw_tw) + float(constraints.get("width_tolerance_mm", 12.0))) if raw_tw is not None else None
-    min_dpi = int(constraints.get("min_dpi") or constraints.get("dpi") or 300)
-    pdf_audit = audit_pdf(pdf_p, width_bounds_mm=width_bounds, svg_cjk_chars=svg_audit.get("svg_cjk_chars") or None) if (any(f.lower().endswith(".pdf") for f in required_files) or pdf_p) else {"skipped": True, "defects": [], "warnings": []}
-    for extra_pdf in pdf_list[1:]:
-        pdf_audit["defects"].extend(f"{extra_pdf.name}: {d}" for d in audit_pdf(extra_pdf, width_bounds_mm=width_bounds).get("defects", []))
-
-    svg_w_mm = None
-    if svg_p and svg_p.is_file():
-        try:
-            svg_w_mm = cp.parse_svg_dimensions_mm(svg_p)[0]
-        except Exception:
-            pass
-    eff_width_mm = float(raw_tw) if raw_tw is not None else (float(svg_w_mm) if svg_w_mm else 90.0)
-    png_audit = audit_png(png_p, min_dpi=min_dpi, eff_width_mm=eff_width_mm) if (any(f.lower().endswith(".png") for f in required_files) or png_p) else {"skipped": True, "defects": [], "warnings": []}
-    for extra_png in png_list[1:]:
-        png_audit["defects"].extend(f"{extra_png.name}: {d}" for d in audit_png(extra_png, min_dpi=min_dpi, eff_width_mm=eff_width_mm).get("defects", []))
-    pptx_audit = audit_pptx(pptx_p) if pptx_p else {"skipped": True, "defects": [], "warnings": []}
-    png_audit["defects"].extend(pptx_audit.get("defects", []))
-    png_audit["warnings"].extend(pptx_audit.get("warnings", []))
-
-    # Gate 5 & 6
-    pw_cached_ok = (env_probe.get("environment") or {}).get("playwright_launch_ok", True)
-    browser_audit: dict[str, Any] = {"executed": False, "skipped": True, "defects": [], "warnings": []}
-    if not args.skip_browser and pw_cached_ok is not False and svg_p and svg_p.is_file():
-        browser_audit = audit_browser_geometry(svg_p, fontconfig_file=fontconfig_file, orig_svg_path=preserve_orig_p, preserve_ids=preserve_ids_list)
-    script_audit = audit_script_reproducibility(script_p) if (any(f.lower().endswith(".py") for f in required_files) or script_p) else {"skipped": True, "defects": [], "warnings": []}
-    for extra_sc in script_list[1:]:
-        script_audit["defects"].extend(f"{extra_sc.name}: {d}" for d in audit_script_reproducibility(extra_sc).get("defects", []))
-
-    def _compute_gates() -> tuple[dict[str, Any], list[str], int, list[str], bool, str]:
-        g = {
-            "gate1_contract_files": {"passed": not gate1_defects, "defects": list(gate1_defects), "warnings": list(gate1_warnings)},
-            "gate2_svg_domain_editability": {"passed": not svg_audit.get("defects"), "defects": list(svg_audit.get("defects", [])), "warnings": list(svg_audit.get("warnings", []))},
-            "gate3_pdf_compliance": {"passed": not pdf_audit.get("defects"), "defects": list(pdf_audit.get("defects", [])), "warnings": list(pdf_audit.get("warnings", []))},
-            "gate4_png_pptx_compliance": {"passed": not png_audit.get("defects"), "defects": list(png_audit.get("defects", [])), "warnings": list(png_audit.get("warnings", []))},
-            "gate5_browser_geometry": {"passed": not browser_audit.get("defects"), "executed": browser_audit.get("executed", False), "defects": list(browser_audit.get("defects", [])), "warnings": list(browser_audit.get("warnings", []))},
-            "gate6_script_hygiene": {"passed": not script_audit.get("defects"), "defects": list(script_audit.get("defects", [])), "warnings": list(script_audit.get("warnings", []))},
-        }
-        fg = [k for k, v in g.items() if not v["passed"]]
-        ta = sum(len(v["defects"]) for v in g.values())
-        ws = [w for v in g.values() for w in v.get("warnings", [])]
-        ok = (ta == 0) and (parse_status not in ("parse_error", "missing_source"))
-        cs = "blocked" if parse_status in ("parse_error", "missing_source") else ("complete" if ok else ("partial" if (svg_audit.get("valid_xml") and (pdf_audit.get("valid") or png_audit.get("valid"))) else "incomplete"))
-        return g, fg, ta, ws, ok, cs
-
-    gates, failed_gates, tier_a_blockers, all_warnings, all_passed, case_status = _compute_gates()
-
-    if args.write_result:
-        res_path = output_dir / "result.json"
-        existing: dict[str, Any] = {}
-        if res_path.is_file():
-            try:
-                loaded = json.loads(res_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    is_skel = loaded.get("status") == "incomplete" and any("Initialized skeleton" in str(x) for x in (loaded.get("change_log") or []))
-                    if not is_skel:
-                        existing = loaded
-            except Exception:
-                pass
-        caller_meta: dict[str, Any] = {}
-        if args.meta_json and Path(args.meta_json).is_file():
-            m = json.loads(Path(args.meta_json).read_text(encoding="utf-8"))
-            if isinstance(m, dict):
-                caller_meta = m
-                existing.update(m)
-
-        target_files = [f for f in required_files if f != "result.json"] or sorted(p.name for p in output_dir.iterdir() if p.is_file() and p.name != "result.json")
-        deliverables = [{"file": rel, "size_bytes": (output_dir / rel).stat().st_size, "sha256": sha256_file(output_dir / rel)} for rel in target_files if (output_dir / rel).is_file() and (output_dir / rel).stat().st_size > 0]
-        sources_list = existing.get("sources") or [{"file": s["relpath"], "sha256": s["sha256"], "size_bytes": s["size_bytes"]} for s in (ledger.get("sources") or [])]
-
-        missing_info = list(existing.get("missing_information") or [])
-        for mc in ledger.get("missing_cells") or []:
-            desc = f"{mc.get('source_file', '')} row={mc.get('row_number', mc.get('row_index'))} col={mc.get('column')} raw={mc.get('raw_value')!r} (omitted)"
-            if desc not in missing_info:
-                missing_info.append(desc)
-
-        def _load_d(p: Path | None) -> dict[str, Any]:
-            if p and p.is_file():
-                try:
-                    d = json.loads(p.read_text(encoding="utf-8"))
-                    return d if isinstance(d, dict) else {}
-                except Exception:
-                    pass
-            return {}
-
-        final_svg_sha = svg_audit.get("svg_sha256")
-        elem_map_val = _load_d(mapping_p)
-        if svg_p and svg_p.is_file():
-            elem_map_val.update({"svg_file": svg_p.name, "svg_sha256": final_svg_sha, "total_svg_groups": svg_audit.get("total_svg_groups", 0), "svg_layers": svg_audit.get("layers", [])})
-            if mapping_p and mapping_p.is_file():
-                mapping_p.write_text(json.dumps(elem_map_val, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                for d in deliverables:
-                    if d["file"] == mapping_p.name:
-                        d["size_bytes"], d["sha256"] = mapping_p.stat().st_size, sha256_file(mapping_p)
-
-        diff_d = _load_d(diff_p)
-        preserved_val = preserve_audit.get("preserved_regions", []) if preserve_audit else (existing.get("preserved_regions") or diff_d.get("preserved_regions"))
-        change_log = list(existing.get("change_log") or diff_d.get("changed_elements") or [f"Generated and verified deliverables for {case_id}"])
-        editable_src = caller_meta.get("editable_source") or (svg_p.name if (svg_p and svg_p.is_file()) else existing.get("editable_source", ""))
-        table_p = next((output_dir / f for f in required_files if "table" in f.lower() and f.lower().endswith(".json") and (output_dir / f).is_file()), None)
-
-        assembled: dict[str, Any] = {**existing, "case_id": case_id, "editable_source": editable_src, "exported_files": [d["file"] for d in deliverables], "deliverables": deliverables, "sources": sources_list, "source_records": existing.get("source_records") or sources_list, "change_log": change_log, "missing_information": missing_info}
-        for k, p in (("element_mapping_path", mapping_p), ("edit_diff_path", diff_p), ("extracted_table_path", table_p)):
-            if p and p.is_file():
-                assembled.setdefault(k, p.name)
-        if "anomalies_detected" in required_keys and "anomalies_detected" not in caller_meta and not assembled.get("anomalies_detected"):
-            assembled["anomalies_detected"] = missing_info
-        if elem_map_val:
-            assembled["element_mapping"] = elem_map_val
-        if preserved_val is not None:
-            assembled["preserved_regions"] = preserved_val
-
-        assembled["export_checks"] = {
-            "svg_valid": svg_audit.get("valid_xml", False), "svg_text_count": svg_audit.get("text_count", 0),
-            "svg_layers": svg_audit.get("layers", []), "total_svg_groups": svg_audit.get("total_svg_groups", 0),
-            "pdf_valid": pdf_audit.get("valid", False), "pdf_backend": pdf_audit.get("backend"),
-            "pdf_width_mm": pdf_audit.get("width_mm"), "pdf_height_mm": pdf_audit.get("height_mm"),
-            "pdf_fonts_count": pdf_audit.get("fonts_count", 0), "pdf_extractable_chars": pdf_audit.get("extractable_chars", 0),
-            "png_valid": png_audit.get("valid", False), "png_px": [png_audit.get("px_width", 0), png_audit.get("px_height", 0)],
-            "png_dpi": png_audit.get("dpi"), "png_non_blank": png_audit.get("non_blank", False),
-            "png_border_clip_suspected": png_audit.get("border_clip_suspected", False),
-        }
-        assembled["verification"] = {"all_gates_passed": all_passed, "gates": {k: v["passed"] for k, v in gates.items()}}
-        assembled["uncertainty"] = [u for u in (existing.get("uncertainty") or []) if "not yet completed" not in str(u)] or ["All 6 QA gates evaluated."]
-        for rk in required_keys:
-            if rk in ("parse_status", "case_status", "status", "verification_proof"):
-                continue
-            val = assembled.get(rk)
-            if rk not in assembled or val is None:
-                gate1_defects.append(f"Required result.json key missing/null: {rk}")
-            elif (rk in STRICT_NONEMPTY_KEYS or (rk == "preserved_regions" and preserve_ids_list)) and not val:
-                gate1_defects.append(f"Required result.json key empty: {rk}")
-
-        gates, failed_gates, tier_a_blockers, all_warnings, all_passed, case_status = _compute_gates()
-        uncertainty = [u for u in (existing.get("uncertainty") or []) if "not yet completed" not in str(u) and not str(u).startswith("Failed QA gate ")]
-        for fg in failed_gates:
-            msg = f"Failed QA gate {fg}: {gates[fg]['defects']}"
-            if msg not in uncertainty:
-                uncertainty.append(msg)
-        for s in ledger.get("sources") or []:
-            if (s.get("extracted") or {}).get("ocr_used"):
-                msg = f"OCR fallback used for PDF {s['relpath']}; verified against primary source."
-                if msg not in uncertainty:
-                    uncertainty.append(msg)
-        if not uncertainty:
-            uncertainty = ["All 6 QA gates passed (0 Tier-A blockers); missing source cells omitted without fabrication."]
-        assembled.update({
-            "parse_status": parse_status, "case_status": case_status, "status": case_status,
-            "verification_proof": {
-                "parse_status": parse_status, "case_status": case_status,
-                "source_integrity": {"ledger_sha256_locked": bool(sources_list), "source_files_verified": len(sources_list), "units_reconciled": True, "na_cells_omitted_verified": len(ledger.get("missing_cells") or [])},
-                "svg_edit_preservation": {"mode": "preserve_edit" if preserve_ids_list else "create", "preserved_regions_verified": sum(1 for r in (preserved_val or []) if isinstance(r, dict) and r.get("preserved")), "svg_sha256_consistent": bool(final_svg_sha and elem_map_val.get("svg_sha256") == final_svg_sha)},
-                "visual_geometry_audit": {"engine": "chromium_getBoundingClientRect" if browser_audit.get("executed") else "svg_dom_fallback", "tier_a_text_overlaps": len(browser_audit.get("overlaps") or []), "tier_a_text_graphic_cuts": len(browser_audit.get("text_graphic_cuts") or []), "clipped_texts": len(browser_audit.get("clipped_texts") or []), "min_font_pt": browser_audit.get("min_font_pt"), "cjk_tofu_verified_zero": bool(browser_audit.get("executed") and not browser_audit.get("cjk_tofu_chars")), "png_dpi": png_audit.get("dpi"), "pdf_embedded_fonts": pdf_audit.get("fonts_count", 0)},
-                "qa_tier_summary": {"tier_a_blockers": tier_a_blockers, "tier_b_warnings": len(all_warnings)},
-            },
-            "verification": {
-                "all_gates_passed": all_passed, "tier_a_blockers": tier_a_blockers, "tier_b_warnings": len(all_warnings),
-                "failed_gates": failed_gates, "warnings": all_warnings[:15],
-                "browser_geometry_executed": browser_audit.get("executed", False),
-                "browser_overlaps": browser_audit.get("overlaps", []),
-                "browser_text_graphic_cuts": browser_audit.get("text_graphic_cuts", []),
-                "browser_clipped_texts": browser_audit.get("clipped_texts", []),
-                "gates": {k: v["passed"] for k, v in gates.items()}, "qa_report": "qa_report.json",
-            },
-            "uncertainty": uncertainty,
-        })
-        res_path.write_text(json.dumps(_strip_host_paths(assembled), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    report = {
-        "case_id": case_id, "parse_status": parse_status, "case_status": case_status,
-        "all_gates_passed": all_passed, "tier_a_blockers": tier_a_blockers, "tier_b_warnings": len(all_warnings),
-        "failed_gates": failed_gates, "gates": gates, "svg": svg_audit, "pdf": pdf_audit, "png": png_audit,
-        "pptx": pptx_audit, "browser_geometry": browser_audit, "script": script_audit, "preservation": preserve_audit,
-    }
-    (work_dir / "qa_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    out_msg = {
-        "all_gates_passed": all_passed, "parse_status": parse_status, "case_status": case_status,
-        "tier_a_blockers": tier_a_blockers, "tier_b_warnings": len(all_warnings), "failed_gates": failed_gates,
-        "next_action": TERMINAL_STOP_CUE if all_passed else "FIX_TIER_A_DEFECTS_IN_ONE_BATCH_AND_REVERIFY",
-        "defects_by_gate": {k: v["defects"][:4] for k, v in gates.items() if v["defects"]},
-        "warnings_preview": all_warnings[:4], "result_json_written": bool(args.write_result),
-    }
-    if all_passed:
-        out_msg["stop_rule"] = "QA GREEN: call read_image on PNG ONCE; if visually clean, emit final summary immediately (do NOT edit, polish, read result.json, or run extra checks)."
-    try:
-        print(json.dumps(out_msg, ensure_ascii=False, separators=(",", ":"))[:5400])
-    except UnicodeEncodeError:
-        print(json.dumps(out_msg, ensure_ascii=True, separators=(",", ":"))[:5400])
-    return 0 if all_passed else 2
-
+  ap = argparse.ArgumentParser(description="Hardened 6-gate Tier-A/B QA verifier & result.json assembler (v2.0).")
+  for fl in "--input-dir --work-dir --output-dir".split(): ap.add_argument(fl, required=True)
+  for fl in "--svg --pdf --png --pptx --script --mapping --edit-diff --ledger --preserve-orig --preserve-ids --require-text --forbid-text --require-italic --meta-json".split(): ap.add_argument(fl, default="")
+  for fl in ("--skip-browser", "--write-result"): ap.add_argument(fl, action="store_true")
+  args = ap.parse_args()
+  in_d, wrk_d, out_d = Path(args.input_dir).resolve(), Path(args.work_dir).resolve(), Path(args.output_dir).resolve()
+  wrk_d.mkdir(parents=True, exist_ok=True); pe.ensure_writable_mplconfig(wrk_d)
+  case_d = _jload(in_d / "case.json", {}, "utf-8-sig")
+  rc = pe.resolve_contract_aliases(case_d)
+  req_f, req_k, cons, cid = rc["required_files"], rc["required_result_keys"], rc["constraints"], case_d.get("case_id", in_d.name)
+  ep = _jload(wrk_d / "env_probe.json", {})
+  fc = (ep.get("fonts") or {}).get("fontconfig_file")
+  svgs, pdfs, pngs, pptxs, scs = (_pick_list(out_d, req_f, e, getattr(args, a)) for e, a in ((".svg", "svg"), (".pdf", "pdf"), (".png", "png"), (".pptx", "pptx"), (".py", "script")))
+  svg_p, pdf_p, png_p, pptx_p, sc_p = (ls[0] if ls else None for ls in (svgs, pdfs, pngs, pptxs, scs))
+  map_p, diff_p = _pick_json(out_d, req_f, args.mapping, "mapping", "element_mapping.json"), _pick_json(out_d, req_f, args.edit_diff, "diff", "edit_diff.json")
+  led_p = Path(args.ledger) if args.ledger else ((wrk_d / "source_ledger.json") if (wrk_d / "source_ledger.json").is_file() else None)
+  led = _jload(led_p, {})
+  p_st, _need = str(led.get("parse_status") or ep.get("parse_status") or "ok"), lambda e, p: bool(p or any(f.lower().endswith(e) for f in req_f))
+  # Gate 1
+  miss_f, bad_j, g1_d, g1_w = [], [], [], ([_PPE_MSG] if p_st == "partial_parse_error" else [])
+  forb_t, req_t, req_it = _csv(args.forbid_text), _csv(args.require_text), _csv(args.require_italic)
+  for rel in req_f:
+    if rel == "result.json" and args.write_result: continue
+    fp = out_d / rel
+    if not fp.is_file() or fp.stat().st_size == 0: miss_f.append(rel)
+    elif rel.lower().endswith(".json"):
+      try:
+        tobj = json.loads(fp.read_text("utf-8"))
+        if "table" in rel.lower():
+          if _num_leaves(tobj) < 1: g1_d.append(f"{rel} contains 0 numeric values")
+          traw = json.dumps(tobj, ensure_ascii=False)
+          g1_d.extend(f"{rel} contains forbidden token {ft!r}" for ft in forb_t if ft in traw)
+      except Exception as exc: bad_j.append(f"{rel}: {exc}")
+  if miss_f: g1_d.append(f"Missing/empty required files: {miss_f}")
+  if bad_j: g1_d.append(f"Invalid JSON deliverables: {bad_j}")
+  # Gate 2
+  orig_p = Path(args.preserve_orig).resolve() if args.preserve_orig else None
+  pres_ids = _csv(args.preserve_ids) or [str(x).strip() for x in (cons.get("frozen_untouched_ids") or []) if str(x).strip()]
+  if orig_p is None and pres_ids: orig_p = next((fp for fp, _ in pe.walk_material_files(in_d) if fp.suffix.lower() == ".svg"), None)
+  is_pres = _isf(orig_p)
+  def _add_ext(t, xp, r): t["defects"].extend(f"{xp.name}: {d}" for d in r.get("defects", [])); t["warnings"].extend(f"{xp.name}: {w}" for w in r.get("warnings", []))
+  def _mrg(t, exts, fn):
+    for xp in exts: _add_ext(t, xp, fn(xp))
+  sa = audit_svg_dom(svg_p, req_t, forb_t, req_it, orig_svg_path=orig_p, preserve_ids=pres_ids) if svg_p else dict(exists=False, defects=["No SVG output found"], warnings=[])
+  _mrg(sa, svgs[1:], lambda p: audit_svg_dom(p, [], forb_t, []))
+  pres_a = None
+  if is_pres and pres_ids and _isf(svg_p):
+    import svg_edit_guard
+    pres_a = svg_edit_guard.verify_preservation_and_diff(orig_p, svg_p, pres_ids)
+    if not pres_a["source_preserving_verified"]: sa["defects"].extend(pres_a["violations"])
+  elif _isf(diff_p) and (dd := _jload(diff_p, {})).get("source_preserving_verified") is False:
+    sa["defects"].append(f"edit_diff.json violations: {dd.get('violations')}")
+  # Gate 3 & 4
+  tw = cons.get("target_width_mm") if cons.get("target_width_mm") is not None else cons.get("width_mm")
+  tol, min_dpi = float(cons.get("width_tolerance_mm", 12.0)), int(cons.get("min_dpi") or cons.get("dpi") or 300)
+  wb = (float(tw) - tol, float(tw) + tol) if tw is not None else None
+  pa = audit_pdf(pdf_p, wb, sa.get("svg_cjk_chars") or None) if _need(".pdf", pdf_p) else _res(skipped=True)
+  _mrg(pa, pdfs[1:], lambda p: audit_pdf(p, wb))
+  def _svg_w(sp):
+    if _isf(sp):
+      try: return float(cp.parse_svg_dimensions_mm(sp)[0])
+      except Exception: pass
+    return None
+  ew = float(tw) if tw is not None else (_svg_w(svg_p) or 90.0)
+  ga = audit_png(png_p, min_dpi, ew, is_pres) if _need(".png", png_p) else _res(skipped=True)
+  for idx, xp in enumerate(pngs[1:], 1): _add_ext(ga, xp, audit_png(xp, min_dpi, (_svg_w(svgs[idx]) if idx < len(svgs) else None) or ew, is_pres))
+  xa = audit_pptx(pptx_p) if pptx_p else _res(skipped=True)
+  _mrg(xa, pptxs[1:], audit_pptx); ga["defects"].extend(xa.get("defects", [])); ga["warnings"].extend(xa.get("warnings", []))
+  # Gate 5 & 6
+  ba = _res(executed=False, skipped=True)
+  if not args.skip_browser and (ep.get("environment") or {}).get("playwright_launch_ok", True) is not False:
+    for i, sp in enumerate(svgs):
+      if not _isf(sp): continue
+      cur = audit_browser_geometry(sp, fc, orig_p if i == 0 else None, pres_ids if i == 0 else None)
+      if i == 0 or ba.get("skipped"): ba = cur
+      else:
+        _add_ext(ba, sp, cur)
+        for k in ("overlaps", "text_graphic_cuts", "clipped_texts"): ba.setdefault(k, []).extend(cur.get(k) or [])
+        ba["cjk_tofu_chars"] = list(dict.fromkeys((ba.get("cjk_tofu_chars") or []) + (cur.get("cjk_tofu_chars") or [])))
+        if (cm := cur.get("min_font_pt")) is not None: ba["min_font_pt"] = cm if ba.get("min_font_pt") is None else min(ba["min_font_pt"], cm)
+        if cur.get("executed"): ba["executed"] = True; ba.pop("skipped", None)
+  sc_a = audit_script_reproducibility(sc_p) if _need(".py", sc_p) else _res(skipped=True)
+  _mrg(sc_a, scs[1:], audit_script_reproducibility)
+  map_obj = _jload(map_p, {})
+  sha_stale = bool(_isf(map_p) and map_obj.get("svg_sha256") and sa.get("svg_sha256") and map_obj.get("svg_sha256") != sa.get("svg_sha256"))
+  if sha_stale: sa["defects"].append("element_mapping.json svg_sha256 is stale vs SVG")
+  if _isf(map_p) and not pres_ids and map_obj.get("elements") and int(map_obj.get("dom_verified_count") or 0) == 0: sa["warnings"].append("element_mapping.json has 0 dom_verified elements; call artist.set_gid()")
+  pr_res = {"pr": {"skipped": True, "warnings": []}, "da": {"skipped": True, "warnings": [], "duplicate_ids": []}}
+  if (prm := _pr()) and _isf(svg_p):
+    for k, attr, kw in (("pr", "reconcile_provenance", dict(ledger=led, mapping=map_obj)), ("da", "audit_svg_design", {})):
+      if hasattr(prm, attr):
+        try: pr_res[k] = getattr(prm, attr)(svg_p, **kw) or {"warnings": []}
+        except Exception as exc: pr_res[k] = {"error": str(exc), "warnings": []}
+    sc_a["warnings"].extend((list(pr_res["pr"].get("warnings") or []) + list(pr_res["da"].get("warnings") or []))[:8])
+  prov_rec, des_aud = pr_res["pr"], pr_res["da"]
+  def _gates():
+    g = {k: dict(passed=not a["defects"], defects=list(a["defects"]), warnings=list(a["warnings"])) for k, a in (("gate1_contract_files", {"defects": g1_d, "warnings": g1_w}), ("gate2_svg_domain_editability", sa), ("gate3_pdf_compliance", pa), ("gate4_png_pptx_compliance", ga), ("gate5_browser_geometry", ba), ("gate6_script_hygiene", sc_a))}
+    g["gate5_browser_geometry"]["executed"] = ba.get("executed", False)
+    fg, ta, ws = [k for k, v in g.items() if not v["passed"]], sum(len(v["defects"]) for v in g.values()), [w for v in g.values() for w in v["warnings"]]
+    blk = p_st in ("parse_error", "missing_source")
+    ok = (ta == 0) and not blk
+    return g, fg, ta, ws, ok, ("blocked" if blk else ("complete" if ok else ("partial" if sa.get("valid_xml") else "incomplete")))
+  gates, fail_g, ta_blk, all_w, ok_all, c_st = _write_result(args, out_d, cid, req_f, req_k, led, p_st, (svg_p, map_p, diff_p), map_obj, sha_stale, pres_ids, pres_a, (sa, pa, ga, ba), g1_d, _gates) if args.write_result else _gates()
+  base = dict(all_gates_passed=ok_all, parse_status=p_st, case_status=c_st, tier_a_blockers=ta_blk, tier_b_warnings=len(all_w), failed_gates=fail_g)
+  _jdump(wrk_d / "qa_report.json", dict(case_id=cid, **base, gates=gates, svg=sa, pdf=pa, png=ga, pptx=xa, browser_geometry=ba, script=sc_a, preservation=pres_a, provenance_reconciliation=prov_rec, design_audit=des_aud))
+  out_msg = dict(**base, next_action=TERMINAL_STOP_CUE if ok_all else "FIX_TIER_A_DEFECTS_IN_ONE_BATCH_AND_REVERIFY", defects_by_gate={k: v["defects"][:4] for k, v in gates.items() if v["defects"]}, warnings_preview=all_w[:4], result_json_written=bool(args.write_result))
+  if ok_all: out_msg["stop_rule"] = "QA GREEN: call read_image on PNG ONCE; if visually clean, emit final summary immediately (do NOT edit, polish, read result.json, or run extra checks)."
+  try: pe.safe_print_json(out_msg, compact_max=5400)
+  except TypeError: pe.safe_print_json(out_msg)
+  return 0 if ok_all else 2
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+  raise SystemExit(main())
