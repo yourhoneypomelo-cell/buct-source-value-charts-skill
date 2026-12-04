@@ -1,0 +1,141 @@
+{
+  "schema_version": "1.5",
+  "description": "Publication-grade scientific chart style presets, colorblind-safe palettes, and generic typography standards for source-value-charts.",
+  "palettes": {
+    "okabe_ito": [
+      "#0072B2",
+      "#E69F00",
+      "#009E73",
+      "#D55E00",
+      "#CC79A7",
+      "#56B4E9",
+      "#F0E442",
+      "#333333"
+    ],
+    "nature_npg": [
+      "#3C5488",
+      "#E64B35",
+      "#00A087",
+      "#4DBBD5",
+      "#F39B7F",
+      "#8491B4",
+      "#91D1C2",
+      "#DC0000"
+    ],
+    "neutral_secondary": [
+      "#D1D5DB",
+      "#6B7280",
+      "#1F2937"
+    ],
+    "control_treatment_high_contrast": {
+      "control": "#4B5563",
+      "treatment_a": "#0072B2",
+      "treatment_b": "#009E73",
+      "positive_control": "#D55E00",
+      "highlight": "#CC79A7",
+      "neutral_line": "#111827",
+      "grid": "#E5E7EB",
+      "missing_marker": "#9CA3AF"
+    }
+  },
+  "presets": {
+    "nature_single": {
+      "width_mm": 89.0,
+      "max_height_mm": 170.0,
+      "default_height_mm": 70.0,
+      "dpi": 300,
+      "font_size_title": 9.5,
+      "font_size_panel_label": 10.5,
+      "font_size_axis_label": 8.5,
+      "font_size_tick": 7.5,
+      "font_size_legend": 7.5,
+      "font_size_annotation": 7.5,
+      "line_width_axes": 0.8,
+      "line_width_data": 1.3,
+      "line_width_error": 0.9,
+      "capsize": 2.5,
+      "palette": "okabe_ito"
+    },
+    "nature_double": {
+      "width_mm": 180.0,
+      "max_height_mm": 225.0,
+      "default_height_mm": 90.0,
+      "dpi": 300,
+      "font_size_title": 11.0,
+      "font_size_panel_label": 12.0,
+      "font_size_axis_label": 9.5,
+      "font_size_tick": 8.5,
+      "font_size_legend": 8.5,
+      "font_size_annotation": 8.0,
+      "line_width_axes": 0.9,
+      "line_width_data": 1.5,
+      "line_width_error": 1.0,
+      "capsize": 3.0,
+      "palette": "okabe_ito"
+    },
+    "science_double": {
+      "width_mm": 184.0,
+      "max_height_mm": 230.0,
+      "default_height_mm": 95.0,
+      "dpi": 300,
+      "font_size_title": 11.0,
+      "font_size_panel_label": 12.0,
+      "font_size_axis_label": 9.5,
+      "font_size_tick": 8.5,
+      "font_size_legend": 8.5,
+      "font_size_annotation": 8.0,
+      "line_width_axes": 0.9,
+      "line_width_data": 1.5,
+      "line_width_error": 1.0,
+      "capsize": 3.0,
+      "palette": "nature_npg"
+    },
+    "cns_cn_double": {
+      "width_mm": 180.0,
+      "max_height_mm": 220.0,
+      "default_height_mm": 96.0,
+      "dpi": 300,
+      "font_size_title": 11.5,
+      "font_size_panel_label": 12.0,
+      "font_size_axis_label": 9.5,
+      "font_size_tick": 8.5,
+      "font_size_legend": 8.5,
+      "font_size_annotation": 8.0,
+      "line_width_axes": 0.9,
+      "line_width_data": 1.5,
+      "line_width_error": 1.0,
+      "capsize": 3.0,
+      "palette": "okabe_ito",
+      "cjk_preferred": true
+    }
+  },
+  "font_priority": {
+    "latin": [
+      "Arial",
+      "Liberation Sans",
+      "Helvetica",
+      "DejaVu Sans",
+      "Noto Sans"
+    ],
+    "cjk": [
+      "WenQuanYi Micro Hei",
+      "WenQuanYi Zen Hei",
+      "Noto Sans CJK SC",
+      "Noto Sans SC",
+      "Source Han Sans SC",
+      "Microsoft YaHei",
+      "SimHei",
+      "DengXian",
+      "SimSun",
+      "Arial Unicode MS"
+    ]
+  },
+  "domain_rules": {
+    "hgnc_human_gene": "UPPERCASE italic (e.g. GENE1, GENE2); render via draw_rich_text() or font-style='italic', NEVER mathtext $...$ which outlines glyphs.",
+    "human_protein": "UPPERCASE upright (e.g. PROT1, GENE1 protein).",
+    "species_binomial": "Italic binomial (e.g. Genus species).",
+    "units_si": "Space between number and unit except % and degree; use true Unicode micro (μ or µ), plus-minus (±), superscript (²), minus (−).",
+    "missing_values": "Never substitute 0 or interpolate NA/NR/ND cells; omit the unmeasured bar/error bar or mark explicitly as NA/NR and record in result.json missing_information and uncertainty.",
+    "editorial_cleanliness": "Keep prompt/CSV/distractor notes exclusively in result.json; use neutral grayscale/hatching for secondary-factor legends."
+  }
+}
