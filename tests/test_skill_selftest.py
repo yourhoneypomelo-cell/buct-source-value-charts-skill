@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bundled standalone synthetic regression tests for `source-value-charts` (v2.1.0).
+"""Bundled standalone synthetic regression tests for `source-value-charts` (v2.2.0).
 
 All fixtures are generated strictly inside temporary directories and clearly
 labeled as synthetic checks (never official challenge cases or outputs).
@@ -259,7 +259,7 @@ class BundledSkillSelfTests(unittest.TestCase):
                 encoding="utf-8",
             )
             map_p = root / "element_mapping.json"
-            cell_key = "materials/large.csv::row76::value"
+            cell_key = "materials/large.csv:row=76:col=value"
             map_p.write_text(
                 json.dumps({
                     "elements": [{
@@ -321,12 +321,130 @@ class BundledSkillSelfTests(unittest.TestCase):
                 cp.build_pptx_preview(
                     out / "synthetic_fig.png", target,
                     title="Synthetic dose response confirms clean inhibition",
-                    caption="Synthetic example figure (n = 4 per group; 100 \u03bcM NA omitted).",
+                    caption="Synthetic example figure (n = 3 per group; 100 \u03bcM NA omitted).",
                     kicker="SYNTHETIC DEMO",
-                    takeaways=["Max inhibition: 72%", "NA cells: 1 omitted", "n = 4"],
+                    takeaways=["Max inhibition: 72%", "NA cells: 1 omitted", "n = 3"],
                     source_note="examples/synthetic_table.json",
                 )
             self.assertEqual(_sha256(p1), _sha256(p2), "PPTX output must be byte-deterministic")
+
+    def test_08_fmt_pvalue_and_rotated_rich_text_order(self) -> None:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from lxml import etree
+        import chart_primitives as cp
+
+        p_sci = cp.fmt_pvalue(1.7e-19)
+        self.assertIn("1.70 \u00d7 10\u207b\u00b9\u2079", p_sci)
+        self.assertNotIn("e-", p_sci.lower())
+        self.assertNotIn("< 0.001", p_sci)
+        p_mid = cp.fmt_pvalue(0.0234)
+        self.assertIn("0.023", p_mid)
+        self.assertNotIn("\u00d7", p_mid)
+
+        with tempfile.TemporaryDirectory(prefix="svc_selftest_rot_") as td:
+            svg_p = Path(td) / "rot.svg"
+            cp.setup_journal_style("nature_single")
+            fig, ax = plt.subplots(figsize=(3.0, 2.4))
+            try:
+                ax.plot([0, 1], [0, 1])
+                cp.draw_rich_text(
+                    ax, -0.14, 0.5,
+                    [("Relative ", {}), ("GENE1", {"italic": True}), (" level", {})],
+                    rotation=90, gid="rot_y", fontsize=8.5,
+                )
+                cp.save_clean_svg(fig, svg_p)
+            finally:
+                plt.close(fig)
+            root = etree.parse(str(svg_p)).getroot()
+            grps = root.xpath(".//*[local-name()='g' and @id='rot_y']")
+            self.assertEqual(len(grps), 1)
+            full_txt = "".join("".join(t.itertext()) for t in grps[0].xpath(".//*[local-name()='text']"))
+            self.assertEqual(full_txt, "Relative GENE1 level")
+            gene_spans = [ts for ts in grps[0].xpath(".//*[local-name()='tspan']") if ts.text == "GENE1"]
+            self.assertEqual(len(gene_spans), 1)
+            self.assertIn("italic", (gene_spans[0].get("style") or "") + (gene_spans[0].get("font-style") or ""))
+
+    def test_09_reconciler_geomean_source_rows_and_filename_snake_case(self) -> None:
+        import provenance_reconciler as pr
+
+        with tempfile.TemporaryDirectory(prefix="svc_selftest_gm_") as td:
+            root = Path(td)
+            inp = root / "input"
+            (inp / "materials").mkdir(parents=True)
+            (inp / "materials" / "reps.csv").write_text("group,conc\nA,2\nA,8\nA,32\n", encoding="utf-8")
+            ledger_p = root / "source_ledger.json"
+            ledger_p.write_text(
+                json.dumps({
+                    "input_dir": str(inp),
+                    "parse_status": "ok",
+                    "sources": [{"relpath": "materials/reps.csv", "kind": "csv", "parse_status": "ok", "tables": []}],
+                }),
+                encoding="utf-8",
+            )
+            svg_p = root / "fig.svg"
+            svg_p.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">'
+                '<rect id="pt_gm" x="10" y="10" width="12" height="20" fill="#0072B2"/>'
+                '<text x="10" y="55" fill="#111827">Source: my_raw_study_data.csv</text>'
+                '<text x="10" y="80" fill="#111827">mean_fold_change_value</text>'
+                '</svg>',
+                encoding="utf-8",
+            )
+
+            def _write_map(name: str, val: float) -> Path:
+                p = root / name
+                p.write_text(
+                    json.dumps({
+                        "elements": [{
+                            "svg_id": "pt_gm",
+                            "source_file": "materials/reps.csv",
+                            "source_rows": [2, 3, 4],
+                            "source_col": "conc",
+                            "aggregation": "geomean",
+                            "value": val,
+                        }],
+                        "cell_to_marks": {"materials/reps.csv:row=2:col=conc": ["pt_gm"]},
+                        "mark_to_cells": {"pt_gm": ["materials/reps.csv:row=2:col=conc"]},
+                    }),
+                    encoding="utf-8",
+                )
+                return p
+
+            res_ok = pr.reconcile_provenance(svg_p, _write_map("map_ok.json", 8.0), ledger_p, input_dir=inp)
+            self.assertEqual(res_ok["layer1_checked"], 1, res_ok)
+            self.assertEqual(res_ok["warnings"], [], res_ok)
+
+            res_bad = pr.reconcile_provenance(svg_p, _write_map("map_bad.json", 14.0), ledger_p, input_dir=inp)
+            self.assertEqual(res_bad["layer1_checked"], 1, res_bad)
+            self.assertTrue(res_bad["warnings"], "Expected spoofed geomean warning")
+
+            da = pr.audit_svg_design(svg_p)
+            snakes = da["raw_snake_case_labels"]
+            self.assertFalse(any("my_raw_study_data.csv" in s for s in snakes), snakes)
+            self.assertTrue(any("mean_fold_change_value" in s for s in snakes), snakes)
+
+    def test_10_rgba_contrast_and_forbid_decimal_boundary(self) -> None:
+        import svg_edit_guard as seg
+        import verify_figure as vf
+
+        svg_src = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60">'
+            '<rect id="hm_c" x="10" y="10" width="40" height="24" fill="#FFFFFF"/>'
+            '<text id="hm_t" x="30" y="25" fill="#FFFFFF">0.12</text>'
+            '</svg>'
+        )
+        with tempfile.TemporaryDirectory(prefix="svc_selftest_rgba_") as td:
+            p = Path(td) / "hm.svg"
+            p.write_text(svg_src, encoding="utf-8")
+            _, root = seg.load_svg(p)
+            seg.update_heatmap_cell(root, "hm_c", "rgba(0,0,0,0.12)", label_id="hm_t", label_text="0.12", auto_contrast=True)
+            self.assertEqual(seg.find_by_id(root, "hm_t").get("fill"), "#111827")
+
+        self.assertFalse(vf._has_forbid("12", "12.5"))
+        self.assertFalse(vf._has_forbid("12", "112"))
+        self.assertTrue(vf._has_forbid("12", "n = 12"))
 
 
 if __name__ == "__main__":

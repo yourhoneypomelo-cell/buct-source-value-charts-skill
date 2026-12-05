@@ -300,7 +300,8 @@ def _inspect_font_file(font_path: str, req_cps: list[int], sci_cps: list[int], f
         best = None
         for idx in idxs:
           r, s, outl, fam_str = _eval_f(ttc.fonts[idx])
-          is_sc = 1 if any(t in fam_str.lower() for t in (" sc", "hans", "gb", "micro hei", "zen hei", "yahei", "simhei")) else 0
+          fl = fam_str.lower()
+          is_sc = 1 if (re.search(r"\bsc\b|cjksc|sanssc|serifsc", fl) or any(t in fl for t in ("hans", "gb", "micro hei", "zen hei", "yahei", "simhei"))) else 0
           key = (round(r, 3), is_sc, 1 if outl == "glyf" else 0, round(s, 3), -idx)
           if best is None or key > (best[0], best[1], 1 if best[3] == "glyf" else 0, best[2], -best[4]):
             best = (round(r, 3), is_sc, round(s, 3), outl, idx)
@@ -599,13 +600,13 @@ def _extract_advisory_task_hints(task_text: str) -> dict[str, Any]:
     hints["mentioned_width_mm"] = round(float(m.group(1)) * mult, 2)
     hints["mentioned_height_mm"] = round(float(m.group(2)) * mult, 2)
   else:
-    if (mw := re.search(r"\b(?:(?i:target|max)?[_\s-]*(?i:width)\s*(?:[:=≤<=]|(?i:of|up to))?\s*)(\d+(?:\.\d+)?)\s*(mm|cm)\b", task_text)):
+    if (mw := re.search(r"\b(?:(?i:target|max)?[_\s-]*(?i:width)\s*(?:<=|[:=≤<]|(?i:of|up to))?\s*)(\d+(?:\.\d+)?)\s*(mm|cm)\b", task_text)):
       v = float(mw.group(1))
       hints["mentioned_width_mm"] = round(v * 10.0, 2) if mw.group(2) == "cm" else v
     elif (m := re.search(r"(\d+(?:\.\d+)?)\s*(mm|cm)\b", task_text)):
       v = float(m.group(1))
       hints["mentioned_width_mm"] = round(v * 10.0, 2) if m.group(2) == "cm" else v
-    if (mh := re.search(r"\b(?:(?i:target|max)?[_\s-]*(?i:height)\s*(?:[:=≤<=]|(?i:of|up to))?\s*)(\d+(?:\.\d+)?)\s*(mm|cm)\b", task_text)):
+    if (mh := re.search(r"\b(?:(?i:target|max)?[_\s-]*(?i:height)\s*(?:<=|[:=≤<]|(?i:of|up to))?\s*)(\d+(?:\.\d+)?)\s*(mm|cm)\b", task_text)):
       v = float(mh.group(1))
       hints["mentioned_height_mm"] = round(v * 10.0, 2) if mh.group(2) == "cm" else v
   if (m := re.search(r"(\d{3,4})\s*dpi\b", task_text, re.IGNORECASE)):
@@ -715,21 +716,33 @@ def resolve_contract_aliases(case_data: dict[str, Any]) -> dict[str, Any]:
     or _schema_keys(oc, allow_props=True, filter_filenames=True)
   )
 
+  def _to_mm(raw: Any, mult: float) -> float | None:
+    if (v := _to_float(raw)) is None:
+      return None
+    if mult == 1.0 and isinstance(raw, str):
+      sl = raw.strip().lower()
+      if re.search(r"(?<![a-z])cm\s*$", sl):
+        mult = 10.0
+      elif re.search(r"(?<![a-z])(?:in|inch|inches)\s*$", sl):
+        mult = 25.4
+    return round(v * mult, 3) if mult != 1.0 else v
+
   srcs = (cons, oc, oc["constraints"] if isinstance(oc.get("constraints"), dict) else {}, fspec, reqs, cd)
-  if (w := next((round(v * m, 3) if m != 1.0 else v for s in srcs for k, m in (("target_width_mm", 1.0), ("width_mm", 1.0), ("width_cm", 10.0), ("width_in", 25.4)) if (v := _to_float(s.get(k))) is not None), None)) is not None:
+  if (w := next((v for s in srcs for k, m in (("target_width_mm", 1.0), ("width_mm", 1.0), ("width_cm", 10.0), ("width_in", 25.4)) if (v := _to_mm(s.get(k), m)) is not None), None)) is not None:
     _set_constraint_num(cons, "width_mm", w)
-  if (h := next((round(v * m, 3) if m != 1.0 else v for s in srcs for k, m in (("target_height_mm", 1.0), ("height_mm", 1.0), ("height_cm", 10.0), ("height_in", 25.4)) if (v := _to_float(s.get(k))) is not None), None)) is not None:
+  if (h := next((v for s in srcs for k, m in (("target_height_mm", 1.0), ("height_mm", 1.0), ("height_cm", 10.0), ("height_in", 25.4)) if (v := _to_mm(s.get(k), m)) is not None), None)) is not None:
     _set_constraint_num(cons, "height_mm", h)
-  if (mh := next((round(v * m, 3) if m != 1.0 else v for s in srcs for k, m in (("max_height_mm", 1.0), ("max_height_cm", 10.0), ("max_height_in", 25.4)) if (v := _to_float(s.get(k))) is not None), None)) is not None:
+  if (mh := next((v for s in srcs for k, m in (("max_height_mm", 1.0), ("max_height_cm", 10.0), ("max_height_in", 25.4)) if (v := _to_mm(s.get(k), m)) is not None), None)) is not None:
     _set_constraint_num(cons, "max_height_mm", mh)
-  if (wt := next((v for s in srcs if (v := _to_float(s.get("width_tolerance_mm"))) is not None), None)) is not None:
+  if (wt := next((v for s in srcs if (v := _to_mm(s.get("width_tolerance_mm"), 1.0)) is not None), None)) is not None:
     _set_constraint_num(cons, "width_tolerance_mm", wt)
   if (dv := next((int(round(v)) for s in srcs for dk in ("dpi", "min_dpi") if (v := _to_float(s.get(dk))) is not None and v > 0), None)) is not None:
     _set_constraint_num(cons, "dpi", dv)
-  if (cand := next((c for s in srcs if (c := s.get("frozen_untouched_ids") or s.get("preserve_ids"))), None)):
-    items = [x.strip() for x in cand.split(",")] if isinstance(cand, str) else [str(x).strip() for x in _as_list(cand)]
-    if (flist := list(dict.fromkeys(x for x in items if x))):
-      cons["frozen_untouched_ids"] = flist
+  for ck, aks in (("frozen_untouched_ids", ("frozen_untouched_ids", "preserve_ids")), ("allowed_edit_ids", ("allowed_edit_ids",))):
+    if (cand := next((c for s in srcs for ak in aks if (c := s.get(ak))), None)):
+      items = [x.strip() for x in cand.split(",")] if isinstance(cand, str) else [str(x).strip() for x in _as_list(cand)]
+      if (flist := list(dict.fromkeys(x for x in items if x))):
+        cons[ck] = flist
   return {"required_files": req_files, "required_result_keys": req_keys, "constraints": cons}
 
 def _zip_office_has_cjk(fp: Path, ext: str) -> bool:
@@ -755,7 +768,12 @@ def _zip_office_has_cjk(fp: Path, ext: str) -> bool:
 
 def inspect_input_contract(input_dir: Path) -> dict[str, Any]:
   cp, tp, ed = input_dir / "case.json", input_dir / "task.md", input_dir / "environment"
-  loaded = json.loads(cp.read_text(encoding="utf-8-sig")) if cp.is_file() else {}
+  loaded: Any = {}
+  if cp.is_file():
+    try:
+      loaded = json.loads(cp.read_text(encoding="utf-8-sig", errors="replace"))
+    except Exception:
+      loaded = {}
   case_data = loaded if isinstance(loaded, dict) else {}
   task_text = tp.read_text(encoding="utf-8-sig", errors="replace") if tp.is_file() else ""
   env_files = [(Path(dp) / fn).relative_to(input_dir).as_posix() for dp, _, fns in (os.walk(ed, followlinks=False) if ed.is_dir() else ()) for fn in sorted(fns)]
@@ -978,12 +996,15 @@ def main() -> int:
         it.update({"viewBox": ex.get("viewBox"), "width": ex.get("width"), "height": ex.get("height"), "layers": [ly["id"] for ly in ex.get("layers", [])[:25]], "text_count": ex.get("text_count")})
       elif k == "pdf":
         all_t = ex.get("merged_tables") or ex.get("tables", [])
+        def _pg_prev(t: str) -> str:
+          caps = [ln.strip()[:140] for ln in t[360:].splitlines() if re.match(r"^\s*(?:Table\s+S?\d+|表\s*S?\d+|续表)", ln, re.I)]
+          return t[:360] + ("\n" + "\n".join(caps[:3]) if caps else "")
         it.update({
           "page_count": ex.get("page_count"), "ocr_used": ex.get("ocr_used"),
           "rows_truncated": any(bool(t.get("rows_truncated")) for t in all_t),
-          "merged_tables": ex.get("merged_tables") or ex.get("tables", [])[:2],
-          "italic_spans_by_page": {str(pg["page"]): pg.get("italic_spans", [])[:15] for pg in ex.get("pages", [])[:4]},
-          "pages_text_preview": {str(pg["page"]): str(pg.get("text") or "")[:650] for pg in ex.get("pages", [])[:3]},
+          "merged_tables": all_t[:5],
+          "italic_spans_by_page": {str(pg["page"]): pg.get("italic_spans", [])[:15] for pg in ex.get("pages", [])[:6]},
+          "pages_text_preview": {str(pg["page"]): _pg_prev(str(pg.get("text") or "")) for pg in ex.get("pages", [])[:6]},
           **({"hybrid_image_pages": ex["hybrid_image_pages"]} if ex.get("hybrid_image_pages") else {}),
         })
       elif k == "json":

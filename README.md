@@ -1,6 +1,6 @@
 # `source-value-charts`
 
-A Harbor-compliant DeepSeek Harness (`dsh`) Skill (**v2.1.0 / M4**) for **publication-grade scientific data chart generation**, **DOM-level source-preserving SVG editing**, and **primary-source PDF/table/Office figure reconstruction**.
+A Harbor-compliant DeepSeek Harness (`dsh`) Skill (**v2.2.0 / M5**) for **publication-grade scientific data chart generation**, **DOM-level source-preserving SVG editing**, and **primary-source PDF/table/Office figure reconstruction**.
 
 ## Architecture
 

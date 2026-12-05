@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Step 2-3: Composable Matplotlib micro-primitives & zero-cairosvg SVG/PPTX CLIs (v2.1)."""
+"""Step 2-3: Composable Matplotlib micro-primitives & zero-cairosvg SVG/PPTX CLIs (v2.2)."""
 from __future__ import annotations
 
 import sys
@@ -48,8 +48,8 @@ _RICH_TEXT_COUNTER = 0
 _LAST_STYLE_META: dict[str, Any] = {}
 __all__ = [
   "setup_journal_style", "apply_axes_style", "draw_rich_text", "annotate_stacked_above",
-  "add_sig_bracket", "save_clean_svg", "fmt_minus", "wcag_text_color",
-  "add_clean_colorbar", "normalize_pptx_package",
+  "add_sig_bracket", "save_clean_svg", "fmt_minus", "fmt_pvalue", "wcag_text_color",
+  "add_clean_colorbar", "mark_missing_point", "normalize_pptx_package",
 ]
 
 def _styles() -> dict[str, Any]:
@@ -179,6 +179,19 @@ def fmt_minus(val_or_str: Any) -> str:
   """Replace ASCII '-' immediately before a digit with Unicode minus (U+2212)."""
   return _MINUS_RE.sub("\u2212", str(val_or_str))
 
+def fmt_pvalue(p: Any, digits: int = 2, prefix: str = "p = ") -> str:
+  """Format p-value with Unicode × and superscript exponent."""
+  try: pv = float("nan") if (p is None or isinstance(p, bool)) else float(p)
+  except (TypeError, ValueError): return f"{prefix}NR"
+  if not math.isfinite(pv) or pv < 0: return f"{prefix}NR"
+  d, rp = max(0, int(digits)), prefix.rstrip()
+  lt = f"{rp[:-1].rstrip()} < " if rp.endswith("=") else f"{prefix}< "
+  if pv == 0 or (pv < 1e-3 and 10.0 ** (exp := math.floor(math.log10(pv))) == 0): return f"{lt}10\u207b\u00b9\u2076"
+  if pv >= 1e-3: return f"{prefix}{pv:.{d if pv >= 0.1 else max(3, d)}f}"
+  m = pv / (10.0 ** exp)
+  if round(m, d) >= 10: exp, m = exp + 1, 1.0
+  return f"{prefix}{m:.{d}f} \u00d7 10{str(exp).translate(_SUP_TRANS)}"
+
 def _rgb_lum(col: Any) -> float:
   if isinstance(col, str):
     s = col.strip()
@@ -217,11 +230,15 @@ def add_clean_colorbar(
     if getattr(art, "get_rasterized", lambda: False)(): art.set_rasterized(False)
   cb.outline.set_linewidth(0.5); cb.outline.set_edgecolor("#6B7280")
   if ticks is not None: cb.set_ticks(ticks)
+  from matplotlib.colors import LogNorm
+  is_log = isinstance(getattr(mappable, "norm", None), LogNorm)
   def _f(v: float, _p: Any = None) -> str:
     if not math.isfinite(v): return ""
+    if is_log: return _format_log_tick(float(v))
     vr = round(float(v), 10)
     if abs(vr) < 1e-12: return "0"
     b = f"{abs(vr):.4g}"
+    if "e" in b.lower(): b = _format_log_tick(abs(vr))
     return f"\u2212{b}" if vr < 0 else (f"+{b}" if symmetric_pm else b)
   cb.formatter = mt.FuncFormatter(_f); cb.update_ticks()
   cb.ax.tick_params(labelsize=fontsize, length=2.5, width=0.5, color="#6B7280", labelcolor="#111827", pad=2.5)
@@ -277,7 +294,7 @@ def setup_journal_style(style: str = "nature_double", cjk: bool = False, env_pro
   })
   cjk_chr, fc = bool(cjk and fi.get("pdf_cjk_via_chromium")), fi.get("fontconfig_file")
   _LAST_STYLE_META.clear()
-  _LAST_STYLE_META.update({"cjk": cjk, "font_chain": list(ch), "latin_chain": list(lat), "pdf_cjk_via_chromium": cjk_chr, "fontconfig_file": fc, "playwright_launch_ok": pw_ok, "playwright_pdf_ok": pw_pdf})
+  _LAST_STYLE_META.update({"cjk": cjk, "font_chain": list(ch), "latin_chain": list(lat), "latin_recommended": fi.get("latin_recommended"), "cjk_recommended": fi.get("cjk_recommended"), "pdf_cjk_via_chromium": cjk_chr, "fontconfig_file": fc, "playwright_launch_ok": pw_ok, "playwright_pdf_ok": pw_pdf})
   return {
     "preset": p, "palette": pal, "semantic": sem, "font_size_suptitle": f_sup, "font_size_panel_title": f_pan,
     "font_size_subtitle": f_sub, "font_size_footnote": f_ft, "font_chain": ch, "latin_chain": lat,
@@ -287,7 +304,8 @@ def setup_journal_style(style: str = "nature_double", cjk: bool = False, env_pro
 # 2 / 6
 def apply_axes_style(
   ax: Any, *, panel_label: str | None = None, title: str | None = None, gid: str | None = None,
-  grid_y: bool = False, refline_y: float | None = None, label_x_pt: float | None = None,
+  xlabel: str | None = None, ylabel: str | None = None,
+  grid_y: bool = False, grid_x: bool = False, refline_y: float | None = None, label_x_pt: float | None = None,
 ) -> Any:
   import matplotlib as mpl
   from matplotlib.transforms import offset_copy
@@ -296,9 +314,11 @@ def apply_axes_style(
     if sp in ax.spines: ax.spines[sp].set_visible(False); has_tr = True
   try: ax.tick_params(**({"direction": "out", "top": False, "right": False} if has_tr else {"direction": "out"}))
   except Exception: pass
-  if grid_y: ax.set_axisbelow(True); ax.grid(axis="y", color="#E5E7EB", linewidth=0.5, zorder=0)
+  if grid_y or grid_x: ax.set_axisbelow(True); ax.grid(axis=("both" if grid_y and grid_x else ("y" if grid_y else "x")), color="#E5E7EB", linewidth=0.5, zorder=0)
   if refline_y is not None: ax.axhline(refline_y, color="#9CA3AF", linewidth=0.8, linestyle="--", zorder=1)
   if gid: ax.set_gid(str(gid))
+  if xlabel is not None: ax.set_xlabel(xlabel)
+  if ylabel is not None: ax.set_ylabel(ylabel)
   if title: ax.set_title(title, pad=7, loc="left", fontweight="medium", color="#1F2937", linespacing=1.5)
   if panel_label:
     rl = str(panel_label)
@@ -352,8 +372,8 @@ def draw_rich_text(
       if fam := sd.get("fontfamily", sd.get("family")): tp["fontfamily"] = fam
       elif nf := _resolve_text_font(part, fs, fw, rc, cjk_m, lat)[0]: tp["fontfamily"] = nf
       ch.append(TextArea(part, textprops=tp))
-    if rot is not None and len(ch) > 1 and abs((rot % 360.0) - 90.0) < 1e-3:
-      return VPacker(children=list(reversed(ch)), align="center", pad=0.0, sep=0.0)
+    if rot is not None and len(ch) > 1 and (rdeg := int(round(rot)) % 360) in (90, 270) and abs((rot % 360.0) - rdeg) < 1e-3:
+      return VPacker(children=(list(reversed(ch)) if rdeg == 90 else ch), align="center", pad=0.0, sep=0.0)
     return HPacker(children=ch, align="baseline", pad=0.0, sep=0.0)
   pkr: Any = _row(lsegs[0] if lsegs else []) if len(lsegs) <= 1 else VPacker(children=[_row(r) for r in lsegs], align=(ha if ha in ("left", "center", "right") else "center"), pad=0.0, sep=max(1.5, float(fontsize) * max(0.2, lsp - 1.1)))
   is_fig, use_box = hasattr(target, "transFigure") and not hasattr(target, "transData"), isinstance(bbox, dict) and bool(bbox)
@@ -393,6 +413,26 @@ def add_sig_bracket(
   txt = ax.text(0.5 * (x1 + x2), y, str(text), transform=tr_txt, ha="center", va="bottom", fontsize=fontsize, color=color, zorder=zorder + 1, bbox={"boxstyle": "round,pad=0.12", "facecolor": "white", "alpha": 0.92, "edgecolor": "none"})
   return {"line": line, "ticks": ticks, "text": txt}
 
+def mark_missing_point(ax: Any, x: float, y_ref: float, label: str = "NA", color: str = "#6B7280", dx: float = 0.0, dy: float = 0.0, fontsize: float = 7.0, gid: str | None = None) -> dict[str, Any]:
+  from matplotlib.transforms import offset_copy
+  mk = ax.plot([x], [y_ref], "o", ms=5.2, mfc="white", mec=color, mew=0.95, zorder=5, clip_on=False)[0]
+  oy = 6.0 if (not dx and not dy) else float(dy)
+  txt = ax.text(x, y_ref, str(label), transform=offset_copy(ax.transData, fig=ax.figure, x=float(dx), y=oy, units="points"), fontsize=fontsize, color=color, ha=("left" if dx > 0 else "right" if dx < 0 else "center"), va=("center" if dx and not dy else "top" if oy < 0 else "bottom"), zorder=6, bbox={"boxstyle": "round,pad=0.1", "fc": "white", "alpha": 0.92, "ec": "none"}) if str(label) else None
+  if gid:
+    mk.set_gid(str(gid))
+    if txt is not None: txt.set_gid(f"{gid}_label")
+  return {"marker": mk, "text": txt}
+
+def _text_xy(tn: Any) -> tuple[float, float]:
+  def _pf(s):
+    try: return float(s.split()[0]) if s and s.strip() else None
+    except ValueError: return None
+  x, y, tf, n = _pf(tn.get("x")), _pf(tn.get("y")), tn.get("transform") or "", r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+  if x is None or y is None:
+    if m := (re.search(rf"translate\(\s*({n})(?:[\s,]+({n}))?\s*\)", tf) or re.search(rf"rotate\(\s*{n}[\s,]+({n})[\s,]+({n})\s*\)", tf)):
+      x, y = (_pf(m.group(1)) if x is None else x), (_pf(m.group(2) or "0") if y is None else y)
+  return (x or 0.0, y or 0.0)
+
 def _merge_rich_text_groups(root: Any) -> int:
   from lxml import etree
   _fs = lambda d: "; ".join(f"{k}: {v}" for k, v in d.items() if v)
@@ -400,11 +440,12 @@ def _merge_rich_text_groups(root: Any) -> int:
   for g in root.xpath(".//*[local-name()='g' and starts-with(@id, 'rich_text_')]"):
     tns = [t for t in g.xpath(".//*[local-name()='text']") if isinstance(t.tag, str)]
     if not tns: continue
-    rot90 = len(tns) > 1 and all(re.search(r"rotate\(\s*-90(?:\.0+)?\b", t.get("transform") or "") for t in tns)
+    rot90 = len(tns) > 1 and all(re.search(r"rotate\(\s*(?:-90|\+?270)(?:\.0+)?(?:\s|,|\))", t.get("transform") or "") for t in tns)
+    rot270 = (not rot90) and len(tns) > 1 and all(re.search(r"rotate\(\s*(?:\+?90|-270)(?:\.0+)?(?:\s|,|\))", t.get("transform") or "") for t in tns)
+    rot_v = rot90 or rot270
     lines: list[tuple[float, list[Any]]] = []
-    for tn in (sorted(tns, key=lambda t: -float(t.get("y") or 0.0)) if rot90 else tns):
-      try: kv = float(tn.get("x" if rot90 else "y") or 0.0)
-      except ValueError: kv = 0.0
+    for tn in (sorted(tns, key=lambda t: (-_text_xy(t)[1] if rot90 else _text_xy(t)[1])) if rot_v else tns):
+      kv = _text_xy(tn)[0 if rot_v else 1]
       if lines and abs(kv - lines[-1][0]) <= 1.5: lines[-1][1].append(tn)
       else: lines.append((kv, [tn]))
     built = []
@@ -452,11 +493,12 @@ def _sanitize_svg_glyph_fonts(root: Any) -> int:
     raw = (el.text or "") if (el.tag.endswith("}tspan") or len(el)) else "".join(el.itertext())
     if not raw or ("\u2212" not in raw and not _SUP_SUB_RE.search(raw)): continue
     st = parse_style_dict(el.get("style") or "")
-    fams = [x.strip().strip("'\"") for x in (st.get("font-family") or el.get("font-family") or "").split(",") if x.strip()]
+    rf = st.get("font-family") or el.get("font-family") or (m.group(1) if (m := re.search(r"\d+(?:\.\d+)?(?:px|pt|em|rem|%)(?:\s*/\s*[\d.a-z%]+)?\s+(.+)$", st.get("font") or "", re.I)) else "")
+    fams = [x.strip().strip("'\"") for x in rf.split(",") if x.strip()]
     if not fams or fams[0].lower() == "dejavu sans" or not _chars_need_dejavu(raw, FontProperties(family=fams)): continue
     val = ", ".join(["'DejaVu Sans'"] + [f"'{x}'" if " " in x else x for x in fams if x.lower() != "dejavu sans"])
-    if "font-family" in st or not el.get("font-family"):
-      st["font-family"] = val; el.set("style", "; ".join(f"{k}: {v}" for k, v in st.items() if v))
+    if "font-family" in st or "font" in st or not el.get("font-family"):
+      st.pop("font-family", None); st["font-family"] = val; el.set("style", "; ".join(f"{k}: {v}" for k, v in st.items() if v))
     else: el.set("font-family", val)
     fixed += 1
   return fixed
@@ -523,6 +565,7 @@ def _sanitize_figure_texts(fig: Any) -> dict[str, int]:
     ax = q.pop(0)
     if id(ax) in ax_seen: continue
     ax_seen.add(id(ax)); q.extend(getattr(ax, "child_axes", ()) or ())
+    if (lg := ax.get_legend()) is not None: nodes.extend(lg.get_texts())
     for axis in (ax.xaxis, ax.yaxis):
       nodes.append(axis.get_offset_text())
       for tk in list(axis.get_major_ticks()) + list(axis.get_minor_ticks()): nodes.extend((tk.label1, tk.label2))
@@ -532,6 +575,8 @@ def _sanitize_figure_texts(fig: Any) -> dict[str, int]:
     if txt is None or id(txt) in seen_t: continue
     seen_t.add(id(txt))
     if not (s := txt.get_text()): continue
+    if "\n" in s and float(txt.get_linespacing() if hasattr(txt, "get_linespacing") else getattr(txt, "_linespacing", 1.2)) <= 1.26:
+      txt.set_linespacing(1.42)
     fams = txt.get_fontfamily()
     cur = list(dict.fromkeys(x for f in (fams if isinstance(fams, (list, tuple)) else [fams]) for x in (rc if str(f or "").strip().lower() in ("sans-serif", "sans") else ([str(f).strip()] if str(f or "").strip() else [])))) or rc
     nf, it_sw, tf_sw = _resolve_text_font(s, txt.get_fontstyle(), str(txt.get_fontweight()), cur, cjk_m, lat)
@@ -593,9 +638,12 @@ def write_element_mapping(
     rr = el.get("source_refs")
     refs = [str(r).strip() for r in rr if str(r).strip()] if isinstance(rr, list) else ([str(el["source_ref"]).strip()] if el.get("source_ref") else [])
     if not refs:
-      pts = [f"{px}{str(el[k]).strip()}" for k, px in (("source_file", ""), ("source_sheet", ""), ("sheet", ""), ("source_row", "row="), ("source_col", "col=")) if not (k == "sheet" and el.get("source_sheet")) and el.get(k) is not None and str(el[k]).strip()]
-      if not pts and el.get("entity") is not None: pts.append(f"entity={str(el['entity']).strip()}")
-      refs = [":".join(pts)] if pts else []
+      pfx = [str(el[k]).strip() for k in ("source_file", "source_sheet", "sheet") if not (k == "sheet" and el.get("source_sheet")) and el.get(k) is not None and str(el[k]).strip()]
+      sfx = [f"col={str(el['source_col']).strip()}"] if el.get("source_col") is not None and str(el["source_col"]).strip() else []
+      rws = [str(r).strip() for r in (el.get("source_rows") if isinstance(el.get("source_rows"), (list, tuple)) else ()) if r is not None and str(r).strip()]
+      if el.get("source_row") is not None and (sr := str(el["source_row"]).strip()) and sr not in rws: rws.insert(0, sr)
+      pts = [*pfx, *sfx] or ([f"entity={str(el['entity']).strip()}"] if el.get("entity") is not None else [])
+      refs = [":".join([*pfx, f"row={r}", *sfx]) for r in rws] if rws else ([":".join(pts)] if pts else [])
     for ref in refs:
       if sid not in (ms := c2m.setdefault(ref, [])): ms.append(sid)
       if ref not in (cs := m2c.setdefault(sid, [])): cs.append(ref)
@@ -625,9 +673,11 @@ def save_clean_svg(
     warnings.filterwarnings("ignore", message=r"Glyph .* missing from font")
     fig.canvas.draw()
   live_w = _audit_live_axes(fig); _sanitize_figure_texts(fig)
+  import matplotlib as mpl
   kw: dict[str, Any] = {"facecolor": fig.get_facecolor(), **({"bbox_inches": bbox_inches} if bbox_inches is not None else {})}
   def _build_svg(t: Path):
-    fig.savefig(t, format="svg", metadata={"Date": None}, **kw)
+    with mpl.rc_context({"svg.hashsalt": mpl.rcParams.get("svg.hashsalt") or "source-value-charts-v2.2"}):
+      fig.savefig(t, format="svg", metadata={"Date": None}, **kw)
     tree, rt = _parse_svg_tree(t)
     mg = _merge_rich_text_groups(rt); _sanitize_svg_glyph_fonts(rt)
     for oid, nid in (group_renames or {}).items():
@@ -781,7 +831,7 @@ def render_svg_to_pdf_and_png(
   svg_hash, px_w, svg_clean = sha256_file(svg_p), max(64, int(round(w * dpi / 25.4))), sanitize_svg_for_html5(svg_p)
   expect_cjk, attempts = bool(_CJK_RE.search(svg_clean)), []
   backends = [b for b in ([prefer_backend] if prefer_backend != "auto" else ["playwright_chromium", "rsvg-convert", "inkscape", "fitz"]) if b != "cairosvg" and (allow_chromium or b != "playwright_chromium")]
-  sub_env = {**os.environ, **({"FONTCONFIG_FILE": str(fontconfig_file)} if (sys.platform.startswith("linux") and fontconfig_file and Path(fontconfig_file).is_file()) else {})}
+  sub_env = {**os.environ, "SOURCE_DATE_EPOCH": "946684800", **({"FONTCONFIG_FILE": str(fontconfig_file)} if (sys.platform.startswith("linux") and fontconfig_file and Path(fontconfig_file).is_file()) else {})}
   _run = lambda cmd, t=30: subprocess.run(cmd, env=sub_env, check=True, capture_output=True, timeout=t)
   def _adopt(dst, tmp, pre):
     if dst and tmp and not tmp.is_file() and (cs := _file_sig(dst)) is not None and cs != pre: os.replace(dst, tmp)
@@ -842,7 +892,7 @@ def normalize_pptx_package(pptx_path: str | Path) -> Path:
   from lxml import etree
   dst = Path(pptx_path).resolve()
   with zipfile.ZipFile(dst, "r") as zin:
-    entries = [(nm, zin.read(nm)) for nm in sorted(zin.namelist())]
+    entries = [(nm, zin.read(nm)) for nm in sorted(set(zin.namelist()))]
   c_tags = (
     ("{http://purl.org/dc/elements/1.1/}creator", "source-value-charts", 0),
     ("{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}lastModifiedBy", "source-value-charts", 0),
@@ -850,7 +900,7 @@ def normalize_pptx_package(pptx_path: str | Path) -> Path:
     ("{http://purl.org/dc/terms/}modified", "2000-01-01T00:00:00Z", 1),
   )
   def _write(tmp: Path):
-    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zo:
+    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zo:
       for nm, data in entries:
         if nm == "docProps/core.xml":
           try:
@@ -866,7 +916,7 @@ def normalize_pptx_package(pptx_path: str | Path) -> Path:
           except Exception: pass
         zi = zipfile.ZipInfo(filename=nm, date_time=(1980, 1, 1, 0, 0, 0))
         zi.compress_type, zi.create_system, zi.external_attr = zipfile.ZIP_DEFLATED, 3, 0o644 << 16
-        zo.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED)
+        zo.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
   _stage_atomic(dst, _write)
   return dst
 
@@ -890,9 +940,14 @@ def build_pptx_preview(
     try:
       if (ep_p := Path(env_probe_path)).is_file(): ep_f = json.loads(ep_p.read_text(encoding="utf-8")).get("fonts") or {}
     except Exception: pass
+  if not ep_f and not {"latin_recommended", "cjk_recommended"}.issubset(_LAST_STYLE_META):
+    try:
+      ep_f = probe_env.probe_fonts(_styles()) or {}
+      for k in ("latin_recommended", "cjk_recommended", "fontconfig_file"): _LAST_STYLE_META.setdefault(k, ep_f.get(k))
+    except Exception: pass
   fc_file = ep_f.get("fontconfig_file") or _LAST_STYLE_META.get("fontconfig_file")
-  lat = ep_f.get("latin_recommended") or (_LAST_STYLE_META.get("latin_chain") or ["Arial"])[0]
-  cjk = ep_f.get("cjk_recommended") or next((f for f in (_LAST_STYLE_META.get("font_chain") or []) if _is_cjk_font(f)), "Microsoft YaHei" if sys.platform.startswith("win") else "Noto Sans CJK SC")
+  lat = ep_f.get("latin_recommended") or _LAST_STYLE_META.get("latin_recommended") or (_LAST_STYLE_META.get("latin_chain") or ["Arial"])[0]
+  cjk = ep_f.get("cjk_recommended") or _LAST_STYLE_META.get("cjk_recommended") or next((f for f in (_LAST_STYLE_META.get("font_chain") or []) if _is_cjk_font(f)), "Microsoft YaHei" if sys.platform.startswith("win") else "Noto Sans CJK SC")
   ks, ts, cs, ss, ns = (str(v or "").strip() for v in (kicker, title, caption, source_note, slide_num))
   pills = [str(x).strip() for x in (takeaways if isinstance(takeaways, (list, tuple)) else str(takeaways or "").split("|")) if str(x).strip()][:6]
   W, H, MCW, PAD, TOP_Y = 13.333, 7.5, 12.13, 0.11, 0.20
@@ -911,18 +966,35 @@ def build_pptx_preview(
     for pt in (10.5, 10.0, 9.5, 9.0, 8.5, 8.0, 7.5, 7.0):
       if (nd := _est_lines(cs, pt, w) * (pt * 1.28 / 72.0) + 0.04) <= mh: return pt, nd
     return 7.0, mh
+  _ptw = lambda s, pt, b=True: sum((1.02 if ord(c) > 0x2E80 else 0.59) * pt for c in s) * (1.08 if b else 1.0) / 72.0
+  def _lpills(w: float):
+    if not pills: return 8.8, [], False, 0.0
+    gap, pt_u, rws = 0.10, 8.8, []
+    for c in (8.8, 8.2, 7.6, 7.0):
+      pt_u, rws = c, [max(0.85, (tw := _ptw(s, c)) + 0.28, tw / 0.95 + 0.12) for s in pills]
+      if sum(rws) + gap * (len(pills) - 1) <= w: break
+    av = max(0.5, w - gap * (len(pills) - 1))
+    ov = sum(rws) > av
+    ws = [rw * (av / max(sum(rws), 0.1) if ov else 1.0) for rw in rws]
+    if not (ov or any(_ptw(s, pt_u) > max(0.2, pw - 0.12) * 0.96 for s, pw in zip(pills, ws))): return pt_u, ws, False, 0.28
+    nl = max(1, min(3, max(math.ceil(_ptw(s, pt_u) / max(0.2, (pw - 0.12) * 0.96)) for s, pw in zip(pills, ws))))
+    return pt_u, ws, True, (0.28 if nl <= 1 else (0.46 if nl == 2 else 0.62))
   cw, min_cw = MCW, (6.8 if (ts or cs or pills) else 0.0)
-  t_pt, t_h, c_pt, c_h, dw, dh, ch, hdr_h = 18.0, 0.0, 10.0, 0.0, MCW - 2 * PAD, 4.5, 4.72, 0.0
+  hw, t_pt, t_h, c_pt, c_h, dw, dh, ch, hdr_h = MCW, 18.0, 0.0, 10.0, 0.0, MCW - 2 * PAD, 4.5, 4.72, 0.0
+  p_pt, pws, p_wrap, pill_h = 8.8, [], False, 0.0
   for _ in range(3):
-    t_pt, t_h = _fit_t(cw)
-    hdr_h = (0.21 if ks else 0.0) + t_h + (0.15 if (ks or ts) else 0.0) + (0.38 if pills else 0.0)
-    c_pt, c_h = _fit_c(cw, min(1.55, max(0.45, (ft_top - TOP_Y - hdr_h) * 0.28)) if cs else 0.0)
+    hw = max(cw, min(MCW, 11.8))
+    t_pt, t_h = _fit_t(hw)
+    p_pt, pws, p_wrap, pill_h = _lpills(hw)
+    hdr_h = (0.21 if ks else 0.0) + t_h + (0.15 if (ks or ts) else 0.0) + (pill_h + 0.10 if pills else 0.0)
+    c_pt, c_h = _fit_c(hw, min(1.55, max(0.45, (ft_top - TOP_Y - hdr_h) * 0.28)) if cs else 0.0)
     av_h = max(1.8, ft_top - TOP_Y - hdr_h - c_gap - c_h - (0.06 if has_ft else 0.0))
     mw, mh = MCW - 2 * PAD, max(1.5, av_h - 2 * PAD)
     dw, dh = (mw, mw / asp) if (mw / asp <= mh) else (mh * asp, mh)
     ch, cw = dh + 2 * PAD, min(MCW, max(dw + 2 * PAD, min_cw))
-  card_y, card_x = TOP_Y + hdr_h, (W - cw) / 2.0
-  if cs: c_pt, c_h = _fit_c(cw, max(0.28, ft_top - (0.06 if has_ft else 0.0) - (card_y + ch + c_gap)))
+  hw = max(cw, min(MCW, 11.8))
+  hx0, card_y = (W - hw) / 2.0, TOP_Y + hdr_h
+  if cs: c_pt, c_h = _fit_c(hw, max(0.28, ft_top - (0.06 if has_ft else 0.0) - (card_y + ch + c_gap)))
   prs = Presentation()
   prs.slide_width, prs.slide_height = Inches(W), Inches(H)
   sl = prs.slides.add_slide(prs.slide_layouts[6])
@@ -954,32 +1026,28 @@ def build_pptx_preview(
       p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
       p.alignment, p.space_before, p.space_after = al, Pt(0), Pt(1.5 if i < len(ps) - 1 else 0)
       _run(p.add_run(), ln, pt, hx, bold)
-  _rect(0.0, 0.0, W, 0.06, sem["accent_bar"])
+  _rect(hx0, 0.0, hw, 0.06, sem["accent_bar"])
   cy = TOP_Y
-  if ks: _tbox(card_x, cy, cw, 0.20, ks.upper() if ks.isascii() else ks, 8.5, sem["accent_bar"], True); cy += 0.21
-  if ts: _tbox(card_x, cy, cw, t_h, ts, t_pt, sem["text"], True); cy += t_h
-  if ks or ts: _rect(card_x, cy + 0.055, cw, 0.014, sem["card_border"]); cy += 0.15
+  if ks: _tbox(hx0, cy, hw, 0.20, ks.upper() if ks.isascii() else ks, 8.5, sem["accent_bar"], True); cy += 0.21
+  if ts: _tbox(hx0, cy, hw, t_h, ts, t_pt, sem["text"], True); cy += t_h
+  if ks or ts: _rect(hx0, cy + 0.055, hw, 0.014, sem["card_border"]); cy += 0.15
   if pills:
-    gap, p_pt, rws = 0.10, 8.8, []
-    for cand in (8.8, 8.2, 7.6, 7.0):
-      p_pt, rws = cand, [max(0.85, sum((1.05 if ord(c) > 127 else 0.54) * cand / 72.0 for c in s) + 0.28) for s in pills]
-      if sum(rws) + gap * (len(pills) - 1) <= cw: break
-    sc = (cw - gap * (len(pills) - 1)) / max(sum(rws), 0.1) if sum(rws) + gap * (len(pills) - 1) > cw else 1.0
-    px = card_x
-    for s, rw in zip(pills, rws):
-      pw = rw * sc
-      tf = _rect(px, cy, pw, 0.28, "#EEF2F7", "#CBD5E1", 0.6, True).text_frame
-      tf.word_wrap, tf.vertical_anchor, tf.margin_left, tf.margin_right, tf.margin_top, tf.margin_bottom = False, MSO_ANCHOR.MIDDLE, Inches(0.06), Inches(0.06), 0, 0
+    px, vp = hx0, Inches(0.02 if p_wrap else 0)
+    for s, pw in zip(pills, pws):
+      sh = _rect(px, cy, pw, pill_h, "#EEF2F7", "#CBD5E1", 0.6, True)
+      if pill_h > 0.32 and sh.adjustments: sh.adjustments[0] = 0.18
+      tf = sh.text_frame
+      tf.word_wrap, tf.vertical_anchor, tf.margin_left, tf.margin_right, tf.margin_top, tf.margin_bottom = p_wrap, MSO_ANCHOR.MIDDLE, Inches(0.06), Inches(0.06), vp, vp
       p = tf.paragraphs[0]; p.alignment = PP_ALIGN.CENTER
-      _run(p.add_run(), s, p_pt, "#1E293B", True); px += pw + gap
-  _rect(card_x, card_y, cw, ch, "#FFFFFF", sem["card_border"], 0.75)
-  sl.shapes.add_picture(str(png_p), Inches(card_x + (cw - dw) / 2.0), Inches(card_y + PAD), width=Inches(dw), height=Inches(dh))
-  if cs: _tbox(card_x, card_y + ch + c_gap, cw, c_h, cs, c_pt, sem["subtext"])
-  if ss: _tbox(card_x, ft_top, max(1.0, cw - (0.95 if ns else 0.0)), ft_h, ss, 7.5, sem["control"])
-  if ns: _tbox(card_x + cw - 0.90, ft_top, 0.90, ft_h, ns, 7.5, sem["control"], False, PP_ALIGN.RIGHT)
+      _run(p.add_run(), s, p_pt, "#1E293B", True); px += pw + 0.10
+  _rect(hx0, card_y, hw, ch, "#FFFFFF", sem["card_border"], 0.75)
+  sl.shapes.add_picture(str(png_p), Inches(hx0 + (hw - dw) / 2.0), Inches(card_y + PAD), width=Inches(dw), height=Inches(dh))
+  if cs: _tbox(hx0, card_y + ch + c_gap, hw, c_h, cs, c_pt, sem["subtext"])
+  if ss: _tbox(hx0, ft_top, max(1.0, hw - (0.95 if ns else 0.0)), ft_h, ss, 7.5, sem["control"])
+  if ns: _tbox(hx0 + hw - 0.90, ft_top, 0.90, ft_h, ns, 7.5, sem["control"], False, PP_ALIGN.RIGHT)
   if notes: sl.notes_slide.notes_text_frame.text = str(notes)
   _stage_atomic(pptx_p, lambda t: (prs.save(str(t)), normalize_pptx_package(t)))
-  out: dict[str, Any] = {"pptx": pptx_p.as_posix(), "size_bytes": pptx_p.stat().st_size, "pptx_sha256": sha256_file(pptx_p), "has_notes": bool(notes), "card_bounds_in": [round(card_x, 3), round(card_y, 3), round(cw, 3), round(ch, 3)]}
+  out: dict[str, Any] = {"pptx": pptx_p.as_posix(), "size_bytes": pptx_p.stat().st_size, "pptx_sha256": sha256_file(pptx_p), "has_notes": bool(notes), "card_bounds_in": [round(hx0, 3), round(card_y, 3), round(hw, 3), round(ch, 3)]}
   if preview_png:
     prev_p, lo = Path(preview_png).resolve(), shutil.which("soffice") or shutil.which("libreoffice")
     if not lo:

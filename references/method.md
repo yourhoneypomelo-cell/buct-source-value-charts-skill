@@ -6,7 +6,7 @@ Offline reference: architecture, JSON schemas, Gate 1–6 thresholds, non-bar SV
 
 1. **`scripts/probe_env.py`**: Resolves `case.json` aliases (`output_contract`/`result_schema`/`figure_spec`), reads `resources.yaml`, reports `python_packages` & CLIs, routes CJK fonts (`fc-list :lang=zh` + `fontTools` + `$WORK/.fonts.conf`), smoke-checks Chromium, writes early `status="partial"` skeleton `result.json` + verbatim `work/output_contract.snapshot.json`, runs `--extract`, prints `<= 5.5 KB` JSON stdout.
 2. **`scripts/extract_source.py`**: Produces `work/source_ledger.json`: CSV/TSV (`utf-8-sig`/GB18030/decimal-comma), XLSX/XLS (all sheets, merged-cell fill, uncached formulas, 1-based `_row_number`), DOCX/PPTX, JSON, SVG (comment-safe canonical layer SHA-256), PDF (`fitz`+`pdfplumber`+Symbol `mM -> μM`+Poppler+`tesseract` OCR+stitching). Caps `missing_cells` sample at `150` while keeping exact `missing_cells_total` & `missing_cells_by_column`. Non-fatal aux errors -> `partial_parse_error`.
-3. **`scripts/chart_primitives.py`**: Core helpers (`setup_journal_style`, `apply_axes_style`, `draw_rich_text`, `annotate_stacked_above`, `add_sig_bracket`, `save_clean_svg`), polish helpers (`fmt_minus`, `wcag_text_color`, `add_clean_colorbar`), `render-svg` (`playwright -> rsvg-convert -> inkscape -> fitz`, no `cairosvg`), and `build-pptx` (16:9 slide, normalized ZIP/core.xml timestamps, `--preview-png`). Merges `draw_rich_text()` into one `<text xml:space="preserve">` + `<tspan>`s, unrasterizes colorbars, enables `axes.unicode_minus=True`, routes log/`U+207B` (`⁻`) via `DejaVu Sans`, emits bidirectional `element_mapping.json`.
+3. **`scripts/chart_primitives.py`**: Core helpers (`setup_journal_style`, `apply_axes_style(..., xlabel=None, ylabel=None, grid_x=False)`, `draw_rich_text`, `annotate_stacked_above`, `add_sig_bracket`, `save_clean_svg`), polish helpers (`fmt_minus`, `fmt_pvalue`, `mark_missing_point`, `wcag_text_color`, `add_clean_colorbar`), `render-svg` (`playwright -> rsvg-convert -> inkscape -> fitz`, no `cairosvg`), and `build-pptx` (16:9 slide, normalized ZIP/core.xml timestamps, `--preview-png`). Merges `draw_rich_text()` into one `<text xml:space="preserve">` + `<tspan>`s, unrasterizes colorbars, enables `axes.unicode_minus=True`, routes log/`U+207B` (`⁻`) via `DejaVu Sans`, emits bidirectional `element_mapping.json`.
 4. **`scripts/svg_edit_guard.py`**: In-place XML editor keeping namespaces, comments, `viewBox`, and ancestor CTMs. `update_bar(..., label_offset=None)` supports `<rect>`, 4-vertex/zero-height `<path>`, `<polygon>`, `<g>` wraps, nested CTMs, and `<line>`/2-pt `<path>`/compound I-beam `<path>`/`<use>` error bars. Non-bar helpers: `update_point`, `update_polyline_vertex`, `update_heatmap_cell`, `update_legend_swatch`. Read-only `check_axis_overflow`; CTM-locked `verify_preservation_and_diff` (`allowed_edit_ids`).
 5. **`scripts/provenance_reconciler.py`**: Tier-A `TTFont` cmap audit (`U+2070..U+209F`, Greek, math), Tier-B reconciler (raw `Decimal` reread + ledger checks + Y-tick OLS bar read-back + design audit), `--reverse-lookup` CLI.
 6. **`scripts/verify_figure.py`**: 6-gate offline QA writing `work/qa_report.json`, `output/export_checks.json`, and `output/result.json` (`verification_proof`, `six_checkpoints`).
@@ -39,11 +39,11 @@ Verbatim snapshot of resolved `case.json` (`case_id`, `required_files`, `require
   "rich_text_groups_merged": 1, "dom_verified_count": 12,
   "elements": [{"svg_id": "bar_row_2", "source_file": "materials/data.xlsx", "source_sheet": "DoseResponse",
     "source_row": 2, "source_col": "mean", "value": 84.5, "sd": 4.1, "raw": "84.5 ± 4.1"}],
-  "cell_to_marks": {"materials/data.xlsx::DoseResponse::2::mean": ["bar_row_2"]},
-  "mark_to_cells": {"bar_row_2": ["materials/data.xlsx::DoseResponse::2::mean"]}
+  "cell_to_marks": {"materials/data.xlsx:DoseResponse:row=2:col=mean": ["bar_row_2"]},
+  "mark_to_cells": {"bar_row_2": ["materials/data.xlsx:DoseResponse:row=2:col=mean"]}
 }
 ```
-`value: null` is safe for omitted `NA` cells; include `source_sheet` for multi-sheet `.xlsx`; for `pcolormesh`, bind per-cell `<text>` labels via `set_gid()`.
+Keys use single-colon format `file:sheet:row=N:col=C` (omitting `sheet` for CSV/single-table files, e.g. `materials/data.csv:row=2:col=mean`). `value: null` is safe for omitted `NA` cells; include `source_sheet` for multi-sheet `.xlsx`; for `pcolormesh`, bind per-cell `<text>` labels via `set_gid()`. For aggregated marks (e.g. replicate datasets `>50` rows), bind `source_rows` (list of 1-based row indices), `source_range` (`[start, end]`), or `source_filter` (`{col: value}`) together with `aggregation` (`mean|geomean|median|sum|sd|sem|ci_low|ci_high`) instead of dumping raw replicate rows.
 
 ### 2.4 `output/edit_diff.json`
 ```json
@@ -57,11 +57,12 @@ Verbatim snapshot of resolved `case.json` (`case_id`, `required_files`, `require
 }
 ```
 
-### 2.5 `output/export_checks.json`
-Emitted by `verify_figure.py`: `svg_valid`, `svg_text_count`, `svg_layers`, `total_svg_groups`, `pdf_pages`, `pdf_width_mm`, `pdf_embedded_fonts`, `pdf_cjk_retention`, `png_px_width`, `png_px_height`, `png_dpi`, `png_pixel_std`, `png_edge_dark_ratio`, `pptx_valid`, `browser_geometry_executed`.
+### 2.5 `output/export_checks.json` (nested) vs. `result.json["export_checks"]` (flat)
+- **`output/export_checks.json`** *(standalone nested report written by `verify_figure.py`)*: `{schema_version, case_id, case_status, all_gates_passed, tier_a_blockers, tier_b_warnings_count, artifacts, gates, six_checkpoints, provenance_reconciler, design_audit, rerender_check}` — where `artifacts` maps each relative file path to its `type`, `sha256`, `size_bytes`, `svg_sha256`, and format metrics (dimensions, fonts, DPI, slides), and `gates` stores per-gate `{passed, defect_count, defects, warning_count, warnings}`.
+- **`result.json["export_checks"]`** *(embedded flat summary object)*: `{file: "export_checks.json", svg_valid, svg_text_count, svg_layers, total_svg_groups, pdf_valid, pdf_backend, pdf_width_mm, pdf_height_mm, pdf_fonts_count, pdf_extractable_chars, png_valid, png_px, png_dpi, png_non_blank, png_border_clip_suspected, blank_band_pct}`.
 
 ### 2.6 `output/result.json`
-Merges `--meta-json` (`editable_source`, `extracted_table_path`, `missing_information`, `uncertainty`, `change_log`, `preserved_regions`, `edit_diff_path`) with: `case_id`, `status`, `case_status` (`partial`->`complete`/`blocked`), `parse_status`, `deliverables[]` (excludes `result.json`; `file`, `sha256`, `size_bytes`), `exported_files`, `sources`, `source_records`, `element_mapping`, `export_checks`, `verification`, `verification_proof` (per-gate flags, `svg_edit_preservation.svg_sha256_consistent`, `visual_geometry_audit`, optional rerender check), and `six_checkpoints` (`scientific_entities`, `spatial_relations`, `data_encoding`, `legend_notes`, `editable_source`, `export_format`).
+Merges `--meta-json` (`editable_source`, `extracted_table_path`, `missing_information`, `uncertainty`, `change_log`, `preserved_regions`, `edit_diff_path`) with: `case_id`, `status`, `case_status` (`partial`->`complete`/`blocked`), `parse_status`, `deliverables[]` (excludes `result.json`; `file`, `sha256`, `size_bytes`), `exported_files`, `sources`, `source_records`, `element_mapping`, flat `export_checks` (pointer to `export_checks.json`), `verification`, `verification_proof` (per-gate flags, `svg_edit_preservation.svg_sha256_consistent`, `visual_geometry_audit`, optional rerender check, and `six_checkpoints`: `scientific_entities`, `spatial_relations`, `data_encoding`, `legend_annotations`, `editable_source`, `export_format`).
 
 ## 3. Exact 6-Gate Technical Thresholds
 
@@ -76,7 +77,7 @@ Tier-A defects exit `2` (`defects_by_gate`). Tier-B warnings log to `qa_report.j
   - *Line cut*: stroke crossing `18%–82%` perpendicular interior with span `> 4.0 pt`, unless shielded by white halo painted *after* the stroke in SVG DOM order.
   - *Font floor (CTM-scaled)*: `< 6.0 pt` Tier-A; `6.0 <= pt < 7.0` Tier-B (`>= 7.0 pt` target; footnote `7.0 pt`).
   - *Clip*: outside `[-2.5, width_pt + 2.5]` or `[-2.5, height_pt + 2.5]`. *Tofu*: `.notdef` check.
-- **Gate 6 (Script & Tier-B Reconciler)**: `ast.parse()`; `0` runtime installs; `0` host paths (`HOST_PATH_RE`). `parse_error` -> `blocked`; `partial_parse_error`/`partial_ocr`/`degraded_fallback` -> warning + `uncertainty`. Tier-B `provenance_reconciler`: Layer 1 raw `Decimal` reread (`source_sheet`-aware) + ledger check (`NA->num`, `NR-SD->num`, `rel_tol=0.04`, `abs_tol=0.25`); Layer 2 Y-tick OLS bar read-back (`|y1-y0|/|slope|`, skips `< 3` ticks, log, stacked, dual-Y); Design audit (WCAG `4.5:1`, dup IDs, hairlines `< 0.25 pt`).
+- **Gate 6 (Script & Tier-B Reconciler)**: `ast.parse()`; `0` runtime installs; `0` host paths (`HOST_PATH_RE`). `parse_error` -> `blocked`; `partial_parse_error`/`partial_ocr`/`degraded_fallback` -> warning + `uncertainty`. Tier-B `provenance_reconciler`: Layer 1 raw `Decimal` reread (`source_sheet`-aware; single-row `source_row` or aggregated `source_rows`/`source_range`/`source_filter` with `aggregation` in `mean|geomean|median|sum|sd|sem|ci_low|ci_high`) + ledger check (`NA->num`, `NR-SD->num`, `rel_tol=0.04`, `abs_tol=0.25`); Layer 2 Y-tick OLS bar read-back (`|y1-y0|/|slope|`, skips `< 3` ticks, log, stacked, dual-Y); Design audit (WCAG `4.5:1`, dup IDs, hairlines `< 0.35 pt`, raw `snake_case` lint exempting filenames).
 
 ## 4. Non-Bar SVG DOM Editing Examples (`svg_edit_guard.py`)
 
@@ -103,7 +104,7 @@ Error bars accept `<line>`, 2-pt `<path>`, compound I-beam `<path>`, and `<use>`
 
 ```bash
 python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping /app/output/element_mapping.json --reverse-lookup --mark bar_row_2
-python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping /app/output/element_mapping.json --reverse-lookup --cell "materials/data.xlsx::DoseResponse::2::mean" --input-dir /input
+python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping /app/output/element_mapping.json --reverse-lookup --cell "materials/data.xlsx:DoseResponse:row=2:col=mean" --input-dir /input
 python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping /app/output/element_mapping.json --reverse-lookup --row 2 --input-dir /input
 ```
 

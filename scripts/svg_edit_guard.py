@@ -13,7 +13,7 @@ from lxml import etree
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
-from probe_env import ensure_utf8_stdio, parse_style_dict, safe_print_json, sha256_file
+from probe_env import _atomic_write_text, ensure_utf8_stdio, parse_style_dict, safe_print_json, sha256_file
 
 ensure_utf8_stdio()
 
@@ -390,14 +390,121 @@ def _set_a(el, eid, attr, val, chg):
     el.set(attr, val)
 
 
-def _selector_matches_element(sel: str, el) -> bool:
-    tok = re.sub(r"::?[\w-]+(?:\([^)]*\))?|\[[^\]]*\]", "", re.split(r"[\s>+~]+", sel.strip())[-1])
+_AT_STMT_RE = re.compile(r"\s*(@[A-Za-z-]+[^{;]*;)")
+_STRICT_RULE_RE = re.compile(r"\s*([^{};]+?)\s*\{([^{}]*)\}")
+_UNSAFE_SEL_RE = re.compile(r"[+~\[\]]|:(?:not|is|where|has)\(|(?:^|[\s>]):", re.I)
+_CLEAN_CMP_RE = re.compile(r"\*|(?:[A-Za-z][\w-]*)?(?:[#.][\w-]+)*")
+
+
+def _compound_matches(tok: str, el) -> bool:
+    tok = re.sub(r"::?[\w-]+(?:\([^)]*\))?|\[[^\]]*\]", "", tok.strip())
     if not tok:
         return False
     if tok == "*":
         return True
     si, sc, mt = re.findall(r"#([\w-]+)", tok), re.findall(r"\.([\w-]+)", tok), re.match(r"^([A-Za-z][\w-]*)", tok)
-    return bool(si or sc or mt) and (not si or (el.get("id") or "") in si) and (not sc or set(sc).issubset((el.get("class") or "").split())) and (not mt or mt.group(1).lower() == _tag(el).lower())
+    return bool(si or sc or mt) and (not si or all((el.get("id") or "") == i for i in si)) and (not sc or set(sc).issubset((el.get("class") or "").split())) and (not mt or mt.group(1).lower() == _tag(el).lower())
+
+
+def _match_parts(parts, idx: int, el) -> bool:
+    if idx < 0 or not _is_el(el) or not _compound_matches(parts[idx], el):
+        return False
+    if idx == 0 or parts[idx - 1] in ("+", "~"):
+        return True
+    if parts[idx - 1] == ">":
+        return idx >= 2 and _match_parts(parts, idx - 2, el.getparent())
+    cur = el.getparent()
+    while _is_el(cur):
+        if _match_parts(parts, idx - 1, cur):
+            return True
+        cur = cur.getparent()
+    return False
+
+
+def _selector_matches_element(sel: str, el) -> bool:
+    parts = [p for p in re.split(r"\s*([>+~])\s*|\s+", sel.strip()) if p]
+    return bool(parts) and parts[-1] not in (">", "+", "~") and _match_parts(parts, len(parts) - 1, el)
+
+
+def _parse_style_strict(css: str):
+    s = re.sub(r"/\*.*?\*/", "", css or "", flags=re.S)
+    if "/*" in s or "*/" in s:
+        return None
+    rules, ats, pos, n = [], [], 0, len(s)
+    while pos < n and s[pos:].strip():
+        if (ma := _AT_STMT_RE.match(s, pos)):
+            ats.append(re.sub(r"\s+", " ", ma.group(1).strip()))
+            pos = ma.end()
+            continue
+        if not (mr := _STRICT_RULE_RE.match(s, pos)):
+            return None
+        hd, body, pos = mr.group(1).strip(), mr.group(2).strip(), mr.end()
+        if hd.startswith("@"):
+            ats.append(re.sub(r"\s+", " ", f"{hd}{{{body}}}"))
+            continue
+        if "@" in hd:
+            return None
+        decls = {}
+        for ch in body.split(";"):
+            if not (ch := ch.strip()):
+                continue
+            if ":" not in ch:
+                return None
+            k, v = (x.strip() for x in ch.split(":", 1))
+            k = k.lower()
+            if not k or not v or not re.fullmatch(r"[-a-z0-9_]+", k):
+                return None
+            decls[k] = v
+        sels = [re.sub(r"\s+", " ", x.strip()) for x in hd.split(",")]
+        if not sels or any(not x for x in sels):
+            return None
+        if decls:
+            dt = tuple(sorted(decls.items()))
+            rules.extend((sel, dt) for sel in sels)
+    return rules, ats
+
+
+def _scoped_style_edit(u, oe, ee, o_r, e_r, allow, pres):
+    if not allow or (oe is None and ee is None):
+        return None
+    if oe is not None and ee is not None and any(c["field"] != "text" for c in u.get("changes") or ()):
+        return None
+    if (oe is None or ee is None) and (set((ee if oe is None else oe).attrib) - {"type"}):
+        return None
+    op, ep = _parse_style_strict(_txt(oe) if oe is not None else ""), _parse_style_strict(_txt(ee) if ee is not None else "")
+    if op is None or ep is None or op[1] != ep[1]:
+        return None
+    om_r, em_r = {}, {}
+    for s, d in op[0]:
+        om_r.setdefault(s, []).append(d)
+    for s, d in ep[0]:
+        em_r.setdefault(s, []).append(d)
+    added = sorted(s for s in em_r if s not in om_r)
+    removed = sorted(s for s in om_r if s not in em_r)
+    modified = sorted(s for s in om_r if s in em_r and om_r[s] != em_r[s])
+    chs = set(added) | set(removed) | set(modified)
+    if not chs or [r for r in op[0] if r[0] not in chs] != [r for r in ep[0] if r[0] not in chs]:
+        return None
+    def ok_node(n):
+        ids = {a.get("id") for a in _anc(n) if _is_el(a) and a.get("id")}
+        return bool(ids & allow) and not (ids & pres)
+    o_all, e_all = [n for n in o_r.iter() if _is_el(n)], [n for n in e_r.iter() if _is_el(n)]
+    for sel in sorted(chs):
+        if _UNSAFE_SEL_RE.search(sel):
+            return None
+        parts = [p for p in re.split(r"\s*(>)\s*|\s+", sel) if p]
+        if not parts or parts[0] == ">" or parts[-1] == ">" or any(a == ">" == b for a, b in zip(parts, parts[1:])):
+            return None
+        for p in parts:
+            if p != ">":
+                cp = re.sub(r"::?[\w-]+(?:\([^)]*\))?", "", p)
+                if not cp or not _CLEAN_CMP_RE.fullmatch(cp):
+                    return None
+        oh = [n for n in o_all if _match_parts(parts, len(parts) - 1, n)]
+        eh = [n for n in e_all if _match_parts(parts, len(parts) - 1, n)]
+        if not (oh or eh) or any(not ok_node(n) for n in oh) or any(not ok_node(n) for n in eh):
+            return None
+    return {"id": f"unided:{u['id']}", "selectors": sorted(chs), "added": added, "removed": removed, "modified": modified}
 
 
 def _style_rules(root):
@@ -750,27 +857,40 @@ def update_polyline_vertex(root, target_id, index, x, y, coord_space="local"):
     return chg
 
 
-def _parse_color_rgb(s):
+def _parse_color_rgba(s):
     s = (s or "").strip().lower()
     if not s or s in ("none", "transparent") or s.startswith("url("):
         return None
-    if (m := re.fullmatch(r"#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})", s)):
+    if (m := re.fullmatch(r"#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})", s)):
         h = m.group(1)
-        if len(h) == 3:
-            return tuple(int(c * 2, 16) for c in h)
-        return None if len(h) == 8 and h[6:] == "00" else tuple(int(h[i : i + 2], 16) for i in (0, 2, 4))
+        vs = [int(c * 2, 16) for c in h] if len(h) <= 4 else [int(h[i : i + 2], 16) for i in range(0, len(h), 2)]
+        a = 1.0 if len(vs) == 3 else vs[3] / 255.0
+        return None if a <= 0 else (vs[0], vs[1], vs[2], a)
     if (m := re.fullmatch(r"rgba?\(([^)]+)\)", s)):
-        ps = [p.strip() for p in m.group(1).split(",")]
-        if len(ps) < 3 or (len(ps) > 3 and _parse_float_str(ps[3], 1.0) <= 0):
+        raw = m.group(1).strip()
+        ps = [p.strip() for p in (raw.split(",") if "," in raw else re.split(r"[\s/]+", raw)) if p.strip()]
+        if len(ps) not in (3, 4):
             return None
-        return tuple(max(0, min(255, round(_parse_float_str(p, 0.0) * (2.55 if p.endswith("%") else 1)))) for p in ps[:3])
+        a = (_parse_float_str(ps[3], 1.0) / (100.0 if ps[3].endswith("%") else 1.0)) if len(ps) == 4 else 1.0
+        if a <= 0:
+            return None
+        rgb = tuple(max(0, min(255, int(round(_parse_float_str(p, 0.0) * (2.55 if p.endswith("%") else 1))))) for p in ps[:3])
+        return (*rgb, min(1.0, a))
     try:
         from matplotlib.colors import to_rgba
 
         c = to_rgba(s)
-        return tuple(round(v * 255) for v in c[:3]) if c[3] > 0 else None
+        return (*tuple(int(round(v * 255)) for v in c[:3]), min(1.0, float(c[3]))) if c[3] > 0 else None
     except Exception:
         return None
+
+
+def _parse_color_rgb(s, bg=(255, 255, 255)):
+    ca = _parse_color_rgba(s)
+    if ca is None:
+        return None
+    r, g, b, a = ca
+    return (r, g, b) if a >= 1.0 else tuple(int(round(c * a + bc * (1.0 - a))) for c, bc in zip((r, g, b), bg))
 
 
 def _wcag_contrast_ratio(c1, c2):
@@ -933,18 +1053,20 @@ def verify_preservation_and_diff(orig_svg, edited_svg, preserve_ids, source_file
         else:
             pres.append({"id": pid, "preserved": True, "sha256": oh})
     chg = [d for eid in sorted(set(om) | set(em)) if (d := _ediff(om.get(eid), em.get(eid), o_r, e_r, eid))]
-    ou, eu, un_d = _unided_map(o_r), _unided_map(e_r), []
+    ou, eu, un_d, u_els = _unided_map(o_r), _unided_map(e_r), [], {}
     for k in sorted(set(ou) | set(eu)):
         a, b = ou.get(k), eu.get(k)
-        if (d := _ediff(a[0] if a else None, b[0] if b else None, o_r, e_r, f"{k[0]}/{k[1]}[{k[2]}]", False)):
+        oe_u, ee_u = (a[0] if a else None), (b[0] if b else None)
+        if (d := _ediff(oe_u, ee_u, o_r, e_r, f"{k[0]}/{k[1]}[{k[2]}]", False)):
             d["parent_id"] = (b or a)[1]
             un_d.append(d)
+            u_els[d["id"]] = (oe_u, ee_u)
     osh, esh = sha256_file(op), sha256_file(ep)
     if not chg and osh != esh:
         chg.extend(un_d[:25] or ([{"id": "svg[0]", "status": "modified", "tag": "svg", "changes": [{"field": "@viewBox", "before": ovb, "after": evb}]}] if vb_chg else []))
-    out_sc = []
+    out_sc, allowed_st = [], []
     if allowed_edit_ids is not None:
-        allow = frozenset(s for x in allowed_edit_ids if (s := str(x).strip()))
+        allow, pres_s = frozenset(s for x in allowed_edit_ids if (s := str(x).strip())), frozenset(pids)
         under = lambda n: n is not None and any(_is_el(a) and a.get("id") in allow for a in _anc(n))
         bad = {"svg/@viewBox"} if vb_chg and (o_r.get("id") or "") not in allow else set()
         for it in chg:
@@ -955,10 +1077,16 @@ def verify_preservation_and_diff(orig_svg, edited_svg, preserve_ids, source_file
             if len(cl) == 1 and cl[0]["field"] == "descendant_dom" and oe is not None and ee is not None and cb(oe, _stop_id=True, _skip_ids=allow) == cb(ee, _stop_id=True, _skip_ids=allow):
                 continue
             bad.add(eid)
-        bad.update(f"unided:{u['id']}" for u in un_d if not ((po := u["parent_id"]) and (po in allow or under(em[po] if po in em else om.get(po)))))
+        for u in un_d:
+            if (po := u["parent_id"]) and (po in allow or under(em[po] if po in em else om.get(po))):
+                continue
+            if u["tag"] == "style" and (se := _scoped_style_edit(u, *u_els[u["id"]], o_r, e_r, allow, pres_s)) is not None:
+                allowed_st.append(se)
+                continue
+            bad.add(f"unided:{u['id']}")
         out_sc = sorted(bad)
     sc_ok = not out_sc
-    return {"schema_version": "2.1", "original_svg": op.name, "edited_svg": ep.name, "original_sha256": osh, "edited_sha256": esh, "source_file": source_file, "source_preserving_verified": (not p_viols) and sc_ok, "preserved_ok": not p_viols, "scope_verified": sc_ok, "out_of_scope_ids": out_sc, "viewbox_changed": vb_chg, "global_style_changed": st_chg, "defs_violations": d_viols, "preserved_regions": pres, "violations": p_viols + ([f"Out-of-scope edits: {out_sc[:10]}"] if not sc_ok else []), "changed_element_count": len(chg), "changed_elements": chg, "unided_diff_count": len(un_d), "unided_diffs": un_d[:50]}
+    return {"schema_version": "2.1", "original_svg": op.name, "edited_svg": ep.name, "original_sha256": osh, "edited_sha256": esh, "source_file": source_file, "source_preserving_verified": (not p_viols) and sc_ok, "preserved_ok": not p_viols, "scope_verified": sc_ok, "out_of_scope_ids": out_sc, "allowed_style_edits": allowed_st, "viewbox_changed": vb_chg, "global_style_changed": st_chg, "defs_violations": d_viols, "preserved_regions": pres, "violations": p_viols + ([f"Out-of-scope edits: {out_sc[:10]}"] if not sc_ok else []), "changed_element_count": len(chg), "changed_elements": chg, "unided_diff_count": len(un_d), "unided_diffs": un_d[:50]}
 
 
 def render_svg_to_pdf_and_png(svg_path, pdf_path=None, png_path=None, dpi=300, env_probe_path=None, **kwargs):
@@ -969,8 +1097,7 @@ def render_svg_to_pdf_and_png(svg_path, pdf_path=None, png_path=None, dpi=300, e
 
 def _wjson(out_path, obj):
     p = Path(out_path).resolve()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(p, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
     return p
 
 

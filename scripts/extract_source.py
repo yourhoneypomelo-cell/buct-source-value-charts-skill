@@ -52,12 +52,13 @@ _SYMBOL_PUA_MAP = str.maketrans({
   "\uf06d": "μ", "\uf0b1": "±", "\uf0b4": "×", "\uf0a3": "≤", "\uf0b3": "≥",
   "\uf061": "α", "\uf062": "β", "\uf067": "γ", "\uf064": "δ", "\uf044": "Δ",
 })
+_LIGATURE_MAP = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl"})
 _NEW_TABLE_RE = re.compile(
-  r"^\s*(?:Table\s+S?\d+(?!\s*\(?\s*cont(?:inued|\.)?)|表\s*S?\d+(?!\s*(?:[\(（]?\s*续|\(?\s*cont)))",
+  r"^\s*(?:Table\s+S?\d+[A-Za-z]?(?!\s*[\.,:：\-—–]?\s*[\(（\[]?\s*cont(?:inued|\.(?!\w)|\b))(?:\s*[\.:：\-—–|]\s*|\s*$|\s+(?!(?-i:[a-z]{2,}\b)))|表\s*S?\d+[A-Za-z]?(?!\s*[\.,，、:：\-—–]?\s*[\(（\[]?\s*(?:续|cont(?:inued|\.(?!\w)|\b))))",
   re.IGNORECASE | re.MULTILINE,
 )
 _CONT_TABLE_RE = re.compile(
-  r"^\s*(?:续表|Table\s+S?\d+\s*\(?\s*cont|表\s*S?\d+\s*[\(（]?\s*续)",
+  r"^\s*(?:续表|Table\s+S?\d+[A-Za-z]?\s*[\.,:：\-—–]?\s*[\(（\[]?\s*cont(?:inued|\.(?!\w)|\b)|表\s*S?\d+[A-Za-z]?\s*[\.,，、:：\-—–]?\s*[\(（\[]?\s*(?:续|cont(?:inued|\.(?!\w)|\b)))",
   re.IGNORECASE | re.MULTILINE,
 )
 _INLINE_DATA_KEYS = ("data", "table", "tables", "rows", "series", "values")
@@ -642,11 +643,25 @@ def _reconcile_symbol_units(cell: str, page_fitz_text: str) -> str:
     ra = right.replace("μ", "µ")
     if wrong in out and (right in pft or ra in pft):
       ew, er, era = re.escape(wrong), re.escape(right), re.escape(ra)
-      def _fix(m, w=ew, r=right, re_r=er, re_ra=era):
+      cur = out
+      def _fix(m, w=ew, r=right, re_r=er, re_ra=era, src=cur):
         n = re.escape(m.group(1))
-        return f"{m.group(1)} {r}" if (re.search(rf"\b{n}\s*(?:{re_r}|{re_ra})(?![/\w])", pft) and not re.search(rf"\b{n}\s*{w}(?![/\w])", pft)) else m.group(0)
-      out = re.sub(rf"\b(\d+(?:\.\d+)?)\s*{ew}(?![/\w])", _fix, out)
-      if not re.search(rf"(?<![/\w]){ew}(?![/\w])", pft):
+        ru = f"(?:{re_r}|{re_ra})"
+        if (pm := re.search(r"([A-Za-z][A-Za-z0-9_-]{1,15})\s*$", src[:m.start()])):
+          ep = re.escape(pm.group(1))
+          if re.search(rf"(?<!\w){ep}\s*{n}\s*{w}(?![/\w])", pft):
+            return m.group(0)
+          if re.search(rf"(?<!\w){ep}\s*{n}\s*{ru}(?![/\w])", pft):
+            return f"{m.group(1)} {r}"
+        if (sm := re.match(r"^\s*([A-Za-z][A-Za-z0-9_-]{1,15})", src[m.end():])):
+          es = re.escape(sm.group(1))
+          if re.search(rf"(?<![\w.+-]){n}\s*{w}\s*{es}(?!\w)", pft):
+            return m.group(0)
+          if re.search(rf"(?<![\w.+-]){n}\s*{ru}\s*{es}(?!\w)", pft):
+            return f"{m.group(1)} {r}"
+        return f"{m.group(1)} {r}" if (re.search(rf"(?<![\w.+-]){n}\s*{ru}(?![/\w])", pft) and not re.search(rf"(?<![\w.+-]){n}\s*{w}(?![/\w])", pft)) else m.group(0)
+      out = re.sub(rf"(?<![\w.+-])(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*{ew}(?![/\w])", _fix, cur)
+      if not re.search(rf"(?<![/\w]){ew}(?![/\w])", pft) or (re.search(rf"[\(（](?:{er}|{era})[\)）]", pft) and not re.search(rf"[\(（]{ew}[\)）]", pft)):
         out = re.sub(rf"([\(（]){ew}([\)）])", rf"\g<1>{right}\g<2>", out)
   return out
 
@@ -693,7 +708,7 @@ def _plumber_find_tables(page: Any, cfg: dict[str, Any] | None = None):
 def ingest_pdf(path: Path) -> dict[str, Any]:
   pages_data, tables_out, raw_blobs, mcs, warns = [], [], [], [], []
   m_tot, m_col, units_rec, total_chars, parse_status, page_count = 0, {}, 0, 0, "ok", 0
-  italics_by_pg, fitz_texts, plumber_texts, big_imgs = {}, {}, {}, set()
+  italics_by_pg, fitz_texts, sym_texts, plumber_texts, big_imgs = {}, {}, {}, {}, set()
 
   def _mk_rec(row, hdr, ri, pg=None):
     rec = {"_row_index": ri, **({"_page": pg} if pg is not None else {})}
@@ -714,10 +729,14 @@ def ingest_pdf(path: Path) -> dict[str, Any]:
     with fitz.open(str(path)) as doc:
       page_count = len(doc)
       for idx, page in enumerate(doc, start=1):
-        fitz_texts[idx] = txt = (page.get_text("text") or "").translate(_SYMBOL_PUA_MAP)
+        pdict = page.get_text("dict")
+        raw_pt = (page.get_text("text") or "").translate(_SYMBOL_PUA_MAP)
+        fitz_texts[idx] = txt = raw_pt
+        if any("symbol" in str(sp.get("font") or "").lower() and "m" in str(sp.get("text") or "") for blk in pdict.get("blocks", []) for ln in blk.get("lines", []) for sp in ln.get("spans", [])):
+          sym_texts[idx] = "\n".join("".join((str(sp.get("text") or "").replace("m", "μ") if "symbol" in str(sp.get("font") or "").lower() else str(sp.get("text") or "")) for sp in ln.get("spans", [])) for blk in pdict.get("blocks", []) for ln in blk.get("lines", [])).translate(_SYMBOL_PUA_MAP)
         total_chars += len(txt.strip())
         italics_by_pg[idx] = list(dict.fromkeys(
-          st.translate(_SYMBOL_PUA_MAP) for blk in page.get_text("dict").get("blocks", []) for ln in blk.get("lines", []) for sp in ln.get("spans", [])
+          st.translate(_SYMBOL_PUA_MAP) for blk in pdict.get("blocks", []) for ln in blk.get("lines", []) for sp in ln.get("spans", [])
           if (st := str(sp.get("text") or "").strip()) and ((int(sp.get("flags") or 0) & 2) or "italic" in str(sp.get("font") or "").lower() or "oblique" in str(sp.get("font") or "").lower())
         ))
         if _page_has_big_img(page, True):
@@ -758,7 +777,7 @@ def ingest_pdf(path: Path) -> dict[str, Any]:
             ft = _plumber_find_tables(page, {"vertical_strategy": "text", "horizontal_strategy": "text"})
         if ft and all(bb is not None for _, bb in ft):
           ft.sort(key=lambda it: (float(it[1][1]), float(it[1][0])))
-        fp, prev_b = fitz_texts.get(idx, ""), None
+        fp, prev_b = sym_texts.get(idx) or fitz_texts.get(idx, ""), None
         for ti, (raw_t, bbox) in enumerate(ft, start=1):
           above: str | None = None
           if bbox is not None and hasattr(page, "crop"):
@@ -776,7 +795,7 @@ def ingest_pdf(path: Path) -> dict[str, Any]:
               continue
             rc_row = []
             for c in r:
-              nc = re.sub(r"\s+", " ", (c or "")).strip()
+              nc = re.sub(r"\s+", " ", (c or "")).strip().translate(_LIGATURE_MAP)
               rc = _reconcile_symbol_units(nc, fp)
               units_rec += int(rc != nc)
               rc_row.append(rc)
@@ -1005,7 +1024,8 @@ def _inspect_raster_image(path: Path, ext: str, size_bytes: int) -> dict[str, An
     return info
   except ImportError:
     try:
-      hd = path.open("rb").read(16)
+      with path.open("rb") as fh:
+        hd = fh.read(16)
       info["valid_image"] = (ext == ".png" and hd.startswith(b"\x89PNG\r\n\x1a\n")) or (ext in (".jpg", ".jpeg") and hd.startswith(b"\xff\xd8\xff")) or (ext in (".tif", ".tiff") and hd[:4] in (b"II*\x00", b"MM\x00*"))
     except OSError:
       pass
