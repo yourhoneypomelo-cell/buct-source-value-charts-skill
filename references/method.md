@@ -6,11 +6,12 @@ Offline reference: architecture, schemas, `/app/output/` receipts, Gate 1–6 th
 
 1. **`scripts/probe_env.py`**: Resolves `case.json` aliases (`output_contract`/`result_schema`/`figure_spec`) and template dicts (`contract_fields`/`schema_empty`), probes packages/CLIs/Chromium, routes CJK fonts (`fc-list`+`fontTools`+`.fonts.conf`), writes `status="partial"` skeleton `result.json` + `work/output_contract.snapshot.json`, runs `--extract`, prints `<= 5.5 KB` JSON.
 2. **`scripts/extract_source.py`**: Builds `work/source_ledger.json`: CSV/TSV (`utf-8-sig`/UTF-16/GB18030/decimal-comma), XLSX/XLS (all sheets, merged fill, formulas, `_row_number`), DOCX/PPTX, JSON, SVG (layer SHA-256), PDF (`fitz`+`pdfplumber`+Symbol `mM->μM` with `1.5e-3 mM` lookbehind+Poppler+OCR). Caps `missing_cells` sample at `150` with exact `missing_cells_total`; aux errors -> `partial_parse_error`.
-3. **`scripts/chart_primitives.py`**: Core helpers (`setup_journal_style`, `apply_axes_style`, `draw_rich_text`, `annotate_stacked_above`, `add_sig_bracket`, `save_clean_svg(..., standalone_script=...)`, `fmt_minus`, `wcag_text_color`, `add_clean_colorbar`), `bundle_standalone_script` / CLI `bundle-script` (`# SVC_STANDALONE_BUNDLE_V1`), `render-svg` (`playwright->rsvg-convert->inkscape->fitz`), `build-pptx` (`--preview-png`). Merges `draw_rich_text()` into `<text xml:space="preserve">`+`<tspan>`s, stamps `data-mapping-id`/`data-layer`, routes log/`⁻` via `DejaVu Sans`, writes `element_mapping.json`.
-4. **`scripts/svg_edit_guard.py`**: In-place XML editor preserving namespaces, comments, `viewBox`, ancestor CTMs. `update_bar(..., label_offset=None)` supports `<rect>`/`<path>`/`<polygon>`/`<g>`, CTMs, and `<line>`/`<path>`/I-beam/`<use>` error bars. Helpers: `update_point`, `update_polyline_vertex`, `update_heatmap_cell` (`rgba()` `auto_contrast`), `update_legend_swatch`, `find_target(..., selector="text[0]")`, `check_axis_overflow`, CTM-locked `verify_preservation_and_diff`.
-5. **`scripts/provenance_reconciler.py`**: Tier-A `TTFont` cmap audit (`U+2070..U+209F`, Greek, math), Tier-B reconciler (raw `Decimal` reread + ledger checks + Y-tick OLS read-back + `source_audit`/`recovered_marks` + design audit), `--reverse-lookup` CLI.
-6. **`scripts/verify_figure.py`**: 6-gate QA with auto clean-dir rerender (`--skip-rerender`, `--rerender-timeout 45`), writing `work/qa_report.json`, `output/export_checks.json`, `output/result.json`, and 5 `/app/output/` receipts.
-7. **`tests/test_skill_selftest.py`**: Offline synthetic self-test suite.
+3. **`scripts/chart_builder.py`**: Declarative `chart_spec.json` -> clean, zero-skill-dependency pure-Matplotlib codegen compiler (`build`, 7 archetypes + asymmetric GridSpec + rich-text shorthand + 2-pass tight-bbox auto-layout + empty-quadrant note placement + zero base64/zlib blobs) and anti-spoofing raw-`Decimal` cell updater (`update-cell [--rebuild]`, emits `update_record.json`).
+4. **`scripts/chart_primitives.py`**: Escape-hatch composable helpers (`load_style`, `setup_journal_style`, `apply_axes_style` w/ `xlim`/`ylim`, `draw_rich_text` w/ `coords` aliases, `annotate_stacked_above`, `add_sig_bracket`, `save_clean_svg`, `fmt_minus`, `fmt_p`, `wcag_text_color`, `add_clean_colorbar`), `render-svg` (`playwright->rsvg-convert->inkscape->fitz`), `build-pptx` (`--preview-png`). Merges `draw_rich_text()` into `<text xml:space="preserve">`+`<tspan>`s, stamps `data-mapping-id`/`data-layer`, routes log/`⁻` via `DejaVu Sans`, writes `element_mapping.json`.
+5. **`scripts/svg_edit_guard.py`**: Declarative `apply-edit --spec <edit_spec.json>` CLI + in-place XML editor (safe XML roundtrip cloning, zero `copy.deepcopy`) preserving namespaces, comments, `viewBox`, ancestor CTMs. `update_bar(..., label_offset=None)` supports `<rect>`/`<path>`/`<polygon>`/`<g>`, CTMs, and `<line>`/`<path>`/I-beam/`<use>` error bars. Helpers: `update_point`, `update_polyline_vertex`, `update_heatmap_cell` (`rgba()` `auto_contrast`), `update_legend_swatch`, `find_target(..., selector="text[0]")`, `check_axis_overflow`, CTM-locked `verify_preservation_and_diff`.
+6. **`scripts/provenance_reconciler.py`**: Tier-A `TTFont` cmap audit (`U+2070..U+209F`, Greek, math), Tier-B reconciler (raw `Decimal` reread + ledger checks + Y-tick OLS read-back + `source_audit`/`recovered_marks` + design audit), 3-layer `check-revision` CLI (cell diff, L2 + numeric smuggling guard, unaffected SVG/CTM preservation -> `revision_check.json`), and `--reverse-lookup` CLI.
+7. **`scripts/verify_figure.py`**: 6-gate QA with honest AST `standalone_zero_skill_dep` clean-dir rerender (`--skip-rerender`, `--rerender-timeout 45`), writing `work/qa_report.json`, `output/export_checks.json`, `output/result.json`, and non-hollow Path A receipts (Path B stays free of hollow unrequested receipts).
+8. **`tests/test_skill_selftest.py`**: Offline synthetic self-test suite.
 
 ## 2. Artifact JSON Schemas & `/app/output/` Receipts
 
@@ -49,13 +50,13 @@ Single-colon key format `file:sheet:row=N:col=C` (CSV omits `sheet`: `materials/
 - **`output/export_checks.json`** *(nested)*: `{schema_version, case_id, case_status, all_gates_passed, tier_a_blockers, tier_b_warnings_count, artifacts, gates, six_checkpoints, provenance_reconciler, design_audit, rerender_check}` (`artifacts[rel]` stores metrics + `sha256`; `gates[g]` stores `{passed, defect_count, defects, warning_count, warnings}`).
 - **`result.json["export_checks"]`** *(flat)*: `{file: "export_checks.json", svg_valid, svg_text_count, svg_layers, total_svg_groups, pdf_valid, pdf_backend, pdf_width_mm, pdf_height_mm, pdf_fonts_count, pdf_extractable_chars, png_valid, png_px, png_dpi, png_non_blank, png_border_clip_suspected, blank_band_pct}`.
 
-### 2.6 Standalone `/app/output/` Receipts (Host-Path-Stripped)
-Written by `verify_figure.py --write-result` and registered in `deliverables[]`:
+### 2.6 Standalone `/app/output/` Receipts (Host-Path-Stripped, Non-Hollow Only)
+Written by `verify_figure.py --write-result` on Path A when populated (or when explicitly listed in `required_files`; Path B skips hollow unrequested receipts) and registered in `deliverables[]` (alongside `update_record.json` and `revision_check.json` if present):
 1. **`rerender_check.json`** *(when run)*: `{status, mode, script, standalone_zero_skill_dep, returncode, timed_out, timeout_sec, elapsed_sec, files, missing, sha_mismatches}` (`ok|drift|missing_outputs|skipped_timeout|error`); `.svg` checks raw then C14N SHA-256 (stripped comments/PIs/`<metadata>`), `.pptx` strict SHA-256, `.png`/`.pdf` header + informational SHA.
 2. **`source_audit.json`**: `{parse_status, sources, missing_cells_total, units_reconciled_count}` + L1 `source_audit` (`checked_count`, `matched_count`, `mismatch_count`, `aggregated_count`, `raw_source_reread`, `entries`).
-3. **`mark_recovery.json`**: `{svg_file, svg_sha256, layer2_checked, layer2_mismatches}` + L2 `recovered_marks` (`axes_calibrated`, `skipped_axes`, `marks`).
-4. **`versions.json`**: deterministic (`timestamp_mode: "deterministic_pinned"`, `source_date_epoch: 946684800`, zero wall-clock UTC): `inputs`, `script` (`standalone`), `mapping_sha256`, `outputs`, portable `rerun_command` (`/input`, `/app/work`, `/app/output`), `runtime` (`importlib.metadata`), `fonts`.
-5. **`provenance_summary.md`** (`<= 1,500 B`): 3 compact tables (Sources, Provenance L1/L2/missing, 6 Checkpoints + Rerender).
+3. **`mark_recovery.json`** *(emitted when `layer2_checked > 0`)*: `{svg_file, svg_sha256, layer2_checked, layer2_mismatches}` + L2 `recovered_marks` (`axes_calibrated`, `skipped_axes`, `marks`).
+4. **`versions.json`**: deterministic (`timestamp_mode: "deterministic_pinned"`, `source_date_epoch: 946684800`, zero wall-clock UTC): `inputs`, `script` (`standalone`), `mapping_sha256`, `outputs`, portable placeholder `rerun_command` (`<IN>`, `<WORK>`, `<OUT>`), `runtime` (`importlib.metadata`), `fonts`.
+5. **`provenance_summary.md`** (`<= 1,500 B`): 3 compact tables (Sources, Provenance L1/L2/missing, 6 Checkpoints + Rerender; no hollow `0/0/False` rows).
 
 ### 2.7 `output/result.json`
 Merges `--meta-json` with `case_id`, `status`, `case_status`, `parse_status`, `deliverables[]` (excludes `result.json`; includes receipts & `element_mapping.json`), `exported_files`, `sources`, `source_records`, `element_mapping`, flat `export_checks`, `verification`, `verification_proof` (`six_checkpoints`: `scientific_entities`, `spatial_relations`, `data_encoding`, `legend_annotations`, `editable_source`, `export_format`). Coerces existing keys via `contract_fields()` without fabricating missing custom required keys.
@@ -70,10 +71,10 @@ Tier-A exits `2` (`defects_by_gate`). Tier-B warnings log to `qa_report.json` wi
 - **Gate 4 (PNG/PPTX)**: Opaque RGB (`RGBA`->white); `px_width >= min_px_width`; `dpi >= min_dpi - 10`; `pixel_std > 4.0`; 2-px border dark `< 1.5%` (Tier-B `0.3%–1.5%`; preserve-edit warns `> 1.5%`). PPTX: picture shape, non-wrapping pill overflow check, wrapped text, normalized timestamps.
 - **Gate 5 (Chromium — 2D OBB/SAT)**:
   - *Overlap*: OBB+SAT (`ox > mo`, `oy > mo`, `area > 5.0 pt²`, `ratio > 0.06`; `mo = 0.8 pt`; `2.5 pt` same-legend); reports `(x_pt, y_pt)` + multiline hint.
-  - *Line cut*: stroke crossing `18%–82%` interior, span `> 4.0 pt`, unless shielded by white halo painted *after* stroke.
+  - *Line cut*: checks ALL visible `<text>` strictly inside a panel plot frame (plus short numeric tokens anywhere) against plotted strokes crossing `18%–82%` interior (span `> 4.0 pt`), exempting axis ticks/labels/titles/legends/footnotes and white-halo or white-pill labels painted *after* stroke.
   - *Font floor (CTM-scaled)*: `< 6.0 pt` Tier-A (`legend_annotations: fail`); `6.0 <= pt < 7.0` informational (`tier_b_small_label_count`, zero `legend_annotations` warning).
   - *Clip*: outside `[-2.5, width_pt + 2.5]` or `[-2.5, height_pt + 2.5]`. *Tofu*: `.notdef` check.
-- **Gate 6 (Script, Auto-Rerender & Reconciler)**: `ast.parse()` (BOM hint); `0` installs; `0` host paths (`HOST_PATH_RE`); `source_ledger.json` read without `extract_source` fallback fails. Auto clean-dir rerender on passing Path A export scripts (`SKILL_ROOT=""` for `# SVC_STANDALONE_BUNDLE_V1`/standalone, `SOURCE_DATE_EPOCH=946684800`, `--rerender-timeout 45` -> `skipped_timeout`). Tier-B `provenance_reconciler`: L1 raw `Decimal` reread (`source_sheet`, `source_row`, or aggregated `source_rows`/`source_range`/`source_filter`, `rel_tol=0.04`, `abs_tol=0.25`); L2 Y-tick OLS read-back; Design audit (WCAG `4.5:1`, dup IDs, hairlines `< 0.35 pt`, ASCII minus, inverted titles, `log¹⁰`).
+- **Gate 6 (Script, Auto-Rerender & Reconciler)**: `ast.parse()` (BOM hint); `0` installs; `0` host paths (`HOST_PATH_RE`); `source_ledger.json` read without `extract_source` fallback fails. Auto clean-dir rerender on passing Path A export scripts (`standalone_zero_skill_dep` verified via AST import scan — zero skill imports and zero base64/zlib dropper — runs with `SKILL_ROOT=""`, `SOURCE_DATE_EPOCH=946684800`, `--rerender-timeout 45` -> `skipped_timeout`). Tier-B `provenance_reconciler`: L1 raw `Decimal` reread (`source_sheet`, `source_row`, or aggregated `source_rows`/`source_range`/`source_filter`, `rel_tol=0.04`, `abs_tol=0.25`); L2 Y-tick OLS read-back; Design audit (WCAG `4.5:1`, dup IDs, hairlines `< 0.35 pt`, ASCII minus, inverted titles, `log¹⁰`).
 
 ## 4. Non-Bar SVG DOM Editing (`svg_edit_guard.py`)
 
@@ -90,13 +91,15 @@ diff = seg.verify_preservation_and_diff(orig_svg, out_svg, preserve_ids=["panel_
 ```
 Error bars accept `<line>`, `<path>` (2-pt/I-beam), `<use>`; curved/multi-subpath bar `<path>` raises `ValueError`.
 
-## 5. Reverse-Lookup & Standalone Bundle CLIs
+## 5. Declarative Build, Edit, Revision & Reverse-Lookup CLIs
 
 ```bash
-python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping /app/output/element_mapping.json --reverse-lookup --mark bar_row_2
-python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping /app/output/element_mapping.json --reverse-lookup --cell "materials/data.xlsx:DoseResponse:row=2:col=mean" --input-dir /input
-python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping /app/output/element_mapping.json --reverse-lookup --row 2 --input-dir /input
-python3 "<SKILL_ROOT>/scripts/chart_primitives.py" bundle-script --script /app/output/build_figure.py
+python3 "<SKILL_ROOT>/scripts/chart_builder.py" build --spec "<WORK>/chart_spec.json" --input-dir "<IN>" --work-dir "<WORK>" --output-dir "<OUT>"
+python3 "<SKILL_ROOT>/scripts/chart_builder.py" update-cell --spec "<WORK>/chart_spec.json" --mapping "<OUT>/element_mapping.json" --input-dir "<IN>" --source-file "materials/data.csv" --source-row 2 --source-col "mean" --raw "24.6" --value "24.6" --out-record "<OUT>/update_record.json" --rebuild --work-dir "<WORK>" --output-dir "<OUT>"
+python3 "<SKILL_ROOT>/scripts/svg_edit_guard.py" apply-edit --spec "<WORK>/edit_spec.json" --input-dir "<IN>" --work-dir "<WORK>" --output-dir "<OUT>"
+python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" check-revision --before-mapping "<WORK>/before_mapping.json" --after-mapping "<OUT>/element_mapping.json" --before-svg "<WORK>/before.svg" --after-svg "<OUT>/figure.svg" --allow-cell "materials/data.csv:row=2:col=mean" --out "<OUT>/revision_check.json"
+python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping "<OUT>/element_mapping.json" --reverse-lookup --mark bar_row_2
+python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping "<OUT>/element_mapping.json" --reverse-lookup --cell "materials/data.xlsx:DoseResponse:row=2:col=mean" --input-dir "<IN>"
 ```
 
 ## 6. Dependencies, Fonts, Licenses & Fallbacks
@@ -118,6 +121,6 @@ python3 "<SKILL_ROOT>/scripts/chart_primitives.py" bundle-script --script /app/o
 ## 7. Fair Evaluation & Determinism
 
 1. **Identical inputs**: same prompt, `/input/materials/*`, `case.json`, data version, seed.
-2. **Clean-dir rerun**: empty `work/` with `--input-dir` only (`SKILL_ROOT=""` for `# SVC_STANDALONE_BUNDLE_V1`).
+2. **Clean-dir rerun**: empty `work/` with `--input-dir` only (`SKILL_ROOT=""` for AST-verified zero-dep standalone scripts generated by `chart_builder.py`).
 3. **Symmetric grading**: identical 6-gate checks; retain failures/timeouts; never fabricate scores; label synthetic checks.
 4. **Determinism & limits**: `svg.hashsalt`, `SOURCE_DATE_EPOCH=946684800`, same-length PDF date normalization, normalized PPTX timestamps. Limits: low-DPI OCR; curved `<path>` bars rejected; OLS skips log/stacked/dual-Y/`< 3`-tick axes.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bundled standalone synthetic regression tests for `source-value-charts` (v2.5.0).
+"""Bundled standalone synthetic regression tests for `source-value-charts` (v3.0.0).
 
 All fixtures run in temp dirs as synthetic checks (never official cases).
 Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s /skills/weekly-skill/tests -v
@@ -33,9 +33,9 @@ class BundledSkillSelfTests(unittest.TestCase):
     t, le = self.assertTrue, self.assertLessEqual; sm = SKILL_ROOT / "SKILL.md"; t(sm.is_file()); raw = sm.read_text("utf-8")
     m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n", raw, re.DOTALL); self.assertIsNotNone(m); fm = m.group(1)
     dm = re.search(r"^description:\s*(.+)$", fm, re.MULTILINE); t("name: source-value-charts" in fm and dm)
-    le(len(dm.group(1).strip()), 450); le(sm.stat().st_size, 22_000)
+    le(len(dm.group(1).strip()), 450); le(sm.stat().st_size, 16_500)
     sec = re.search(r"^##\s+Bundled Files Manifest\s*$(.*?)(?=^##\s+|\Z)", raw, re.MULTILINE | re.DOTALL); self.assertIsNotNone(sec)
-    mp = set(re.findall(r"^\|\s*`([^`]+)`\s*\|", sec.group(1), re.MULTILINE)); t(len(mp) >= 12)
+    mp = set(re.findall(r"^\|\s*`([^`]+)`\s*\|", sec.group(1), re.MULTILINE)); self.assertEqual(len(mp), 17)
     for rel in sorted(mp):
       p = SKILL_ROOT / rel; t(p.is_file(), rel); d = p.read_bytes(); t(not d.startswith(b"\xef\xbb\xbf"), rel)
       txt = d.decode("utf-8", errors="strict")
@@ -160,16 +160,29 @@ class BundledSkillSelfTests(unittest.TestCase):
     seg.update_heatmap_cell(rt, "c1", "rgba(0,0,0,0.12)", label_id="t0", label_text="0.5", auto_contrast=True)
     eq(seg.find_by_id(rt, "t0").get("fill"), "#111827")
 
-  def test_11_standalone_bundle_rot90_and_pdf_norm(self) -> None:
-    import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt, chart_primitives as cp, verify_figure as vf; t = self.assertTrue
+  def test_11_builder_codegen_standalone_rot90_and_pdf_norm(self) -> None:
+    import ast, matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt, chart_primitives as cp, verify_figure as vf; t = self.assertTrue
     with _td() as td:
-      d = Path(td); i, o = d / "i", d / "o"; i.mkdir(); o.mkdir()
-      sc = _wt(o / "b.py", "import argparse,pathlib,chart_primitives as cp\nap=argparse.ArgumentParser();[ap.add_argument(f)for f in('--input-dir','--work-dir','--output-dir')]\np=pathlib.Path(ap.parse_args().output_dir);p.mkdir(parents=True,exist_ok=True)\n(p/'d.svg').write_text('<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><g id=\"g1\"><text>'+cp.fmt_minus('-2')+'</text></g></svg>','utf-8')\n")
-      t(cp.bundle_standalone_script(sc, sc)["bundled"] and "# SVC_STANDALONE_BUNDLE_V1" in sc.read_text("utf-8"))
-      _py([sc, "--input-dir", i, "--work-dir", d / "w", "--output-dir", o], check=True)
-      rr = vf.verify_rerender(sc, i, o, ["d.svg"], timeout_s=30); t(rr["standalone_zero_skill_dep"] and rr["status"] == "ok", rr)
+      d = Path(td); i, w, o = d / "i", d / "w", d / "o"; (i / "materials").mkdir(parents=True); w.mkdir(); o.mkdir()
+      _wt(i / "materials" / "syn.csv", "group,mean,sd\nCtrl,10.0,0.8\nTreat,24.5,1.4\nNA_grp,NA,NA\n")
+      spec = {
+        "style": "nature_single", "cjk": False, "title": "Synthetic *In Vitro* Assay",
+        "outputs": {"svg": "fig.svg", "pdf": "fig.pdf", "png": "fig.png", "mapping": "element_mapping.json", "script": "build_fig.py", "dpi": 150},
+        "panels": [{"type": "bar", "label": "A", "title": "Signal", "xlabel": "Group", "ylabel": "Value", "data": {"source": "materials/syn.csv", "x": "group", "y": "mean", "sd": "sd"}}],
+      }
+      sp = _wj(w / "chart_spec.json", spec)
+      res = json.loads(_py([SCRIPTS_DIR / "chart_builder.py", "build", "--spec", sp, "--input-dir", i, "--work-dir", w, "--output-dir", o], check=True, timeout=60).stdout)
+      sc = o / "build_fig.py"; src = sc.read_text("utf-8")
+      t(sc.is_file() and (o / "fig.svg").is_file() and (o / "element_mapping.json").is_file(), res)
+      t("base64" not in src and "zlib" not in src and "SVC_STANDALONE_BUNDLE_V1" not in src)
+      t(vf._is_standalone_script(src)[0] if isinstance(vf._is_standalone_script(src), tuple) else vf._is_standalone_script(src))
+      ast.parse(src)
+      rr = vf.verify_rerender(sc, i, o, ["fig.svg"], timeout_s=45); t(rr["standalone_zero_skill_dep"] and rr["status"] == "ok", rr)
+      self.assertEqual(cp.fmt_p("<0.0001"), "p < 0.0001")
+      self.assertEqual(cp.fmt_p("p=<0.05"), "p < 0.05")
       cp.setup_journal_style(cjk=False); fig, ax = plt.subplots(figsize=(3, 2))
-      cp.draw_rich_text(ax, -0.18, 0.5, [("Signal", {"italic": True}), (" (a.u.)", {})], rotation=90)
+      cp.apply_axes_style(ax, xlim=(0, 2), ylim=(0, 5))
+      cp.draw_rich_text(ax, -0.18, 0.5, [("Signal", {"italic": True}), (" (a.u.)", {})], rotation=90, coords="axes")
       rs = d / "r.svg"; cp.save_clean_svg(fig, rs); plt.close(fig); rt = rs.read_text("utf-8"); t("rotate(-90" in rt and "<tspan" in rt)
       mk = lambda dt, h: f"%PDF-1.4\n1 0 obj<</CreationDate (D:{dt}+00'00')>>endobj\ntrailer<</ID [<{h*16}><{h*16}>]>>\n%%EOF\n".encode()
       p1, p2, r1 = d / "a.pdf", d / "b.pdf", mk("20250102030405", "1")
@@ -179,7 +192,10 @@ class BundledSkillSelfTests(unittest.TestCase):
   def test_12_receipts_attrs_six_cp_and_helpers(self) -> None:
     import extract_source as es, probe_env as pe, provenance_reconciler as pr, verify_figure as vf; t, eq = self.assertTrue, self.assertEqual
     t(es._is_valid_text_table([["Group", "Mean", "SD"], ["Ctrl", "10.0", "0.8"], ["Drug", "22.5", "1.4"]]) and not es._is_valid_text_table([["a", "b"], ["c", "d"]]))
-    eq(pe._build_pdf_index({"pages": [{"page": 1, "text": "Summary"}], "tables": []})[0]["p"], 1)
+    idx = pe._build_pdf_index({"pages": [{"page": 1, "text": "Table 1. Pilot screen\nSome prose\nTable 2. Main assay cohort"}], "tables": []})
+    t("Table 1" in idx[0]["cap"] and "Table 2" in idx[0]["cap"], idx)
+    rc_meta = pe.resolve_contract_aliases({"case_id": "cm", "output_contract": {"expected_outputs": ["f.svg"], "notes": "ignore"}})
+    t("expected_outputs" not in rc_meta["required_result_keys"] and "notes" not in rc_meta["required_result_keys"], rc_meta)
     with _td() as td:
       d = Path(td); ft = d / "b.ttc"; ft.write_bytes(b"BAD"); ok = {"defects": [], "warnings": []}
       eq(pe.extract_ttc_face_for_mpl(str(ft), 0, d), (None, None))
@@ -187,16 +203,43 @@ class BundledSkillSelfTests(unittest.TestCase):
       eq((six["legend_annotations"]["status"], six["legend_annotations"]["tier_b_small_label_count"]), ("pass", 1))
       t(not any("snake_case" in w for w in pr.audit_svg_design(_wt(d / "s.svg", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 40"><text x="5" y="20" fill="#111">sample_group_a</text></svg>'))["warnings"]))
       i, w, o = d / "i", d / "w", d / "o"; (i / "materials").mkdir(parents=True); w.mkdir(); o.mkdir()
-      _wt(i / "materials" / "v.csv", "g,v\nCtrl,10\nDrug,20\n"); _wj(i / "case.json", {"case_id": "syn_v25", "output_contract": {"required_files": ["f.svg", "result.json"]}})
-      sc = _wt(o / "bf.py", "import argparse,csv,pathlib,matplotlib;matplotlib.use('Agg')\nimport matplotlib.pyplot as plt,chart_primitives as cp\nap=argparse.ArgumentParser();[ap.add_argument(f)for f in('--input-dir','--work-dir','--output-dir')];a=ap.parse_args()\nrs=list(csv.DictReader((pathlib.Path(a.input_dir)/'materials'/'v.csv').open(encoding='utf-8')));cp.setup_journal_style(cjk=False);fig,ax=plt.subplots(figsize=(3.5,2.4))\nfor k,b in enumerate(ax.bar([r['g']for r in rs],[float(r['v'])for r in rs],color=['#0072B2','#D55E00'])):b.set_gid(f'b{k}')\nax.set_title('Syn Bar');ax.set_ylabel('V');ax.set_xlabel('G');p=pathlib.Path(a.output_dir);p.mkdir(parents=True,exist_ok=True)\ncp.save_clean_svg(fig,p/'f.svg',element_bindings=[{'svg_id':f'b{k}','source_file':'materials/v.csv','source_row':k+2,'source_col':'v','value':float(r['v'])}for k,r in enumerate(rs)],mapping_out=p/'element_mapping.json',standalone_script=__file__);plt.close(fig)\n")
-      _py([sc, "--input-dir", i, "--work-dir", w, "--output-dir", o], env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(SCRIPTS_DIR)}, check=True)
+      _wt(i / "materials" / "v.csv", "g,v\nCtrl,10\nDrug,20\n"); _wj(i / "case.json", {"case_id": "syn_v30", "output_contract": {"required_files": ["f.svg", "result.json"]}})
+      sp = _wj(w / "spec.json", {"style": "nature_single", "cjk": False, "outputs": {"svg": "f.svg", "mapping": "element_mapping.json", "script": "bf.py"}, "panels": [{"type": "bar", "title": "Syn Bar", "xlabel": "G", "ylabel": "V", "data": {"source": "materials/v.csv", "x": "g", "y": "v"}}]})
+      _py([SCRIPTS_DIR / "chart_builder.py", "build", "--spec", sp, "--input-dir", i, "--work-dir", w, "--output-dir", o], check=True, timeout=60)
       st = (o / "f.svg").read_text("utf-8"); t("data-mapping-id=" in st and "data-layer=" in st); _wj(w / "source_ledger.json", es.extract_all(i))
       ec = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}; ec["PYTHONDONTWRITEBYTECODE"] = "1"
-      _py([SCRIPTS_DIR / "verify_figure.py", "--input-dir", i, "--work-dir", w, "--output-dir", o, "--script", sc, "--skip-browser", "--write-result"], env=ec, check=True)
-      t(all((o / f).is_file() for f in ("rerender_check.json", "source_audit.json", "mark_recovery.json", "versions.json", "provenance_summary.md")))
+      vp = _py([SCRIPTS_DIR / "verify_figure.py", "--input-dir", i, "--work-dir", w, "--output-dir", o, "--script", o / "bf.py", "--skip-browser", "--write-result"], env=ec, check=True)
+      vout = json.loads(vp.stdout); t("warnings_preview" not in vout and vout.get("all_gates_passed") is True, vout)
+      t(all((o / f).is_file() for f in ("rerender_check.json", "source_audit.json", "versions.json", "provenance_summary.md")))
       vj, rj = _rj(o / "versions.json"), _rj(o / "result.json")
       eq((vj["timestamp_mode"], vj["source_date_epoch"]), ("deterministic_pinned", 946684800))
+      t("/app/output" not in vj.get("rerun_command", ""), vj)
       t((o / "provenance_summary.md").stat().st_size <= 1500 and "result.json" not in rj["exported_files"] and "versions.json" in rj["exported_files"])
+
+  def test_13_apply_edit_and_update_cell_check_revision(self) -> None:
+    t = self.assertTrue
+    with _td() as td:
+      d = Path(td); i, w, o = d / "i", d / "w", d / "o"; (i / "materials").mkdir(parents=True); w.mkdir(); o.mkdir()
+      src_svg = '<?xml version="1.0" encoding="utf-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 140"><g id="keep"><rect id="r_k" x="15" y="40" width="20" height="80" fill="#64748B"/><text id="t_k" x="25" y="34">40</text></g><g id="ed"><rect id="r_e" x="70" y="60" width="20" height="60" fill="#0072B2"/><text id="t_e" x="80" y="54">30</text></g><text id="ttl" x="110" y="18">Old</text></svg>'
+      _wt(i / "materials" / "orig.svg", src_svg)
+      espec = _wj(w / "edit_spec.json", {"in_svg": "materials/orig.svg", "out_svg": "edited.svg", "edit_diff": "edit_diff.json", "emit_script": "edit_figure.py", "preserve_ids": ["keep"], "allowed_edit_ids": ["r_e", "t_e", "ttl"], "ops": [{"op": "update_bar", "target": "r_e", "new_value": 45.0, "baseline": 120.0, "px_per_unit": 2.0, "label_target": "t_e", "label_text": "45"}, {"op": "set_text", "target": "ttl", "new_text": "New"}]})
+      er = json.loads(_py([SCRIPTS_DIR / "svg_edit_guard.py", "apply-edit", "--spec", espec, "--input-dir", i, "--work-dir", w, "--output-dir", o], check=True).stdout)
+      t(er["preserved_ok"] and (o / "edited.svg").is_file() and (o / "edit_diff.json").is_file() and (w / "edit_figure.py").is_file(), er)
+      # update-cell + check-revision
+      i2, w2, o2 = d / "i2", d / "w2", d / "o2"; (i2 / "materials").mkdir(parents=True); w2.mkdir(); o2.mkdir()
+      csv_p = _wt(i2 / "materials" / "d.csv", "group,mean\nCtrl,10.0\nDrug,20.0\n")
+      sp2 = _wj(w2 / "spec.json", {"style": "nature_single", "cjk": False, "outputs": {"svg": "f.svg", "mapping": "element_mapping.json", "script": "bf.py"}, "panels": [{"type": "bar", "title": "T", "xlabel": "G", "ylabel": "M", "data": {"source": "materials/d.csv", "x": "group", "y": "mean"}}]})
+      _py([SCRIPTS_DIR / "chart_builder.py", "build", "--spec", sp2, "--input-dir", i2, "--work-dir", w2, "--output-dir", o2], check=True, timeout=60)
+      bm, bs = w2 / "bm.json", w2 / "bs.svg"; bm.write_bytes((o2 / "element_mapping.json").read_bytes()); bs.write_bytes((o2 / "f.svg").read_bytes())
+      # Spoofed update must exit 2
+      bad = _py([SCRIPTS_DIR / "chart_builder.py", "update-cell", "--spec", sp2, "--mapping", o2 / "element_mapping.json", "--input-dir", i2, "--source-file", "materials/d.csv", "--source-row", "3", "--source-col", "mean", "--raw", "99.0", "--value", "99.0"])
+      self.assertEqual(bad.returncode, 2)
+      # Valid raw CSV edit + rebuild + check-revision
+      _wt(csv_p, "group,mean\nCtrl,10.0\nDrug,28.0\n")
+      _py([SCRIPTS_DIR / "chart_builder.py", "update-cell", "--spec", sp2, "--mapping", o2 / "element_mapping.json", "--input-dir", i2, "--source-file", "materials/d.csv", "--source-row", "3", "--source-col", "mean", "--raw", "28.0", "--value", "28.0", "--out-record", o2 / "update_record.json", "--rebuild", "--work-dir", w2, "--output-dir", o2], check=True, timeout=60)
+      t((o2 / "update_record.json").is_file())
+      cr = _py([SCRIPTS_DIR / "provenance_reconciler.py", "check-revision", "--before-mapping", bm, "--after-mapping", o2 / "element_mapping.json", "--allow-cell", "materials/d.csv:row=3:col=mean", "--out", o2 / "revision_check.json"], check=True)
+      t(json.loads(cr.stdout)["passed"] and (o2 / "revision_check.json").is_file())
 
 
 if __name__ == "__main__":
