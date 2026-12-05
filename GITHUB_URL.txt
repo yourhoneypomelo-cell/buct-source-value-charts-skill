@@ -1,1 +1,2 @@
-https://github.com/yourhoneypomelo-cell/buct-source-value-charts-skill
+https://github.com/yourhoneypomelo-cell/buct-source-value-charts-skill/tree/v2.1.0
+SKILL.md

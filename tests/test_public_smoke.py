@@ -36,11 +36,19 @@ class PublicSkillSmokeTests(unittest.TestCase):
             "scripts/provenance_reconciler.py",
             "references/journal_styles.json",
             "references/method.md",
-            "examples/synthetic_minimal_example.md",
-            "examples/synthetic_table.json",
         ):
-            self.assertTrue((SKILL_ROOT / rel).is_file(), f"Missing {rel}")
+            self.assertTrue((SKILL_ROOT / rel).is_file(), f"Missing core file {rel}")
             self.assertIn(rel, raw)
+        mm = re.search(
+            r"^##\s+Bundled Files Manifest\b.*?\r?\n(.*?)(?=^##\s+|\Z)",
+            raw,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(mm, "SKILL.md missing Bundled Files Manifest section")
+        manifest_paths = re.findall(r"^\|\s*`([^`]+)`\s*\|", mm.group(1), re.MULTILINE)
+        self.assertGreaterEqual(len(manifest_paths), 10, f"Unexpectedly small manifest: {manifest_paths}")
+        for mrel in manifest_paths:
+            self.assertTrue((SKILL_ROOT / mrel).is_file(), f"Missing manifest file {mrel}")
 
     def test_02_end_to_end_synthetic_chart_and_6gate_verify(self) -> None:
         import chart_primitives as cp

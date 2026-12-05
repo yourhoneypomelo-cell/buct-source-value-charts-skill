@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Step 0: Contract-first environment, font, CLI, and input-contract probe (v2.0)."""
+"""Step 0: Contract-first environment, font, CLI, and input-contract probe (v2.1)."""
 from __future__ import annotations
 
 import sys
 
 sys.dont_write_bytecode = True
 
-import argparse, hashlib, importlib.util, json, os, platform, re, shutil, subprocess, tempfile, zipfile
+import argparse, hashlib, importlib.util, json, math, os, platform, re, shutil, subprocess, tempfile, zipfile
 from pathlib import Path
 from typing import Any
 
@@ -58,14 +58,43 @@ def sha256_file(path: Path) -> str:
       h.update(chunk)
   return h.hexdigest()
 
+def _atomic_write_text(path: Path, text: str) -> None:
+  """Write UTF-8 LF text atomically via a same-directory temp file and os.replace."""
+  path.parent.mkdir(parents=True, exist_ok=True)
+  tmp_path: str | None = None
+  try:
+    with tempfile.NamedTemporaryFile(
+      mode="w", encoding="utf-8", newline="\n",
+      dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp", delete=False,
+    ) as tf:
+      tmp_path = tf.name
+      tf.write(text)
+      tf.flush()
+      try:
+        os.fsync(tf.fileno())
+      except OSError:
+        pass
+    os.replace(tmp_path, path)
+    tmp_path = None
+  finally:
+    if tmp_path:
+      try:
+        os.unlink(tmp_path)
+      except OSError:
+        pass
+
 _PROTECTED_KEYS = frozenset({
   "probe_file", "ledger_path", "case_id", "parse_status", "case_status", "status",
   "detected_archetype", "needs_cjk", "constraints", "required_files", "required_result_keys",
   "all_gates_passed", "tier_a_blockers", "tier_b_warnings", "failed_gates", "next_action",
-  "source_count", "missing_cells_total", "sha256",
+  "source_count", "missing_cells_total", "sha256", "python_packages",
 })
 _ATOMIC_KEYS = frozenset({"constraints", "required_files", "required_result_keys", "failed_gates"})
-_FILE_META = frozenset({"description", "note", "notes", "comment", "type", "schema", "properties", "required_result_keys", "result_keys", "format", "title", "id", "version"})
+_FILE_META = frozenset({
+  "description", "note", "notes", "comment", "type", "schema", "properties",
+  "required_result_keys", "result_keys", "format", "title", "id", "version",
+  "optional", "optional_files", "optional_outputs",
+})
 
 def _has_cjk(text: str) -> bool:
   return any("\u4e00" <= ch <= "\u9fff" for ch in text)
@@ -197,6 +226,21 @@ def _simple_yaml_fallback(text: str) -> dict[str, Any]:
         parent[k] = v
   return root
 
+def _find_resources_yaml(input_dir: Path) -> Path:
+  candidates = (
+    input_dir / "environment" / "resources.yaml",
+    Path("/app/environment/resources.yaml"),
+    input_dir / "resources.yaml",
+    Path("environment/resources.yaml"),
+  )
+  for cand in candidates:
+    try:
+      if cand.is_file():
+        return cand
+    except OSError:
+      continue
+  return candidates[0]
+
 def parse_resources_yaml(yaml_path: Path, input_dir: Path) -> dict[str, Any]:
   if not yaml_path.is_file():
     return {"present": False, "parsed": {}, "font_dirs": [], "schema_paths": [], "raw_preview": ""}
@@ -227,7 +271,7 @@ def parse_resources_yaml(yaml_path: Path, input_dir: Path) -> dict[str, Any]:
           schema_paths.append(ps)
 
   _walk(parsed)
-  return {"present": True, "parser": parser_used, "parsed": parsed if isinstance(parsed, (dict, list)) else {"value": parsed}, "font_dirs": font_dirs, "schema_paths": schema_paths, "raw_preview": raw_text[:1000]}
+  return {"present": True, "path": yaml_path.resolve().as_posix(), "parser": parser_used, "parsed": parsed if isinstance(parsed, (dict, list)) else {"value": parsed}, "font_dirs": font_dirs, "schema_paths": schema_paths, "raw_preview": raw_text[:1000]}
 
 def _inspect_font_file(font_path: str, req_cps: list[int], sci_cps: list[int], face_index: int | None = None) -> dict[str, Any]:
   info = {"req_cov": -1.0, "sci_cov": -1.0, "outline": "unknown", "face_index": 0 if face_index is None else int(face_index), "is_ttc": Path(font_path).suffix.lower() in (".ttc", ".otc"), "sc_face_index": None}
@@ -284,6 +328,9 @@ def _is_regular_style(style_str: str, fname: str) -> bool:
   base = Path(fname).stem.lower()
   return not (any(tok in base for tok in ("bold", "italic", "oblique", "light", "thin", "black")) or re.search(r"(?:^|[-_])(bd|bi|it|ob)$", base))
 
+def _xml_escape(text: str) -> str:
+  return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
 def _write_linux_fontconfig(work_dir: Path, extra_dirs: list[str]) -> str | None:
   if not sys.platform.startswith("linux"):
     return None
@@ -300,8 +347,8 @@ def _write_linux_fontconfig(work_dir: Path, extra_dirs: list[str]) -> str | None
   dirs.append(lf.resolve().as_posix())
   dirs.extend(d for d in extra_dirs if d and Path(d).is_dir() and d not in dirs)
   cp = work_dir / ".fonts.conf"
-  dl = "\n".join(f"  <dir>{d}</dir>" for d in dirs)
-  cp.write_text(f'<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n<fontconfig>\n  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>\n  <cachedir>{cd.resolve().as_posix()}</cachedir>\n{dl}\n</fontconfig>\n', encoding="utf-8")
+  dl = "\n".join(f"  <dir>{_xml_escape(d)}</dir>" for d in dirs)
+  cp.write_text(f'<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n<fontconfig>\n  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>\n  <cachedir>{_xml_escape(cd.resolve().as_posix())}</cachedir>\n{dl}\n</fontconfig>\n', encoding="utf-8")
   return cp.resolve().as_posix()
 
 def probe_fonts(styles: dict[str, Any], work_dir: Path | None = None, extra_font_dirs: list[str] | None = None) -> dict[str, Any]:
@@ -355,17 +402,20 @@ def probe_fonts(styles: dict[str, Any], work_dir: Path | None = None, extra_font
       ordered.extend(n for n in names if any(h in n.lower() for h in hints) and n not in ordered)
       lmap = {n.lower(): n for n in names}
       ordered.extend(m for zf in zh_fams if (m := lmap.get(zf.lower())) and m not in ordered)
-    found = []
+    found, cache = [], {}
     for name in ordered:
       if not by_name.get(name):
         continue
       entries = by_name[name]
       ch = next((e for e in entries if _is_regular_style(e[1], e[0])), entries[0])
-      meta = _inspect_font_file(ch[0], req_cps, SCIENTIFIC_UNICODE_CHARS, face_index=ch[2])
+      ck = (ch[0], ch[2])
+      if ck not in cache:
+        cache[ck] = _inspect_font_file(ch[0], req_cps, SCIENTIFIC_UNICODE_CHARS, face_index=ch[2])
+      meta = cache[ck]
       cov = float(meta["req_cov"])
       if cov >= 0.9 or (cov < 0 and name in cands):
         found.append({"family": name, "path": ch[0], "face_index": meta["face_index"], "is_ttc": meta["is_ttc"], "outline": meta["outline"], "required_coverage": cov if cov >= 0 else None, "sci_unicode_coverage": meta["sci_cov"] if meta["sci_cov"] >= 0 else None})
-        if len(found) >= 8:
+        if not is_cjk and len(found) >= 8:
           break
     sci_v = lambda it: round(float(it["sci_unicode_coverage"]), 2) if it.get("sci_unicode_coverage") is not None else -1.0
     rk = lambda it: ordered.index(it["family"]) if it["family"] in ordered else 999
@@ -377,30 +427,33 @@ def probe_fonts(styles: dict[str, Any], work_dir: Path | None = None, extra_font
   pdf_cjk_via_chromium = False
   if cjk_fonts:
     top = cjk_fonts[0]
-    if top["outline"] == "glyf" and top["is_ttc"] and int(top["face_index"]) > 0 and work_dir is not None:
-      try:
-        from fontTools.ttLib import TTCollection
-        from matplotlib import font_manager
-        fdir = work_dir / ".fonts"
-        fdir.mkdir(parents=True, exist_ok=True)
-        out_ttf = fdir / "cjk_sc_extracted.ttf"
-        ttc = TTCollection(top["path"])
-        try:
-          ttc.fonts[int(top["face_index"])].save(str(out_ttf))
-        finally:
-          ttc.close()
-        font_manager.fontManager.addfont(str(out_ttf))
-        out_res = out_ttf.resolve()
-        extracted_cjk_ttf = out_res.as_posix()
-        for fe in reversed(font_manager.fontManager.ttflist):
-          try:
-            if Path(fe.fname).resolve() == out_res:
-              top["mpl_family"] = fe.name
-              break
-          except Exception:
-            continue
-      except Exception:
+    if top["outline"] == "glyf" and top["is_ttc"] and int(top["face_index"]) > 0:
+      if work_dir is None:
         pdf_cjk_via_chromium = True
+      else:
+        try:
+          from fontTools.ttLib import TTCollection
+          from matplotlib import font_manager
+          fdir = work_dir / ".fonts"
+          fdir.mkdir(parents=True, exist_ok=True)
+          out_ttf = fdir / "cjk_sc_extracted.ttf"
+          ttc = TTCollection(top["path"])
+          try:
+            ttc.fonts[int(top["face_index"])].save(str(out_ttf))
+          finally:
+            ttc.close()
+          font_manager.fontManager.addfont(str(out_ttf))
+          out_res = out_ttf.resolve()
+          extracted_cjk_ttf = out_res.as_posix()
+          for fe in reversed(font_manager.fontManager.ttflist):
+            try:
+              if Path(fe.fname).resolve() == out_res:
+                top["mpl_family"] = fe.name
+                break
+            except Exception:
+              continue
+        except Exception:
+          pdf_cjk_via_chromium = True
     elif top["outline"] == "CFF":
       pdf_cjk_via_chromium = True
     elif top["outline"] == "glyf" and Path(top["path"]).is_file():
@@ -433,11 +486,35 @@ def _find_system_chromium() -> str | None:
   for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
     if (found := shutil.which(name)):
       return found
-  for root in (os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""), "/ms-playwright", "/opt/playwright"):
-    if root and Path(root).is_dir():
-      for pat in ("chromium-*/chrome-linux/chrome", "chromium_headless_shell-*/chrome-linux/headless_shell"):
-        if (matches := sorted(Path(root).glob(pat))):
-          return str(matches[-1])
+  home_pw = ""
+  try:
+    home_pw = str(Path.home() / ".cache" / "ms-playwright")
+  except Exception:
+    pass
+  roots = (
+    os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+    home_pw,
+    "/root/.cache/ms-playwright",
+    "/ms-playwright",
+    "/opt/playwright",
+  )
+  pats = (
+    "chromium-*/chrome-linux/chrome",
+    "chromium-*/chrome-linux64/chrome",
+    "chromium_headless_shell-*/chrome-linux/headless_shell",
+    "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
+  )
+  seen_roots: set[str] = set()
+  for root in roots:
+    if not root or root in seen_roots:
+      continue
+    seen_roots.add(root)
+    rp = Path(root)
+    if rp.is_dir():
+      for pat in pats:
+        for m in reversed(sorted(rp.glob(pat))):
+          if m.is_file():
+            return str(m)
   return None
 
 def launch_chromium_safe(playwright_obj: Any, fontconfig_file: str | None = None) -> Any:
@@ -466,7 +543,7 @@ def launch_chromium_safe(playwright_obj: Any, fontconfig_file: str | None = None
     raise
 
 def probe_packages_and_clis(fontconfig_file: str | None = None) -> dict[str, Any]:
-  pkgs = {m: bool(importlib.util.find_spec(m)) for m in ("matplotlib", "numpy", "pandas", "scipy", "PIL", "lxml", "fitz", "pdfplumber", "pypdf", "openpyxl", "xlrd", "pptx", "docx", "playwright", "fontTools", "pytesseract", "seaborn", "yaml")}
+  pkgs = {m: bool(importlib.util.find_spec(m)) for m in ("matplotlib", "numpy", "pandas", "scipy", "seaborn", "statsmodels", "PIL", "lxml", "fitz", "pdfplumber", "pypdf", "openpyxl", "xlrd", "pptx", "docx", "playwright", "fontTools", "pytesseract", "yaml")}
   clis = {c: (shutil.which(c) is not None) for c in ("pdftotext", "pdftoppm", "pdffonts", "pdfinfo", "tesseract", "rsvg-convert", "inkscape", "soffice", "libreoffice", "xelatex", "pdflatex", "fc-list", "fc-match")}
   pw_ok, pw_pdf_ok, pw_err = False, False, None
   if pkgs["playwright"]:
@@ -495,11 +572,42 @@ def probe_packages_and_clis(fontconfig_file: str | None = None) -> dict[str, Any
     "recommended_edited_svg_export_cascade": cascade,
   }
 
+_FILE_EXT_RE = re.compile(
+  r"\.(?:svg|pdf|png|jpe?g|tiff?|webp|gif|eps|pptx?|docx?|xlsx?|xls|xlsm|ods|csv|tsv|json|ya?ml|py|r|sh|md|txt|html?|xml|zip)$",
+  re.IGNORECASE,
+)
+_UNIT_NUM_RE = re.compile(
+  r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:mm|cm|in|inch|inches|pt|px|[dD][pP][iI]|[pP][pP][iI]|%|°)?\s*$"
+)
+_EDIT_HINT_RE = re.compile(
+  r"\b(?:preserve[ds]?|preserving|update[ds]?|updating|revise[ds]?|revising|modif(?:y|ied|ies|ying))\b",
+  re.IGNORECASE,
+)
+_TABLE_EXTS = frozenset({".csv", ".tsv", ".xlsx", ".xls", ".xlsm", ".ods"})
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff"})
+_FILE_ALIAS_KEYS = ("required_files", "required_outputs", "expected_outputs", "deliverables", "outputs", "artifacts", "files")
+
+def _looks_like_filename(s: str) -> bool:
+  st = s.strip()
+  return bool(st) and (("/" in st) or ("\\" in st) or bool(_FILE_EXT_RE.search(st)))
+
 def _extract_advisory_task_hints(task_text: str) -> dict[str, Any]:
-  hints = {}
-  if (m := re.search(r"(\d+(?:\.\d+)?)\s*(mm|cm)\b", task_text, re.IGNORECASE)):
-    v = float(m.group(1))
-    hints["mentioned_width_mm"] = round(v * 10.0, 2) if m.group(2).lower() == "cm" else v
+  hints: dict[str, Any] = {}
+  # Match mm/cm CASE-SENSITIVELY so concentration units like "10 mM" never match as width.
+  if (m := re.search(r"(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(mm|cm)\b", task_text)):
+    mult = 10.0 if m.group(3) == "cm" else 1.0
+    hints["mentioned_width_mm"] = round(float(m.group(1)) * mult, 2)
+    hints["mentioned_height_mm"] = round(float(m.group(2)) * mult, 2)
+  else:
+    if (mw := re.search(r"\b(?:(?i:target|max)?[_\s-]*(?i:width)\s*(?:[:=≤<=]|(?i:of|up to))?\s*)(\d+(?:\.\d+)?)\s*(mm|cm)\b", task_text)):
+      v = float(mw.group(1))
+      hints["mentioned_width_mm"] = round(v * 10.0, 2) if mw.group(2) == "cm" else v
+    elif (m := re.search(r"(\d+(?:\.\d+)?)\s*(mm|cm)\b", task_text)):
+      v = float(m.group(1))
+      hints["mentioned_width_mm"] = round(v * 10.0, 2) if m.group(2) == "cm" else v
+    if (mh := re.search(r"\b(?:(?i:target|max)?[_\s-]*(?i:height)\s*(?:[:=≤<=]|(?i:of|up to))?\s*)(\d+(?:\.\d+)?)\s*(mm|cm)\b", task_text)):
+      v = float(mh.group(1))
+      hints["mentioned_height_mm"] = round(v * 10.0, 2) if mh.group(2) == "cm" else v
   if (m := re.search(r"(\d{3,4})\s*dpi\b", task_text, re.IGNORECASE)):
     hints["mentioned_dpi"] = int(m.group(1))
   if re.search(r"\bpptx\b|powerpoint", task_text, re.IGNORECASE):
@@ -509,7 +617,12 @@ def _extract_advisory_task_hints(task_text: str) -> dict[str, Any]:
 def _norm_req_file(item: Any) -> str:
   raw = (item.get("path") or item.get("file") or item.get("filename") or item.get("name") or "") if isinstance(item, dict) else (item if isinstance(item, str) else "")
   s = re.sub(r"^(?:\./)+", "", str(raw).strip().replace("\\", "/"))
-  return re.sub(r"^(?:\./)+", "", s[12:] if s.startswith("/app/output/") else s)
+  for prefix in ("/app/output/", "app/output/", "/output/", "output/"):
+    if s.startswith(prefix):
+      s = s[len(prefix):]
+      break
+  s = re.sub(r"^(?:\./)+", "", s).lstrip("/")
+  return s
 
 def _as_list(val: Any) -> list[Any]:
   return val if isinstance(val, list) else (list(val.values()) if isinstance(val, dict) else ([val] if isinstance(val, str) and val.strip() else []))
@@ -520,6 +633,8 @@ def _flatten_files(o: Any) -> list[str]:
   if isinstance(o, list):
     return [f for it in o for f in _flatten_files(it)]
   if isinstance(o, dict):
+    if o.get("required") is False or o.get("optional") is True:
+      return []
     if any(isinstance(o.get(k), str) and o[k].strip() for k in ("path", "file", "filename")):
       return [nf] if (nf := _norm_req_file(o)) else []
     if "properties" in o or "required_fields" in o or o.get("type") == "object":
@@ -535,40 +650,82 @@ def _extract_keys(val: Any) -> list[str]:
   its = val if isinstance(val, list) else ([val] if isinstance(val, str) and val.strip() else [])
   return list(dict.fromkeys(ks for k in its if (ks := (str(k.get("name") or k.get("key") or "").strip() if isinstance(k, dict) else (k.strip() if isinstance(k, str) else "")))))
 
-def _schema_keys(d: Any, allow_props: bool = True) -> list[str]:
+def _schema_keys(d: Any, allow_props: bool = True, filter_filenames: bool = False) -> list[str]:
   if not isinstance(d, dict):
     return []
   for k in ("required_result_keys", "result_keys", "required", "required_fields"):
-    if (ks := _extract_keys(d.get(k))):
+    ks = _extract_keys(d.get(k))
+    if filter_filenames and k in ("required", "required_fields"):
+      ks = [x for x in ks if not _looks_like_filename(x)]
+    if ks:
       return ks
   return list(dict.fromkeys(s for k in d["properties"] if (s := str(k).strip()))) if allow_props and isinstance(d.get("properties"), dict) else []
 
 def _to_float(val: Any) -> float | None:
   if val is None or isinstance(val, bool):
     return None
-  try:
-    return float(val)
-  except (TypeError, ValueError):
-    return None
+  if isinstance(val, (int, float)):
+    fv = float(val)
+    return fv if math.isfinite(fv) else None
+  if isinstance(val, str):
+    s = val.strip().replace("−", "-")
+    try:
+      fv = float(s)
+      return fv if math.isfinite(fv) else None
+    except ValueError:
+      if (m := _UNIT_NUM_RE.match(s)):
+        try:
+          fv = float(m.group(1))
+          return fv if math.isfinite(fv) else None
+        except ValueError:
+          return None
+  return None
+
+def _set_constraint_num(cons: dict[str, Any], key: str, value: float | int) -> None:
+  if key not in cons or isinstance(cons.get(key), str) or cons.get(key) is None:
+    cons[key] = value
 
 def resolve_contract_aliases(case_data: dict[str, Any]) -> dict[str, Any]:
   cd = case_data if isinstance(case_data, dict) else {}
   dg = lambda k: cd[k] if isinstance(cd.get(k), dict) else {}
-  oc, rschema, fspec, reqs, cons = dg("output_contract"), dg("result_schema"), dg("figure_spec"), dg("requirements"), dict(dg("constraints"))
+  oc_raw = cd.get("output_contract")
+  oc_list = oc_raw if isinstance(oc_raw, list) else None
+  oc = oc_raw if isinstance(oc_raw, dict) else {}
+  rschema, fspec, reqs, cons = dg("result_schema"), dg("figure_spec"), dg("requirements"), dict(dg("constraints"))
 
-  req_files = list(dict.fromkeys(next((cf for d, ks in ((oc, ("required_files", "deliverables", "outputs", "files")), (cd, ("required_files", "deliverables", "outputs", "expected_outputs", "required_outputs")), (reqs, ("required_files", "deliverables", "outputs", "files"))) for k in ks if (cf := _flatten_files(d.get(k)))), [])))
+  if oc_list is not None:
+    req_files = list(dict.fromkeys(_flatten_files(oc_list)))
+  else:
+    req_files = list(dict.fromkeys(next((cf for d in (oc, cd, reqs) for k in _FILE_ALIAS_KEYS if (cf := _flatten_files(d.get(k)))), [])))
+    if not req_files and isinstance(oc.get("required"), list):
+      req_files = list(dict.fromkeys(nf for it in oc["required"] for nf in _flatten_files(it) if _looks_like_filename(nf)))
   if "result.json" not in req_files:
     req_files.append("result.json")
 
-  req_keys = _schema_keys(oc, False) or _schema_keys(oc.get("result_schema")) or _schema_keys(oc.get("result_json")) or _schema_keys(oc) or _schema_keys(rschema) or _extract_keys(cd.get("required_result_keys")) or _extract_keys(reqs.get("required_result_keys"))
+  req_keys = (
+    _extract_keys(oc.get("required_result_keys"))
+    or _extract_keys(oc.get("result_keys"))
+    or _schema_keys(oc.get("result_schema"))
+    or _schema_keys(oc.get("result_json"))
+    or _schema_keys(rschema)
+    or _extract_keys(cd.get("required_result_keys"))
+    or _extract_keys(cd.get("result_keys"))
+    or _extract_keys(reqs.get("required_result_keys"))
+    or _extract_keys(reqs.get("result_keys"))
+    or _schema_keys(oc, allow_props=True, filter_filenames=True)
+  )
 
   srcs = (cons, oc, oc["constraints"] if isinstance(oc.get("constraints"), dict) else {}, fspec, reqs, cd)
   if (w := next((round(v * m, 3) if m != 1.0 else v for s in srcs for k, m in (("target_width_mm", 1.0), ("width_mm", 1.0), ("width_cm", 10.0), ("width_in", 25.4)) if (v := _to_float(s.get(k))) is not None), None)) is not None:
-    cons.setdefault("width_mm", w)
+    _set_constraint_num(cons, "width_mm", w)
+  if (h := next((round(v * m, 3) if m != 1.0 else v for s in srcs for k, m in (("target_height_mm", 1.0), ("height_mm", 1.0), ("height_cm", 10.0), ("height_in", 25.4)) if (v := _to_float(s.get(k))) is not None), None)) is not None:
+    _set_constraint_num(cons, "height_mm", h)
+  if (mh := next((round(v * m, 3) if m != 1.0 else v for s in srcs for k, m in (("max_height_mm", 1.0), ("max_height_cm", 10.0), ("max_height_in", 25.4)) if (v := _to_float(s.get(k))) is not None), None)) is not None:
+    _set_constraint_num(cons, "max_height_mm", mh)
   if (wt := next((v for s in srcs if (v := _to_float(s.get("width_tolerance_mm"))) is not None), None)) is not None:
-    cons.setdefault("width_tolerance_mm", wt)
+    _set_constraint_num(cons, "width_tolerance_mm", wt)
   if (dv := next((int(round(v)) for s in srcs for dk in ("dpi", "min_dpi") if (v := _to_float(s.get(dk))) is not None and v > 0), None)) is not None:
-    cons.setdefault("dpi", dv)
+    _set_constraint_num(cons, "dpi", dv)
   if (cand := next((c for s in srcs if (c := s.get("frozen_untouched_ids") or s.get("preserve_ids"))), None)):
     items = [x.strip() for x in cand.split(",")] if isinstance(cand, str) else [str(x).strip() for x in _as_list(cand)]
     if (flist := list(dict.fromkeys(x for x in items if x))):
@@ -576,13 +733,22 @@ def resolve_contract_aliases(case_data: dict[str, Any]) -> dict[str, Any]:
   return {"required_files": req_files, "required_result_keys": req_keys, "constraints": cons}
 
 def _zip_office_has_cjk(fp: Path, ext: str) -> bool:
-  targets = ("xl/workbook.xml", "xl/sharedStrings.xml") if ext == ".xlsx" else (("word/document.xml",) if ext == ".docx" else ())
   try:
     with zipfile.ZipFile(fp, "r") as zf:
-      names = set(zf.namelist())
+      all_names = zf.namelist()
+      if ext in (".xlsx", ".xlsm"):
+        names_set = set(all_names)
+        targets = [tn for tn in ("xl/workbook.xml", "xl/sharedStrings.xml") if tn in names_set]
+      elif ext == ".docx":
+        targets = ["word/document.xml"] if "word/document.xml" in set(all_names) else []
+      elif ext == ".pptx":
+        targets = sorted(n for n in all_names if re.match(r"^ppt/(?:slides|notesSlides|charts)/[^/]+\.xml$", n))
+      else:
+        targets = []
       for tn in targets:
-        if tn in names and _bytes_has_cjk(zf.open(tn).read(8192)):
-          return True
+        with zf.open(tn) as fh:
+          if _bytes_has_cjk(fh.read(32768)):
+            return True
   except Exception:
     pass
   return False
@@ -593,29 +759,36 @@ def inspect_input_contract(input_dir: Path) -> dict[str, Any]:
   case_data = loaded if isinstance(loaded, dict) else {}
   task_text = tp.read_text(encoding="utf-8-sig", errors="replace") if tp.is_file() else ""
   env_files = [(Path(dp) / fn).relative_to(input_dir).as_posix() for dp, _, fns in (os.walk(ed, followlinks=False) if ed.is_dir() else ()) for fn in sorted(fns)]
-  res_info = parse_resources_yaml(ed / "resources.yaml", input_dir)
+  res_info = parse_resources_yaml(_find_resources_yaml(input_dir), input_dir)
 
   materials, mat_cjk = [], False
   for fp, rel in walk_material_files(input_dir):
     ext, sz = fp.suffix.lower(), fp.stat().st_size
     materials.append({"relpath": rel, "abs_path": fp.resolve().as_posix(), "ext": ext, "size_bytes": sz, "sha256": sha256_file(fp)})
     if not mat_cjk:
-      if _has_cjk(rel) or (ext in (".xlsx", ".docx") and _zip_office_has_cjk(fp, ext)):
+      if _has_cjk(rel) or (ext in (".xlsx", ".xlsm", ".docx", ".pptx") and _zip_office_has_cjk(fp, ext)):
         mat_cjk = True
       elif ext in (".csv", ".tsv", ".json", ".svg", ".txt", ".md"):
         try:
           with fp.open("rb") as fh:
-            mat_cjk = _bytes_has_cjk(fh.read(4096))
+            mat_cjk = _bytes_has_cjk(fh.read(16384))
         except Exception:
           pass
 
   exts = {m["ext"] for m in materials}
-  modalities = [k for k, ok in (("table", bool(exts & {".csv", ".tsv", ".xlsx", ".xls", ".json"})), ("svg", ".svg" in exts), ("pdf", ".pdf" in exts), ("office", bool(exts & {".docx", ".pptx"}))) if ok]
+  modalities = [k for k, ok in (
+    ("table", bool(exts & (_TABLE_EXTS | {".json"}))),
+    ("svg", ".svg" in exts),
+    ("pdf", ".pdf" in exts),
+    ("office", bool(exts & {".docx", ".pptx"})),
+    ("image", bool(exts & _IMAGE_EXTS)),
+  ) if ok]
   resolved = resolve_contract_aliases(case_data)
-  mode_hint, task_low = str(case_data.get("mode") or "").lower(), task_text.lower()
+  mode_hint = str(case_data.get("mode") or "").lower()
   has_frozen = bool(resolved["constraints"].get("frozen_untouched_ids"))
-  is_edit = "edit" in mode_hint or (".svg" in exts and (has_frozen or "preserve" in task_low or "编辑" in task_text or "保留" in task_text))
-  archetype = "preserve_edit_svg" if is_edit else ("extract_from_pdf" if (".pdf" in exts and not (exts & {".csv", ".tsv", ".xlsx", ".xls"})) else ("create_from_table" if (exts & {".csv", ".tsv", ".xlsx", ".xls", ".json"}) else "general_scientific_figure"))
+  has_svg_edit_cue = has_frozen or bool(_EDIT_HINT_RE.search(task_text)) or any(tok in task_text for tok in ("编辑", "保留", "修改", "更新", "修订"))
+  is_edit = "edit" in mode_hint or (".svg" in exts and has_svg_edit_cue)
+  archetype = "preserve_edit_svg" if is_edit else ("extract_from_pdf" if (".pdf" in exts and not (exts & _TABLE_EXTS)) else ("create_from_table" if (exts & (_TABLE_EXTS | {".json"})) else "general_scientific_figure"))
   needs_cjk = "zh" in str(case_data.get("language") or "").lower() or _has_cjk(task_text) or mat_cjk
   return {
     "case_id": case_data.get("case_id", input_dir.name), "workorder": case_data.get("workorder", "source_value_chart"),
@@ -625,6 +798,68 @@ def inspect_input_contract(input_dir: Path) -> dict[str, Any]:
     "advisory_hints": _extract_advisory_task_hints(task_text), "materials": materials, "environment_files": env_files,
     "resources_yaml": res_info, "has_task_md": tp.is_file(), "has_resources_yaml": res_info["present"], "case_json_raw": case_data,
   }
+
+def _extract_schema_properties(case_raw: dict[str, Any]) -> dict[str, Any]:
+  if not isinstance(case_raw, dict):
+    return {}
+  oc = case_raw.get("output_contract") if isinstance(case_raw.get("output_contract"), dict) else {}
+  for cand in (oc.get("result_schema"), oc.get("result_json"), case_raw.get("result_schema"), oc):
+    if isinstance(cand, dict) and isinstance(cand.get("properties"), dict):
+      return cand["properties"]
+  return {}
+
+def _schema_placeholder(prop_schema: Any) -> Any:
+  if not isinstance(prop_schema, dict):
+    return []
+  if "const" in prop_schema:
+    return prop_schema["const"]
+  if "default" in prop_schema:
+    return prop_schema["default"]
+  if isinstance(prop_schema.get("enum"), list) and prop_schema["enum"]:
+    return prop_schema["enum"][0]
+  t = prop_schema.get("type")
+  if isinstance(t, list):
+    t = next((x for x in t if x != "null"), t[0] if t else None)
+  return {"object": {}, "array": [], "string": "", "integer": 0, "number": 0.0, "boolean": False, "null": None}.get(t, [])
+
+def _matches_json_type(val: Any, schema_type: Any) -> bool:
+  types = schema_type if isinstance(schema_type, list) else [schema_type]
+  for t in types:
+    if t == "object" and isinstance(val, dict):
+      return True
+    if t == "array" and isinstance(val, list):
+      return True
+    if t == "string" and isinstance(val, str):
+      return True
+    if t == "integer" and isinstance(val, int) and not isinstance(val, bool):
+      return True
+    if t == "number" and isinstance(val, (int, float)) and not isinstance(val, bool):
+      return True
+    if t == "boolean" and isinstance(val, bool):
+      return True
+    if t == "null" and val is None:
+      return True
+  return False
+
+def _coerce_for_schema(key: str, default_val: Any, has_default: bool, prop_schema: Any) -> Any:
+  if not isinstance(prop_schema, dict):
+    return default_val if has_default else []
+  if "const" in prop_schema:
+    return prop_schema["const"]
+  enum_vals = prop_schema.get("enum")
+  if isinstance(enum_vals, list) and enum_vals:
+    if has_default and default_val in enum_vals:
+      return default_val
+    if key in ("status", "case_status"):
+      for pref in ("partial", "incomplete"):
+        if pref in enum_vals:
+          return pref
+    return enum_vals[0]
+  if has_default:
+    st = prop_schema.get("type")
+    if st is None or _matches_json_type(default_val, st):
+      return default_val
+  return _schema_placeholder(prop_schema)
 
 def write_skeleton_result(output_dir: Path, contract: dict[str, Any], parse_status: str = "ok") -> Path:
   output_dir.mkdir(parents=True, exist_ok=True)
@@ -637,9 +872,10 @@ def write_skeleton_result(output_dir: Path, contract: dict[str, Any], parse_stat
     except Exception:
       pass
   req = contract.get("required_files") or []
-  src_recs = [{"file": m["relpath"], "sha256": m["sha256"], "size_bytes": m["size_bytes"]} for m in contract["materials"]]
+  src_recs = [{"file": m["relpath"], "sha256": m["sha256"], "size_bytes": m["size_bytes"]} for m in (contract.get("materials") or [])]
   pick_j = lambda tok: next((f for f in req if tok in f.lower() and f.lower().endswith(".json")), "")
-  defaults = {
+  schema_props = _extract_schema_properties(contract.get("case_json_raw") or {})
+  defaults: dict[str, Any] = {
     "case_id": contract["case_id"], "parse_status": parse_status, "case_status": "incomplete", "status": "incomplete",
     "editable_source": next((f for f in req if f.lower().endswith(".svg")), ""),
     "exported_files": [], "deliverables": [], "sources": src_recs, "source_records": src_recs, "element_mapping": {},
@@ -650,10 +886,13 @@ def write_skeleton_result(output_dir: Path, contract: dict[str, Any], parse_stat
     "uncertainty": ["Figure generation and 6-gate verification have not yet completed."],
     "missing_information": [], "anomalies_detected": [], "preserved_regions": [], "extracted_cohort": {},
   }
-  skeleton = {"case_id": contract["case_id"], **{k: defaults.get(k, []) for k in contract["required_result_keys"]}}
+  skeleton: dict[str, Any] = {"case_id": _coerce_for_schema("case_id", contract["case_id"], True, schema_props.get("case_id"))}
+  for k in (contract.get("required_result_keys") or []):
+    skeleton[k] = _coerce_for_schema(k, defaults.get(k), k in defaults, schema_props.get(k))
   for k in ("parse_status", "case_status", "status", "sources", "export_checks", "verification", "uncertainty", "change_log"):
-    skeleton.setdefault(k, defaults[k])
-  res_path.write_text(json.dumps(skeleton, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if k not in skeleton:
+      skeleton[k] = _coerce_for_schema(k, defaults[k], True, schema_props.get(k))
+  _atomic_write_text(res_path, json.dumps(skeleton, ensure_ascii=False, indent=2) + "\n")
   return res_path
 
 def _compact_stdout(compact: dict[str, Any], max_bytes: int = 5400) -> dict[str, Any]:
@@ -696,7 +935,7 @@ def main() -> int:
   work_dir.mkdir(parents=True, exist_ok=True)
   output_dir.mkdir(parents=True, exist_ok=True)
   ensure_writable_mplconfig(work_dir)
-  wjson = lambda p, o: p.write_text(json.dumps(o, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+  wjson = lambda p, o: _atomic_write_text(p, json.dumps(o, ensure_ascii=False, indent=2) + "\n")
 
   styles = load_styles()
   contract = inspect_input_contract(input_dir)
@@ -730,12 +969,23 @@ def main() -> int:
         it.update({"headers": ex.get("headers"), "row_count": ex.get("row_count"), "rows_truncated": bool(ex.get("rows_truncated")), **({"rows": ex.get("rows")} if (ex.get("row_count") or 0) <= 20 else {})})
       elif k == "workbook":
         shs = ex.get("sheets", [])
-        it.update({"rows_truncated": any(bool(sh.get("rows_truncated")) for sh in shs), "sheets": [{"sheet": sh["sheet"], "rows": sh["row_count"], "rows_truncated": bool(sh.get("rows_truncated")), "headers": sh["headers"], **({"preview_rows": sh["rows"][:3]} if sh.get("rows") else {})} for sh in shs]})
+        it.update({
+          "rows_truncated": any(bool(sh.get("rows_truncated")) for sh in shs),
+          "sheets": [{"sheet": sh["sheet"], "rows": sh["row_count"], "rows_truncated": bool(sh.get("rows_truncated")), "headers": sh["headers"], **({"preview_rows": sh["rows"][:3]} if sh.get("rows") else {})} for sh in shs],
+          **({"uncached_formulas_detected": True, "uncached_formula_count": ex.get("uncached_formula_count", 0)} if ex.get("uncached_formulas_detected") else {}),
+        })
       elif k == "svg":
         it.update({"viewBox": ex.get("viewBox"), "width": ex.get("width"), "height": ex.get("height"), "layers": [ly["id"] for ly in ex.get("layers", [])[:25]], "text_count": ex.get("text_count")})
       elif k == "pdf":
         all_t = ex.get("merged_tables") or ex.get("tables", [])
-        it.update({"page_count": ex.get("page_count"), "ocr_used": ex.get("ocr_used"), "rows_truncated": any(bool(t.get("rows_truncated")) for t in all_t), "merged_tables": ex.get("merged_tables") or ex.get("tables", [])[:2], "italic_spans_by_page": {str(pg["page"]): pg.get("italic_spans", [])[:15] for pg in ex.get("pages", [])[:4]}, "pages_text_preview": {str(pg["page"]): str(pg.get("text") or "")[:650] for pg in ex.get("pages", [])[:3]}})
+        it.update({
+          "page_count": ex.get("page_count"), "ocr_used": ex.get("ocr_used"),
+          "rows_truncated": any(bool(t.get("rows_truncated")) for t in all_t),
+          "merged_tables": ex.get("merged_tables") or ex.get("tables", [])[:2],
+          "italic_spans_by_page": {str(pg["page"]): pg.get("italic_spans", [])[:15] for pg in ex.get("pages", [])[:4]},
+          "pages_text_preview": {str(pg["page"]): str(pg.get("text") or "")[:650] for pg in ex.get("pages", [])[:3]},
+          **({"hybrid_image_pages": ex["hybrid_image_pages"]} if ex.get("hybrid_image_pages") else {}),
+        })
       elif k == "json":
         d = ex.get("data")
         if isinstance(d, dict):
@@ -748,7 +998,14 @@ def main() -> int:
         it.update({"paragraph_count": len(ex.get("paragraphs") or []), "table_count": len(ex.get("tables") or [])})
       elif k == "pptx":
         sls = ex.get("slides") or []
-        it.update({"slide_count": int(ex.get("slide_count") or len(sls)), "paragraph_count": sum(len(sl.get("texts") or []) for sl in sls), "table_count": sum(len(sl.get("tables") or []) for sl in sls)})
+        it.update({"slide_count": int(ex.get("slide_count") or len(sls)), "paragraph_count": sum(len(sl.get("texts") or []) for sl in sls), "table_count": sum(len(sl.get("tables") or []) for sl in sls), "chart_count": len(ex.get("charts") or []), "note_count": len(ex.get("notes") or [])})
+      elif k == "inline_table":
+        tbls = ex.get("tables") or []
+        it.update({"source_kind": "inline_table", "table_count": len(tbls), "tables": [{"headers": t.get("headers"), "row_count": t.get("row_count"), **({"rows": t.get("rows")} if (t.get("row_count") or 0) <= 10 else {})} for t in tbls[:4]]})
+      elif k == "text" and ex.get("tables"):
+        it["table_count"] = len(ex.get("tables") or [])
+      elif k == "binary_asset" and ex.get("asset_type") == "raster_image":
+        it.update({ak: ex[ak] for ak in ("asset_type", "width", "height", "valid_image") if ak in ex})
       src_summaries.append(it)
     ledger_summary = {"ledger_path": lp.as_posix(), "parse_status": parse_status, "missing_cells_total": ledger["missing_cells_total"], "missing_cells_by_column": ledger.get("missing_cells_by_column") or {}, "missing_cells": (ledger.get("missing_cells") or [])[:12], "units_reconciled_count": int(ledger.get("units_reconciled_count") or 0), "warnings": (ledger.get("warnings") or [])[:5], "failed_files": (ledger.get("failed_files") or [])[:5], "sources": src_summaries}
 
@@ -763,11 +1020,13 @@ def main() -> int:
   out_probe = work_dir / "env_probe.json"
   wjson(out_probe, report)
 
+  installed_pkgs = sorted(pk for pk, ok in (env.get("python_packages") or {}).items() if ok)
   compact = {
     "probe_file": out_probe.as_posix(), "case_id": contract["case_id"], "detected_archetype": contract["detected_archetype"],
     "input_modalities": contract["input_modalities"], "needs_cjk": contract["needs_cjk"], "parse_status": parse_status,
     "required_files": contract["required_files"], "required_result_keys": contract["required_result_keys"], "constraints": contract["constraints"],
     "materials": [{"relpath": m["relpath"], "ext": m["ext"], "bytes": m["size_bytes"], "sha256": m["sha256"]} for m in contract["materials"]],
+    "python_packages": installed_pkgs,
     "latin_font": fonts["latin_recommended"], "cjk_font": fonts["cjk_recommended"], "pdf_cjk_via_chromium": fonts["pdf_cjk_via_chromium"],
     "playwright_chromium_ready": env["playwright_chromium_ready"], "edited_svg_export_cascade": env["recommended_edited_svg_export_cascade"],
     "skeleton_result_json": skel_p,

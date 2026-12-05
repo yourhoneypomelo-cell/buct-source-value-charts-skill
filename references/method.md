@@ -1,54 +1,132 @@
-# `source-value-charts` Methodology, Dependencies & QA Matrix (v2.0)
+# `source-value-charts` Technical Reference, Schemas & QA Thresholds
 
-## 1. Architecture Overview (v2.0)
+Offline reference: architecture, JSON schemas, Gate 1–6 thresholds, non-bar SVG edits, reverse-lookup CLI, dependencies, and fair evaluation.
 
-Offline pipeline: Thin-Prompt (`SKILL.md`), 6 primitives, SVG DOM guard, Tier-B reconciler, 6-gate QA:
+## 1. Architecture Overview
 
-1. `scripts/probe_env.py`: Resolves `case.json` aliases (`output_contract`/`result_schema`/`figure_spec`), `resources.yaml`, `fc-list :lang=zh` + `fontTools` `glyf`/CFF CJK routing + `$WORK/.fonts.conf`, Chromium smoke check, skeleton `result.json`, compact JSON stdout (`<=5.4 KB`).
-2. `scripts/extract_source.py`: Lossless CSV/TSV (UTF-8/BOM/GB18030, decimal-comma), XLSX/XLS (merged-cell fill, uncached formula, banner/dup-header guard, 1-based rows), DOCX/PPTX, JSON, SVG (comment/PI-safe SHA-256), PDF (`fitz`+`pdfplumber`+Symbol-`μM`+Poppler+`tesseract` OCR+stitching); `missing_cells<=150`; aux failures -> `partial_parse_error`.
-3. `scripts/chart_primitives.py`: 6 helpers (`setup_journal_style`, `apply_axes_style`, `draw_rich_text`, `annotate_stacked_above`, `add_sig_bracket`, `save_clean_svg`), zero-`cairosvg` `render-svg` (`playwright->rsvg-convert->inkscape->fitz`), `build-pptx` (`word_wrap`, notes, `--env-probe`). Merges `draw_rich_text()` into `<text>`+`<tspan>` (true Latin italic under `cjk=True`), unrasterizes colorbars, routes log/`U+207B` (`⁻`) via `DejaVu Sans`, writes bidirectional `element_mapping.json`.
-4. `scripts/svg_edit_guard.py` (v2): `load_svg`, `find_by_id`, `find_target`, `set_text(mode="smart",span_index=...)`, `set_style_prop`, `update_bar` (`<rect>`/4-pt `<path>`/`<g>`/CTM/`<line>`/`<path>` error bars, negative-safe), `check_axis_overflow`, `save_svg`, `verify_preservation_and_diff` (CTM-locked SHA-256), `update_vertical_bar_and_errorbar`, CLI `snapshot`/`verify`.
-5. `scripts/provenance_reconciler.py`: Tier-B Layer 1 ledger-vs-mapping (`NA`/`NR` traps), Layer 2 Y-tick OLS bar-height read-back (`|y1-y0|/|slope|`; auto-skips `<3` ticks, log, dual-Y, stacked), Tier-A `TTFont` glyph audit (`U+2070..U+209F`/Greek/math; CJK verified via Gate 3 PDF retention + Gate 5 Chromium `.notdef`), and Tier-B design audit (WCAG/dup-ID/hairline).
-6. `scripts/verify_figure.py`: 6-gate QA + `result.json` assembler (`QA_GREEN_INSPECT_ONCE_AND_STOP`).
+1. **`scripts/probe_env.py`**: Resolves `case.json` aliases (`output_contract`/`result_schema`/`figure_spec`), reads `resources.yaml`, reports `python_packages` & CLIs, routes CJK fonts (`fc-list :lang=zh` + `fontTools` + `$WORK/.fonts.conf`), smoke-checks Chromium, writes early `status="partial"` skeleton `result.json` + verbatim `work/output_contract.snapshot.json`, runs `--extract`, prints `<= 5.5 KB` JSON stdout.
+2. **`scripts/extract_source.py`**: Produces `work/source_ledger.json`: CSV/TSV (`utf-8-sig`/GB18030/decimal-comma), XLSX/XLS (all sheets, merged-cell fill, uncached formulas, 1-based `_row_number`), DOCX/PPTX, JSON, SVG (comment-safe canonical layer SHA-256), PDF (`fitz`+`pdfplumber`+Symbol `mM -> μM`+Poppler+`tesseract` OCR+stitching). Caps `missing_cells` sample at `150` while keeping exact `missing_cells_total` & `missing_cells_by_column`. Non-fatal aux errors -> `partial_parse_error`.
+3. **`scripts/chart_primitives.py`**: Core helpers (`setup_journal_style`, `apply_axes_style`, `draw_rich_text`, `annotate_stacked_above`, `add_sig_bracket`, `save_clean_svg`), polish helpers (`fmt_minus`, `wcag_text_color`, `add_clean_colorbar`), `render-svg` (`playwright -> rsvg-convert -> inkscape -> fitz`, no `cairosvg`), and `build-pptx` (16:9 slide, normalized ZIP/core.xml timestamps, `--preview-png`). Merges `draw_rich_text()` into one `<text xml:space="preserve">` + `<tspan>`s, unrasterizes colorbars, enables `axes.unicode_minus=True`, routes log/`U+207B` (`⁻`) via `DejaVu Sans`, emits bidirectional `element_mapping.json`.
+4. **`scripts/svg_edit_guard.py`**: In-place XML editor keeping namespaces, comments, `viewBox`, and ancestor CTMs. `update_bar(..., label_offset=None)` supports `<rect>`, 4-vertex/zero-height `<path>`, `<polygon>`, `<g>` wraps, nested CTMs, and `<line>`/2-pt `<path>`/compound I-beam `<path>`/`<use>` error bars. Non-bar helpers: `update_point`, `update_polyline_vertex`, `update_heatmap_cell`, `update_legend_swatch`. Read-only `check_axis_overflow`; CTM-locked `verify_preservation_and_diff` (`allowed_edit_ids`).
+5. **`scripts/provenance_reconciler.py`**: Tier-A `TTFont` cmap audit (`U+2070..U+209F`, Greek, math), Tier-B reconciler (raw `Decimal` reread + ledger checks + Y-tick OLS bar read-back + design audit), `--reverse-lookup` CLI.
+6. **`scripts/verify_figure.py`**: 6-gate offline QA writing `work/qa_report.json`, `output/export_checks.json`, and `output/result.json` (`verification_proof`, `six_checkpoints`).
+7. **`tests/test_skill_selftest.py`**: Synthetic unit self-test suite.
 
-## 2. Dependency, Version, Install & Fallback Matrix
+## 2. Artifact JSON Schemas
 
-Runtime: **Python >= 3.10** (offline Linux/macOS/Windows; never run `pip install` during evaluation).
-- Python: `pip install "matplotlib>=3.8" "numpy>=1.24" "lxml>=4.9" "Pillow>=10.0" "fonttools>=4.40" "openpyxl>=3.1" "xlrd>=2.0" "python-docx>=1.0" "python-pptx>=0.6.23" "PyYAML>=6.0" "PyMuPDF>=1.23" "pdfplumber>=0.10" "pypdf>=3.17" "playwright>=1.40" && playwright install chromium`
-- System (Ubuntu/Debian): `apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-chi-sim librsvg2-bin fontconfig fonts-wqy-microhei fonts-noto-cjk` *(optional: `inkscape`, `libreoffice`)*
+### 2.1 `work/output_contract.snapshot.json`
+Verbatim snapshot of resolved `case.json` (`case_id`, `required_files`, `required_result_keys`, `constraints`) written at Step 1.
 
-| Capability | Primary | Fallback Chain | Degraded Behavior |
+### 2.2 `work/source_ledger.json`
+```json
+{
+  "parse_status": "ok | partial_parse_error | partial_ocr | degraded_fallback | parse_error",
+  "source_count": 2, "missing_cells_total": 4,
+  "missing_cells": [{"source_file": "materials/data.csv", "source_sheet": null, "row_number": 5, "column": "mean", "raw_value": "NA"}],
+  "sources": [{"relpath": "materials/data.csv", "sha256": "<64-hex>", "ext": ".csv", "size_bytes": 1024,
+    "extracted": {"kind": "table|workbook|pdf|docx|pptx|json|svg", "headers": ["group","mean","sd"], "row_count": 16,
+      "rows": [{"_row_number": 2, "group": "Control", "mean": 100.0, "sd": 3.2}],
+      "sheets": {}, "pages": [], "tables": [], "merged_tables": [], "layers": [], "texts": [], "missing_cells": [], "missing_cells_by_column": {"mean": 4}}}]
+}
+```
+*Note*: `rows` caps previews at 50 rows; read raw CSV (`utf-8-sig`), XLSX, JSON directly from `input_dir / "materials/..."`.
+
+### 2.3 `output/element_mapping.json`
+```json
+{
+  "schema_version": "2.1", "svg_file": "figure.svg", "svg_sha256": "<64-hex>",
+  "total_svg_groups": 14, "svg_layers": ["panel_a", "panel_b", "legend"],
+  "rich_text_groups_merged": 1, "dom_verified_count": 12,
+  "elements": [{"svg_id": "bar_row_2", "source_file": "materials/data.xlsx", "source_sheet": "DoseResponse",
+    "source_row": 2, "source_col": "mean", "value": 84.5, "sd": 4.1, "raw": "84.5 ± 4.1"}],
+  "cell_to_marks": {"materials/data.xlsx::DoseResponse::2::mean": ["bar_row_2"]},
+  "mark_to_cells": {"bar_row_2": ["materials/data.xlsx::DoseResponse::2::mean"]}
+}
+```
+`value: null` is safe for omitted `NA` cells; include `source_sheet` for multi-sheet `.xlsx`; for `pcolormesh`, bind per-cell `<text>` labels via `set_gid()`.
+
+### 2.4 `output/edit_diff.json`
+```json
+{
+  "orig_svg": "materials/input.svg", "edited_svg": "figure_edited.svg", "source_file": "materials/revised.csv",
+  "preserve_ids": ["panel_ref", "series_ctrl"], "allowed_edit_ids": ["bar_t1", "err_t1", "lbl_t1"],
+  "source_preserving_verified": true, "viewbox_changed": false, "unided_diff_count": 0,
+  "preserved_hashes": {"panel_ref": {"orig": "<sha256>", "edited": "<sha256>", "ctm_match": true, "match": true}},
+  "changed_elements": [{"id": "bar_t1", "tag": "rect", "attrs_changed": {"y": ["140","98"], "height": ["60","102"]}}],
+  "violations": [], "warnings": []
+}
+```
+
+### 2.5 `output/export_checks.json`
+Emitted by `verify_figure.py`: `svg_valid`, `svg_text_count`, `svg_layers`, `total_svg_groups`, `pdf_pages`, `pdf_width_mm`, `pdf_embedded_fonts`, `pdf_cjk_retention`, `png_px_width`, `png_px_height`, `png_dpi`, `png_pixel_std`, `png_edge_dark_ratio`, `pptx_valid`, `browser_geometry_executed`.
+
+### 2.6 `output/result.json`
+Merges `--meta-json` (`editable_source`, `extracted_table_path`, `missing_information`, `uncertainty`, `change_log`, `preserved_regions`, `edit_diff_path`) with: `case_id`, `status`, `case_status` (`partial`->`complete`/`blocked`), `parse_status`, `deliverables[]` (excludes `result.json`; `file`, `sha256`, `size_bytes`), `exported_files`, `sources`, `source_records`, `element_mapping`, `export_checks`, `verification`, `verification_proof` (per-gate flags, `svg_edit_preservation.svg_sha256_consistent`, `visual_geometry_audit`, optional rerender check), and `six_checkpoints` (`scientific_entities`, `spatial_relations`, `data_encoding`, `legend_notes`, `editable_source`, `export_format`).
+
+## 3. Exact 6-Gate Technical Thresholds
+
+Tier-A defects exit `2` (`defects_by_gate`). Tier-B warnings log to `qa_report.json` and do not change `case_status`.
+
+- **Gate 1 (Contract)**: All `required_files` exist & non-empty; strict UTF-8 JSON; `result.json` excluded from `deliverables[]`; `required_result_keys` non-null; `STRICT_NONEMPTY_KEYS` (`editable_source`, `exported_files`, `deliverables`, `sources`, `verification`, `export_checks`) non-empty; `*table*.json`: `>= 1` numeric leaf, `0` `--forbid-text` hits (incl. inside `excluded`), `0` `NA->0`.
+- **Gate 2 (SVG DOM)**: Strict XML (`lxml`), 4-num `viewBox`, `>= 2` `<g id>`, `>= 6` `<text>`, `0` `U+FFFD`/`\mathdefault`/new `<image>` (unless `--allow-images`). `TTFont` cmap checks `U+2070..U+209F` (incl. `U+207B`), Greek, math (CJK via Gates 3 & 5). Checks `--require-text`, `0` `--forbid-text`, leaf-`<tspan>` `--require-italic`, distinct swatches, CTM-locked SHA-256 on `--preserve-ids`, opt. `--allowed-edit-ids`, `element_mapping.svg_sha256`, opt. `--verify-rerender`.
+- **Gate 3 (PDF)**: `pages == 1`; `>= 1` embedded non-Base14 font; `>= 10` chars; `>= 50%` SVG CJK retention; `width_mm` within `target_width_mm ± width_tolerance_mm`.
+- **Gate 4 (PNG/PPTX)**: Opaque RGB (`RGBA`->white); `px_width >= min_px_width`; `dpi >= min_dpi - 10`; `pixel_std > 4.0`; 2-px border dark ratio `< 1.5%` (Tier-B `0.3%–1.5%`; preserve-edit warns if `> 1.5%`). PPTX: picture shape, wrapped text, optional notes, normalized timestamps.
+- **Gate 5 (Chromium — 2D OBB/SAT)**:
+  - *Overlap*: rotated OBB + SAT; triggers when `ox > mo`, `oy > mo`, `area > 5.0 pt²`, `ratio > 0.06` (`mo = 0.8 pt`; `2.5 pt` same-legend).
+  - *Line cut*: stroke crossing `18%–82%` perpendicular interior with span `> 4.0 pt`, unless shielded by white halo painted *after* the stroke in SVG DOM order.
+  - *Font floor (CTM-scaled)*: `< 6.0 pt` Tier-A; `6.0 <= pt < 7.0` Tier-B (`>= 7.0 pt` target; footnote `7.0 pt`).
+  - *Clip*: outside `[-2.5, width_pt + 2.5]` or `[-2.5, height_pt + 2.5]`. *Tofu*: `.notdef` check.
+- **Gate 6 (Script & Tier-B Reconciler)**: `ast.parse()`; `0` runtime installs; `0` host paths (`HOST_PATH_RE`). `parse_error` -> `blocked`; `partial_parse_error`/`partial_ocr`/`degraded_fallback` -> warning + `uncertainty`. Tier-B `provenance_reconciler`: Layer 1 raw `Decimal` reread (`source_sheet`-aware) + ledger check (`NA->num`, `NR-SD->num`, `rel_tol=0.04`, `abs_tol=0.25`); Layer 2 Y-tick OLS bar read-back (`|y1-y0|/|slope|`, skips `< 3` ticks, log, stacked, dual-Y); Design audit (WCAG `4.5:1`, dup IDs, hairlines `< 0.25 pt`).
+
+## 4. Non-Bar SVG DOM Editing Examples (`svg_edit_guard.py`)
+
+```python
+import svg_edit_guard as seg
+
+tree, root = seg.load_svg(orig_svg)
+seg.update_point(root, "pt_s04", x=248.5, y=112.0, label_id="lbl_s04", label_text="14.2")
+seg.update_polyline_vertex(root, "series_line", index=2, x=248.5, y=112.0)
+seg.update_heatmap_cell(root, "cell_r2_c3", fill="#2166AC", label_id="txt_r2_c3", label_text="−1.42", auto_contrast=True)
+seg.update_legend_swatch(root, "leg_t1", fill="#0072B2", stroke="#1F2937")
+seg.update_bar(root, "bar_t1", 28.5, baseline=270.0, px_per_unit=5.0, err_stem="err_t1",
+               new_sd=1.9, label_target="lbl_t1", label_text="28.5", label_offset=None)
+seg.save_svg(tree, out_svg)
+diff = seg.verify_preservation_and_diff(
+    orig_svg, out_svg, preserve_ids=["panel_ref"],
+    allowed_edit_ids=["pt_s04", "lbl_s04", "series_line", "cell_r2_c3", "txt_r2_c3", "leg_t1", "bar_t1", "err_t1", "lbl_t1"],
+    source_file="materials/revised.csv",
+)
+```
+Error bars accept `<line>`, 2-pt `<path>`, compound I-beam `<path>`, and `<use>` caps. Curved/multi-subpath bar `<path>` elements raise `ValueError`.
+
+## 5. Reverse-Lookup CLI
+
+```bash
+python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping /app/output/element_mapping.json --reverse-lookup --mark bar_row_2
+python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping /app/output/element_mapping.json --reverse-lookup --cell "materials/data.xlsx::DoseResponse::2::mean" --input-dir /input
+python3 "<SKILL_ROOT>/scripts/provenance_reconciler.py" --mapping /app/output/element_mapping.json --reverse-lookup --row 2 --input-dir /input
+```
+
+## 6. Dependencies, Fonts, Licenses & Fallbacks
+
+- **License**: MIT (`LICENSE.txt`). Runtime: Python `>= 3.10` (offline; no `pip install`).
+- **Python** (MIT/BSD/PSF/Apache; PyMuPDF dual AGPL/commercial): `matplotlib>=3.8`, `numpy>=1.24`, `lxml>=4.9`, `Pillow>=10.0`, `fonttools>=4.40`, `openpyxl>=3.1`, `xlrd>=2.0`, `python-docx>=1.0`, `python-pptx>=0.6.23`, `PyYAML>=6.0`, `PyMuPDF>=1.23`, `pdfplumber>=0.10`, `pypdf>=3.17`, `playwright>=1.40`.
+- **Ubuntu/Debian**: `poppler-utils`, `tesseract-ocr`, `tesseract-ocr-chi-sim`, `librsvg2-bin`, `fontconfig`, `fonts-wqy-microhei`, `fonts-noto-cjk` *(opt.: `inkscape`, `libreoffice`)*.
+- **Fonts**: Latin `Arial->Liberation Sans->Helvetica->DejaVu Sans->Noto Sans`; math/`⁻` -> `DejaVu Sans`; CJK `WenQuanYi Micro Hei->WenQuanYi Zen Hei->Noto Sans CJK SC->Noto Sans SC->Source Han Sans SC->Microsoft YaHei->SimHei`.
+
+| Capability | Primary | Fallback | Degraded |
 | --- | --- | --- | --- |
-| Core Plotting | `matplotlib>=3.8`, `numpy>=1.24`, `lxml>=4.9`, `Pillow>=10.0` | Native Matplotlib (6 helpers) | Required core |
-| Fonts & Glyphs | `fonttools>=4.40`, `fc-list :lang=zh` | `font_manager` + `.fonts.conf` | CFF via Chromium; Gate 5 `.notdef` |
-| Tables & Office | `openpyxl>=3.1`, `csv`, `python-docx`, `python-pptx`, `PyYAML` | `xlrd`, isolated `soffice`, `zipfile` | Aux fail -> `partial_parse_error` |
-| Raw PDF | `PyMuPDF>=1.23` + `pdfplumber>=0.10` | `pdftotext -enc UTF-8` + `tesseract` | `partial_ocr` or `degraded_fallback` |
-| SVG Export | `playwright>=1.40` (`DOCKER_CHROMIUM_ARGS`) | `rsvg-convert (96dpi)->inkscape->fitz` | Zero `cairosvg`; RGBA->white + `300 DPI` |
-| PDF/Geom QA | `fitz` + Chromium OBB/SAT | Poppler/`pypdf`/`pdfplumber` + DOM | Logs backend/skipped honestly |
+| Plotting | `matplotlib`, `numpy`, `lxml`, `Pillow` | Native Matplotlib | Core required |
+| Fonts | `fonttools`, `fc-list :lang=zh` | `font_manager` + `.fonts.conf` | CFF via Chromium |
+| Office | `openpyxl`, `csv`, `python-docx`, `python-pptx` | `xlrd`, `soffice`, `zipfile` | `partial_parse_error` |
+| PDF | `PyMuPDF` + `pdfplumber` | `pdftotext` + `tesseract` | `partial_ocr` |
+| SVG Export | `playwright` (Chromium) | `rsvg-convert->inkscape->fitz` | RGBA->white 300 DPI |
+| Geom QA | `fitz` + Chromium OBB/SAT | Poppler/`pypdf` + DOM | Logs skipped backend |
 
-## 3. Reusable 6-Checkpoint QA Checklist
+## 7. Fair Baseline-vs-Skill Protocol & Determinism
 
-- **Gate 1 (Contract)**: Required files non-empty; valid JSON; `result.json` excluded from `deliverables[]`; `required_result_keys` non-null; `*table*.json` numeric, 0 `--forbid-text`, 0 `NA->0`.
-- **Gate 2 (SVG DOM)**: Strict XML + `viewBox`; `>=2` `<g id>`, `>=6` `<text>`; 0 `U+FFFD`/`\mathdefault`/new `<image>`; `TTFont` glyph audit (`U+2070..U+209F`/Greek/math; CJK via Gate 3/5); `--require-text`/0 `--forbid-text`; leaf-`<tspan>` `--require-italic`; distinct legend swatches; CTM-safe `frozen_untouched_ids`; fresh bidirectional `element_mapping.json`.
-- **Gate 3 (PDF)**: `pages==1`, `>=1` embedded non-Base14 font, `>=10` chars, `>=50%` CJK retention, physical `width_mm`.
-- **Gate 4 (PNG/PPTX)**: Opaque RGB, width-proportional `px_width`, `dpi>=min_dpi-10`, `std>4.0`, border dark `<1.5%`; PPTX picture + wrapped text + notes.
-- **Gate 5 (Chromium)**: 2D OBB/SAT overlap (rotated-tick safe), legend overlap, halo-aware line-cut, font floor (`<6pt` Tier-A, `6-7pt` Tier-B), clip `<=2.5pt`, `.notdef` tofu.
-- **Gate 6 (Script/Reconciler)**: `ast.parse()`, 0 installs/host paths, orthogonal `parse_status`/`case_status`, Tier-B `provenance_reconciler` + WCAG/dup-ID/hairline audit.
-
-## 4. Multi-Archetype Chart Recipe Matrix
-
-| Archetype | Margins & Layout | Primitives & Guardrails |
-| --- | --- | --- |
-| Bar / Line | `left=0.10, right=0.97, top=0.79, bottom=0.35` | `apply_axes_style`, `annotate_stacked_above`, `add_sig_bracket`, `set_gid`; `np.nan` line gaps |
-| 2-Row GridSpec (`2x2`/`2x3`) | `135–175 mm` tall; `top=0.88, bottom=0.15, hspace=0.44` | Title `y=0.955`, legend `y=0.04`; ban `rasterized=True` (Gate 2 rejects new `<image>`) |
-| Heatmap / H-Bar / Forest | `left=0.16..0.22, right=0.95, top=0.80, bottom=0.22` | `ax.pcolormesh`, `cmap.set_bad("#E5E7EB")` + NA hatch/label; auto-unrasterized colorbar |
-| Scatter + OLS + CI | `left=0.11, right=0.96, top=0.80, bottom=0.24` | Points + CI + OLS; slope/eq + *r*/*R*²/*p*/*n* via `draw_rich_text` (no bare Arial `U+207B`) |
-| Box / Violin + Jitter | `left=0.10..0.14, right=0.97, top=0.80, bottom=0.28` | `default_rng(0)` jitter, hide fliers, state `n=` & whisker definition |
-| Log & Dual-Y (`twinx`) | `right=0.88`, keep `ax2.spines["right"]` & right ticks | `save_clean_svg` auto-replaces log mathtext with `DejaVu Sans` exponents |
-| Source-Preserving SVG Edit | Preserve `viewBox` & ancestor transforms | `seg.load_svg->find_target->set_text(mode="smart")/update_bar/set_style_prop->verify` |
-| PPTX Preview | 16:9 (`13.333x7.5 in`) | `chart_primitives.py build-pptx --png ... --pptx ... --title ... --caption ... --notes ... --env-probe ...` |
-
-## 5. Reproducibility & Limitations
-
-- Clean-dir safe: scripts run in an empty `work/` dir with only `--input-dir` (+ `--work-dir`/`--output-dir`/`--skill-root`), reading raw CSV/TSV/XLSX/JSON directly (avoiding 50-row `source_ledger.json` previews) and falling back to `extract_source.extract_all(input_dir)` for PDF/DOCX/PPTX; deterministic SVG/PDF metadata (`svg.hashsalt`, `Date: None`, `CreationDate: None`).
-- Known limits (`uncertainty`): low-DPI PDF OCR decimals; curved/multi-subpath `<path>` bars rejected loudly by `svg_edit_guard.py`; Tier-B bar-height OLS auto-skips log/stacked/dual-Y panels.
+1. **Identical inputs**: same prompt, raw `/input/materials/*`, `case.json`, data version, seed.
+2. **Clean-dir rerun**: execute scripts in an empty `work/` dir with `--input-dir` only.
+3. **Symmetric grading**: apply identical 6-gate checks & rubric weights; retain all failures/timeouts.
+4. **Honest reporting**: never fabricate formal scores; label synthetic fixture tests explicitly as synthetic checks.
+5. **Determinism & limits**: fixed `svg.hashsalt`, cleared PDF `Date`/`CreationDate`, normalized PPTX ZIP/`core.xml` timestamps. Known limits (`uncertainty`): low-DPI OCR ambiguity; curved `<path>` bars rejected loudly; OLS read-back skips log/stacked/dual-Y/`< 3`-tick axes.

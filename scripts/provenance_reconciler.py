@@ -1,267 +1,800 @@
 #!/usr/bin/env python3
-"""Provenance & SVG auditor."""
+"""Tier-B provenance reconciler, TTFont glyph & SVG design auditor (v2.2)."""
+from __future__ import annotations
+
 import sys
+
 sys.dont_write_bytecode = True
-import argparse,json,math,re
+
+import argparse, csv, io, json, math, re
 from collections import Counter
-from pathlib import Path as P
-D=str(P(__file__).resolve().parent);D in sys.path or sys.path.insert(0,D)
-import probe_env as pe,svg_edit_guard as sg
-pe.ensure_utf8_stdio()
-I,E,V,R,F,S,N,FM,L,Q,A,M,X,U=isinstance,Exception,ValueError,re.compile,float,str,enumerate,re.fullmatch,len,round,abs,min,max,sum
-_ps,_anc,_el,_tg,_ctm,_l2r,_ld=pe.parse_style_dict,sg._anc,sg._is_el,sg._tag,sg.compute_ctm,sg.local_to_root,sg.load_svg
-_MISS={*",na,n/a,nan,inf,-inf,nr,n.r.,nd,n.d.,null,missing,unreported,-,--,—,none".split(",")}
-_PM,_FSH=R(r"\s*(?:±|\+/-|\+-)\s*"),R(r"(?i)\b\d+(?:\.\d+)?(?:px|pt|em|rem|%|mm|cm|in)(?:/\S+)?\s+(.+)$")
-_SUP=S.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻","0123456789+-")
-_SCI,_GEN={*"±×÷≤≥≠≈−°‰∞µ²³¹"},{*"sans-serif serif monospace cursive fantasy".split()}
-_SKIP,_SHP={*"defs clipPath mask symbol marker pattern metadata".split()},{*"path line rect circle ellipse polygon polyline".split()}
-_RP,_CMAP,_FC=("rect","path"),{},{}
-_x=lambda r,t:r.xpath(f".//*[local-name()='{t}']")
-_tx=lambda n:"".join(n.itertext())
-_g=lambda n,k:(n.get(k)or"").strip()
-_id=lambda n:n.get("id")or""
-_s=lambda n,k:_ps(n.get("style")or"").get(k)or _g(n,k)
-_p=lambda e,k:next((v for n in _anc(e)[::-1]if(v:=_s(n,k))),"")
-_op=lambda v:(x:=_f(v))==None or x>0
-_F=lambda p:bool(p and P(p).is_file())
-_c0=lambda e,r:_ctm(e,r,require_axis_aligned=0)
-def _i(x):
- try:return None if x==None or I(x,bool)else int(x)
- except E:return None
-def _f(x):
- if x==None or I(x,bool):return None
- s=S(x).strip().replace("−","-")
- if","in s:s=s.replace(",",""if FM(r"[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?",s)else"."if FM(r"[+-]?\d+,\d+",s)else"!")
- try:v=F(s);return v if math.isfinite(v)else None
- except V:return None
-def _l(s):m=re.match(r"(?i)\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(pt|px|mm|cm|in|)\s*$",s or"");return F(m[1])*{"px":.75,"mm":72/25.4,"cm":72/2.54,"in":72}.get(m[2].lower(),1)if m else None
-def mpl_display_to_svg_pt(x_disp,y_disp,fig_height_in,dpi=100.0):
- if fig_height_in<=0 or dpi<=0:raise V("<=0")
- return(F(x_disp)/dpi*72,(F(fig_height_in)-F(y_disp)/dpi)*72)
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from types import SimpleNamespace as _NS
+
+_SD = str(Path(__file__).resolve().parent)
+if _SD not in sys.path:
+    sys.path.insert(0, _SD)
+from probe_env import ensure_utf8_stdio, safe_print_json, walk_material_files
+from svg_edit_guard import (
+    _anc, _is_el, _parse_color_rgb as _rgb, _parse_float_attr as _fa,
+    _parse_float_str as _fs, _parse_points, _sd,
+    _selector_matches_element as _sel_ok, _style_rules, _tag, _txt,
+    _wcag_contrast_ratio as _wcag, _wjson, compute_ctm, load_svg,
+    local_to_root as _l2r, parse_rect_path, parse_rect_points,
+)
+
+ensure_utf8_stdio()
+
+_EP = r"10(?:\^\{?([+-]?\d+)\}?|([⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+))"
+_UP = r"(?:%|‰|°[CF]?|[μµA-Za-z]{1,6}(?:\.[A-Za-z]{1,3}\.?)?(?:[·/][μµA-Za-z0-9²³⁴⁵⁶⁷⁸⁹⁰⁺⁻-]+)*)"
+_PM_RE = re.compile(r"\s*(?:±|\+/-|\+-)\s*")
+_PAREN_RE = re.compile(rf"^\s*(.+?)\s*\(\s*([^()]+?)\s*\)(?:\s*{_UP})?\s*$")
+_SHEXP_RE = re.compile(rf"^\s*\(\s*(.+?)\s*\)\s*[×xX*·]\s*{_EP}(?:\s*\S+)?\s*$")
+_SCI_RE = re.compile(rf"^\s*([+-]?(?:\d+(?:[.,]\d*)?|\.\d+))\s*[×xX*·]\s*{_EP}\s*$")
+_POW_RE = re.compile(rf"^\s*([+-]?)\s*{_EP}\s*$")
+_UNIT_RE = re.compile(rf"^(.*?)(?:\s*(?:%|‰|°[CF]?)|\s+{_UP})\s*$")
+_SUP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+_MISS = set(",na,n/a,nan,inf,-inf,nr,n.r.,nd,n.d.,null,missing,unreported,-,--,—,none".split(","))
+_LPT = {"pt": 1.0, "px": 0.75, "pc": 12.0, "mm": 72 / 25.4, "cm": 72 / 2.54, "in": 72.0, "": 1.0}
+_SCI = set("±×÷≤≥≠≈−°‰∞µ²³¹")
+_GEN_F = set("sans-serif serif monospace cursive fantasy system-ui".split())
+_SKIP = set("defs clipPath mask symbol marker pattern metadata".split())
+_SHAPES = set("path line rect circle ellipse polygon polyline".split())
+_BAR_T = ("rect", "path", "polygon")
+_CMAPS, _FONTS = {}, {}
+
+
+def _s(v):
+    return "" if v is None else str(v).strip()
+
+
+def _sp(el, k):
+    return _sd(el).get(k) or _s(el.get(k))
+
+
+def _ip(el, k):
+    return next((v for n in reversed(_anc(el)) if (v := _sp(n, k))), "")
+
+
+def _isf(p):
+    try:
+        return bool(p) and Path(p).is_file()
+    except Exception:
+        return False
+
+
+def _ti(v):
+    try:
+        return None if v is None or isinstance(v, bool) else int(v)
+    except Exception:
+        return None
+
+
+def _ctm(el, root):
+    try:
+        return compute_ctm(el, root, require_axis_aligned=False)
+    except ValueError:
+        return None
+
+
+def _norm_num(s):
+    s = s.strip().replace("−", "-").replace("\u00a0", "").replace(" ", "")
+    if "," not in s:
+        return s
+    if re.fullmatch(r"[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", s):
+        return s.replace(",", "")
+    if re.fullmatch(r"[+-]?[1-9]\d{0,2}(?:\.\d{3})+,\d+", s):
+        return s.replace(".", "").replace(",", ".")
+    return s.replace(",", ".") if "." not in s and re.fullmatch(r"[+-]?\d+,\d+", s) else "!"
+
+
+def _exp(a, s):
+    t = a or (s.translate(_SUP) if s else "")
+    return int(t) if re.fullmatch(r"[+-]?\d+", t) else None
+
+
+def parse_decimal(raw, *, allow_unit=False):
+    """Parse value into finite Decimal (Unicode minus, commas, and 10^k)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float, Decimal)):
+        d = Decimal(str(raw) if isinstance(raw, float) else raw)
+        return d if d.is_finite() else None
+    txt = _s(raw).replace("−", "-")
+    if not txt or txt.lower() in _MISS:
+        return None
+    cs = [txt] + ([u] if allow_unit and (m := _UNIT_RE.match(txt)) and (u := m.group(1).strip()) else [])
+    for c in cs:
+        if (m := _SCI_RE.match(c)) and (ex := _exp(m.group(2), m.group(3))) is not None:
+            s = f"{_norm_num(m.group(1))}E{ex}"
+        elif (m := _POW_RE.match(c)) and (ex := _exp(m.group(2), m.group(3))) is not None:
+            s = f"{m.group(1) or ''}1E{ex}"
+        elif (s := _norm_num(c)) in ("", "!"):
+            continue
+        try:
+            if (d := Decimal(s)).is_finite():
+                return d
+        except InvalidOperation:
+            pass
+    return None
+
+
+def parse_number(raw):
+    """Parse numeric token into finite float (EU commas & Unicode minus)."""
+    try:
+        return None if (d := parse_decimal(raw)) is None or not math.isfinite(v := float(d)) else v
+    except (OverflowError, ValueError):
+        return None
+
+
+_f = parse_number
+
+
+def _lpt(raw):
+    m = re.match(r"(?i)^\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(pt|px|mm|cm|in|pc|)\s*$", raw or "")
+    return (float(m.group(1)) * _LPT[u := m.group(2).lower()], u) if m else (None, "")
+
+
+def _vis(raw):
+    return (v := _f(raw)) is None or v > 0
+
+
+def mpl_display_to_svg_pt(x_disp, y_disp, fig_height_in, dpi=100.0):
+    """Convert Matplotlib display pixels (bottom-left) to SVG pt (top-left)."""
+    if fig_height_in <= 0 or dpi <= 0:
+        raise ValueError("fig_height_in and dpi must be > 0")
+    return (float(x_disp) / dpi * 72.0, (float(fig_height_in) - float(y_disp) / dpi) * 72.0)
+
+
+def _cell_dec(raw):
+    pd = lambda x: parse_decimal(x, allow_unit=True)
+    im_s = lambda t: (u := t.strip()).lower() in _MISS or bool((m := _UNIT_RE.match(u)) and m.group(1).strip().lower() in _MISS)
+    tf = lambda d: None if d is None or not math.isfinite(v := float(d)) else v
+    s = _s(raw)
+    mk = lambda vd=None, sd=None, im=False, sm=False, st="text": ({"raw": s, "value": tf(vd), "sd": tf(sd), "is_missing": im, "sd_missing": sm, "status": st}, vd, sd)
+    if s.lower() in _MISS:
+        return mk(im=True, st="missing")
+    m = _SHEXP_RE.match(s.replace("−", "-"))
+    ex = _exp(m.group(2), m.group(3)) if m and _PM_RE.search(m.group(1)) else None
+    expr, sc = (m.group(1), Decimal(f"1E{ex}")) if ex is not None else (s, Decimal(1))
+    if _PM_RE.search(expr):
+        lt, rt = (x.strip() for x in _PM_RE.split(expr, 1))
+        vd, sd = pd(lt), pd(rt)
+        vd, sd = (None if vd is None else vd * sc), (None if sd is None else sd * sc)
+        vm, sm = vd is None and im_s(lt), sd is None and im_s(rt)
+        st = "missing" if vm else ("value_sd_nr" if vd is not None and sm else ("value_sd" if vd is not None and sd is not None else "unparsed"))
+        return mk(vd, sd, vd is None and (vm or not lt), sm, st)
+    if (m := _PAREN_RE.match(s)) and (vd := pd(m.group(1))) is not None:
+        inn = m.group(2).strip()
+        if (sd := pd(inn)) is not None and sd >= 0:
+            return mk(vd, sd, st="value_sd")
+        if im_s(inn):
+            return mk(vd, sm=True, st="value_sd_nr")
+    vd = pd(s)
+    return mk(vd, st="numeric" if vd is not None else "text")
+
+
 def parse_value_sd_cell(raw):
- mk=lambda r,v=None,d=None,m=False,sm=False,st="text":{"raw":r,"value":v,"sd":d,"is_missing":m,"sd_missing":sm,"status":st}
- s=""if raw==None else S(raw).strip();fp=lambda z:_f(z.rstrip("%").strip())
- if s.lower()in _MISS:return mk(s,m=True,st="missing")
- if _PM.search(s):
-  l,r=(x.strip()for x in _PM.split(s,1));v,sd=fp(l),fp(r);hv=v!=None
-  vm,sm=not hv and l.lower()in _MISS,sd==None and r.lower()in _MISS
-  return mk(s,v,sd,not hv and(vm or not l),sm,"missing"if vm else"value_sd_nr"if hv and sm else"value_sd"if hv and sd!=None else"unparsed")
- v=fp(s);return mk(s,v,st="numeric"if v!=None else"text")
-def _l1(ld,mp,W):
- ix={}
- for s in ld.get("sources")or[]:
-  ex=s.get("extracted")or{};ge=ex.get;k=ge("kind");rel=S(s.get("relpath")or s.get("file")or"");dt=ge("data")
-  ts=[ex]if k=="table"else ge("sheets")or[]if k=="workbook"else([{"rows":dt}]if I(dt,list)else[dt]if I(dt,dict)and I(dt.get("rows"),list)else[])if k=="json"else ge("merged_tables")or ge("tables")or[]
-  for h in ts:
-   sh=S(h.get("sheet")or"")
-   for i,r in N(h.get("rows")or[],1):
-    if I(r,dict)and(ri:=_i(r.get("_row_number",r.get("_row_index",i if k=="json"else None))))!=None:
-     for fk in{rel,P(rel).name}:ix.setdefault((fk,ri),[]).append((sh,r))
- chk=0
- for b in(mp.get("elements")if I(mp,dict)else mp)or[]:
-  if not I(b,dict)or(g:=b.get)("derived")or(rn:=_i(g("source_row")))==None:continue
-  st=lambda k:S(g(k)or"").strip();sf,sc,rsh=st("source_file"),st("source_col"),st("source_sheet")or st("sheet")
-  if not(rn>0 and sf and sc):continue
-  bn=P(sf).name;hit=next((r[k]for sh,r in ix.get((sf,rn))or ix.get((bn,rn))or[]if not(rsh and sh and sh!=rsh)for k in([sc]if sc in r else[x for x in r if S(x).strip().lower()==sc.lower()][:1])),None)
-  if hit==None:continue
-  chk+=1;p=parse_value_sd_cell(hit);sid,ref=g("svg_id")or"?",f"{bn}:r{rn}[{sc}]";bv,bsd=_f(g("value")),_f(g("sd"))
-  if p["is_missing"]and bv!=None:W.append(f"L1 NA->num [{sid}] {ref} {p['raw']!r}->{bv}")
-  elif p["sd_missing"]and bsd!=None:W.append(f"L1 NR->SD [{sid}] {ref} {p['raw']!r}->{bsd}")
-  else:
-   for lb,a,c in(("drift",bv,p["value"]),("sd-drift",bsd,p["sd"])):
-    if a!=None and c!=None and A(a-c)>X(1e-6,.01*X(A(a),A(c))):W.append(f"L1 {lb} [{sid}] {ref}={c} vs {a}")
- return chk
-def _xy(t,r):
- try:c=_c0(t,r)
- except V:return None
- ts=next((ch for ch in t if _tg(ch)=="tspan"),t)
- return _l2r(*(_f((_g(t,k)or _g(ts,k)or"0").split()[0])or 0 for k in"xy"),c)
-def _bb(e,r):
- tg=_tg(e)
- try:
-  if tg=="rect":x,y=_f(e.get("x")or 0),_f(e.get("y")or 0);bx=(x,y,x+_f(e.get("width")),y+_f(e.get("height")))
-  elif tg=="path":bx=sg.parse_rect_path(e.get("d")or"")
-  else:return None
-  c=_ctm(e,r);xs,ys=zip(*(_l2r(cx,cy,c)for cx in bx[::2]for cy in bx[1::2]));return(M(xs),M(ys),X(xs),X(ys))
- except(TypeError,V):return None
-def _tnum(t):
- ts=[c for c in t if _tg(c)=="tspan"];raw=_tx(t).strip()
- if L(ts)>1:
-  inf=[(_l(_p(c,"font-size"))or 10,_f(c.get("y")),_tx(c).strip().replace("−","-"))for c in ts]
-  mf,y0=X(x[0]for x in inf),inf[0][1];b=s=""
-  for f,y,tx in inf:
-   if f<mf*.9 or(y0!=None and y!=None and y<y0-1):s+=tx
-   else:b+=tx
-  if b=="10"and s:raw=f"10^{s}"
- if(m:=FM(r"10(?:\^([+-]?\d+)|([⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+))",raw)):
-  e=m[1]or m[2].translate(_SUP);return(10.**int(e),1)if FM(r"[+-]?\d+",e)else(None,1)
- return _f(raw),0
-def _l2(p,rtol,atol,W,sk):
- _,r=_ld(p);ov=lambda a0,a1,b0,b1:(M(a1,b1)-X(a0,b0))/X(M(a1-a0,b1-b0),1e-6);S2=lambda a,b:U(x*y for x,y in zip(a,b))
- def skp(nm,rs,**kw):sk.append({"axis":nm,"reason":rs,**kw});return rs
- def mt(e):
-  ids=[(_id(n),_tg(n))for n in _anc(e)[:-1][::-1]]
-  return any(g in _SKIP for _,g in ids),next((i for i,g in ids if g=="g"and FM(r"axes_\d+|panel_\w+",i)),""),*(any(i[:6]==q for i,_ in ids)for q in("xtick_","ytick_"))
- tp=[]
- for t in _x(r,"text"):
-  sk0,a,xt,yt=mt(t)
-  if not(sk0 or xt)and(vn:=_tnum(t))[0]!=None and(xy:=_xy(t,r)):tp.append((a,xy[0],xy[1],vn[0],vn[1],_p(t,"text-anchor").lower(),yt))
- cls=[]
- for x in sorted(tp):
-  c=next((c for c in cls if c[0]==x[0]and A(c[1]-x[1])<=6 and all(A(q[2]-x[2])>1.5 for q in c[2])),None)
-  if c:c[2].append(x);c[1]=U(q[1]for q in c[2])/L(c[2])
-  else:cls.append([x[0],x[1],[x]])
- axes=[]
- for ci,(a,xm,pts)in N(cls):
-  pts.sort(key=lambda q:q[2]);ys,vs=[q[2]for q in pts],[q[3]for q in pts];n=L(pts)
-  if n<2 or vs[0]==vs[1]or L({(b>u)-(b<u)for u,b in zip(vs,vs[1:])})!=1:continue
-  if n<3 and not any(q[6]for q in pts)and ys[-1]-ys[0]<30:continue
-  nm,anc,s,sl=a or f"y_axis_{ci}",next((q[5]for q in pts if q[5]),""),None,0.
-  if n<3:s=skp(nm,"fewer_than_3_ticks",tick_count=n)
-  else:
-   mx,my=U(vs)/n,U(ys)/n;dv,dy=[v-mx for v in vs],[y-my for y in ys];sxx,syy,sxy=S2(dv,dv),S2(dy,dy),S2(dv,dy)
-   sl,r2=(sxy/sxx,sxy*sxy/(sxx*syy))if sxx>1e-12 and syy>1e-12 else(0,0)
-   if any(q[4]for q in pts)or r2<.99 or A(sl)<1e-9:s=skp(nm,"nonlinear_or_log_axis",r2=Q(r2,4))
-  axes.append([nm,a,xm,ys[0],ys[-1],anc,s,sl])
- bars=[]
- for e in r.xpath(".//*[@data-value]"):
-  sk0,a,_,_=mt(e)
-  if sk0 or(dv:=_f(e.get("data-value")))==None:continue
-  tg=_tg(e);sh=e if tg in _RP else next((c for c in e if _tg(c)in _RP),None)if tg=="g"else None
-  if sh!=None and(bb:=_bb(sh,r)):bars.append((_id(e)or"?",a,dv,*bb))
- for i,a in N(axes):
-  for b in axes[i+1:]:
-   if ov(a[3],a[4],b[3],b[4])<.5 or A(a[2]-b[2])<=15:continue
-   l,h=(a,b)if a[2]<b[2]else(b,a)
-   if(l[1]and l[1]==h[1])or(h[5]=="start"and l[5]in("end","")and not any((q[3]+q[5])/2>h[2]for q in bars if q[6]>=M(l[3],h[3])-25 and q[4]<=X(l[4],h[4])+25)):
-    for z in(l,h):z[6]=z[6]or skp(z[0],"dual_y_overlapping_band")
- by,chk={},0
- for b in bars:
-  cs=[k for k,z in N(axes)if b[1]and z[1]==b[1]]
-  ix=cs[0]if L(cs)==1 else None if cs else M((k for k,z in N(axes)if z[3]-30<=b[4]and b[6]<=z[4]+30 and z[2]<=b[3]+15),key=lambda k:b[3]-axes[k][2],default=None)
-  if ix!=None:by.setdefault(ix,[]).append(b)
- for k,ab in by.items():
-  z=axes[k]
-  if z[6]:continue
-  pb=[b[6]for b in ab if b[2]>0]
-  if(L(pb)>1 and X(pb)-M(pb)>2.5)or any(ov(a[3],a[5],b[3],b[5])>=.5 and M(a[6],b[6])-X(a[4],b[4])<=2.5 and a[2]*b[2]>0 for i,a in N(ab)for b in ab[i+1:]):skp(z[0],"stacked_bars_detected");continue
-  for bid,_,dv,_,y0,_,y1 in ab:
-   inf,exp=A(y1-y0)/A(z[7]),A(dv);tol=X(atol,rtol*exp);chk+=1
-   if A(inf-exp)>tol:W.append(f"L2 [{bid}] data-value={dv} vs h={inf:.3f} (tol={tol:.3f})")
- return chk
-def reconcile_provenance(svg_path,ledger=None,mapping=None,*,rel_tol=.04,abs_tol=.25):
- W,sk,l1,l2=[],[],0,0;h1,h2=I(ledger,dict)and I(mapping,(dict,list)),_F(svg_path)
- if h1:
-  try:l1=_l1(ledger,mapping,W)
-  except E as e:W.append(f"L1:{e}")
- if h2:
-  try:l2=_l2(P(svg_path),rel_tol,abs_tol,W,sk)
-  except E as e:W.append(f"L2:{e}")
- return{"skipped":not(h1 or h2)or not(l1 or l2 or W or sk),"layer1_checked":l1,"layer2_checked":l2,"skipped_axes":sk,"warnings":W}
+    """Parse raw cell ('12.5 ± 0.8 μM', '12.5 (1.2)', '1.2×10⁻³', '12,5', '50%', 'NA')."""
+    return _cell_dec(raw)[0]
+
+
+def _dedup_h(raw_h):
+    cnt, out = {}, []
+    for i, c in enumerate(raw_h, 1):
+        b = _s(c) or f"col_{i}"
+        cnt[b] = cnt.get(b, 0) + 1
+        out.append(b if cnt[b] == 1 else f"{b}_{cnt[b]}")
+    return out
+
+
+def _rtxt(p):
+    raw = p.read_bytes()
+    for enc in ("utf-8-sig", "gb18030", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            pass
+
+
+def _pcol(row, col):
+    return (True, row[col]) if col in row else next(((True, v) for k, v in row.items() if _s(k).lower() == col.strip().lower()), (False, None))
+
+
+def _load_raw(path, tables, sheets):
+    pk, ext = str(path.resolve()), path.suffix.lower()
+    if pk in sheets:
+        return sheets[pk]
+    tmap = lambda rws, pad: {rn: {h: (r[c] if c < len(r) else pad) for c, h in enumerate(hd)} for hd in (_dedup_h(rws[0][1]),) for rn, r in rws[1:]} if rws else {}
+    if ext in (".csv", ".tsv"):
+        txt = _rtxt(path)
+        h5 = "\n".join(txt.splitlines()[:5])
+        try:
+            dl = "\t" if ext == ".tsv" else csv.Sniffer().sniff(h5, ",\t;").delimiter
+        except Exception:
+            dl = max(",\t;", key=h5.count)
+        tables[(pk, "")], sheets[pk] = tmap([(i, r) for i, r in enumerate(csv.reader(io.StringIO(txt), delimiter=dl), 1) if any(map(_s, r))], ""), [""]
+    elif ext == ".json":
+        o = json.loads(_rtxt(path))
+        its = o if isinstance(o, list) else next((o[k] for k in ("rows", "data", "records") if isinstance(o, dict) and isinstance(o.get(k), list)), ())
+        tables[(pk, "")], sheets[pk] = {_ti(r.get("_row_number") or r.get("_row_index")) or i: r for i, r in enumerate(its, 1) if isinstance(r, dict)}, [""]
+    elif ext in (".xlsx", ".xlsm"):
+        import openpyxl
+
+        ro = path.stat().st_size > 5_242_880
+        wb = openpyxl.load_workbook(str(path), data_only=True, read_only=ro)
+        sheets[pk] = list(wb.sheetnames)
+        for sn in sheets[pk]:
+            ws = wb[sn]
+            g = [list(r) for r in ws.iter_rows(values_only=True)]
+            rc = [sum(map(bool, map(_s, r))) for r in g]
+            for c1, r1, c2, r2 in () if ro else (m.bounds for m in ws.merged_cells.ranges):
+                if r1 <= len(g) and c1 <= len(g[r1 - 1]) and _s(tv := g[r1 - 1][c1 - 1]):
+                    for rw in g[r1 - 1 : r2]:
+                        rw[c1 - 1 : c2] = [tv if v is None else v for v in rw[c1 - 1 : c2]]
+            cl = [(i + 1, rw, rc[i]) for i, rw in enumerate(g) if any(map(_s, rw))]
+            for _ in range(3):
+                if len(cl) > 1 and cl[0][2] == 1 and max(cl[1][2], sum(map(bool, map(_s, cl[1][1])))) >= 3:
+                    cl.pop(0)
+            tables[(pk, sn)] = tmap([(rn, rw) for rn, rw, _ in cl], None)
+        wb.close()
+    return sheets.get(pk, [])
+
+
+def _make_reader(input_dir, ledger):
+    files, tables, sheets, failed, walked, l_idx, l_sh = {}, {}, {}, set(), False, {}, {}
+    isd = lambda x: isinstance(x, dict)
+    ld = ledger.get("input_dir") if isd(ledger) else None
+    edir = input_dir if input_dir and input_dir.is_dir() else (Path(str(ld)) if ld and Path(str(ld)).is_dir() else None)
+    for s in (ledger.get("sources") or ()) if isd(ledger) else ():
+        if not isd(s) or not (rel := _s(s.get("relpath") or s.get("file")).replace("\\", "/")):
+            continue
+        fks = {rel, Path(rel).name}
+        if _isf(ap := s.get("abs_path")):
+            files.update({k: files.get(k, Path(ap)) for k in fks | {Path(ap).name}})
+        ex = s.get("extracted") or {}
+        kd, dt = ex.get("kind"), ex.get("data")
+        if kd == "workbook":
+            shs = [h for h in ex.get("sheets") or () if isd(h)]
+            l_sh.update({k: max(l_sh.get(k, 0), len(shs)) for k in fks})
+            tbls = [(_s(h.get("sheet")), h) for h in shs]
+        elif kd == "table":
+            tbls = [("", ex)]
+        elif kd == "json":
+            rws = dt if isinstance(dt, list) else (dt.get("rows") if isd(dt) else None)
+            tbls = [("", {"rows": rws})] if isinstance(rws, list) else ()
+        elif kd == "pptx":
+            tbls = [(f"slide_{u.get('slide', '')}".strip("_"), t) for u in ex.get("slides") or () if isd(u) for t in u.get("tables") or ()]
+        else:
+            tbls = [(_s(t.get("sheet")) if isd(t) else "", t) for t in ex.get("merged_tables") or ex.get("tables") or ()]
+        for sh, t in tbls:
+            il = isinstance(t, list)
+            hd = _dedup_h(t[0]) if il and t else (_dedup_h(t["headers"]) if isd(t) and isinstance(t.get("headers"), list) else [])
+            for i, r in enumerate(t[1:] if il else (t.get("rows") or () if isd(t) else ()), 1):
+                if isd(r) and (rn := _ti(r.get("_row_number") or r.get("_row_index") or (i if kd in ("json", "docx", "pptx") else None))) is not None:
+                    rec = r
+                elif isinstance(r, list) and hd:
+                    rn, rec = i, {h: (r[c] if c < len(r) else "") for c, h in enumerate(hd)}
+                else:
+                    continue
+                for fk in fks:
+                    l_idx.setdefault((fk, rn), []).append((sh, rec))
+
+    def read_cell(sf, rn, col, sheet=""):
+        nonlocal walked
+        sfn, bn, sl = _s(sf).replace("\\", "/").lstrip("./"), Path(sf).name, sheet.lower()
+        p = next((c for c in (files.get(sfn), edir / sfn if edir else None, files.get(bn)) if _isf(c)), None)
+        if not p and edir and not walked:
+            walked = True
+            for fp, rel in walk_material_files(edir):
+                files.setdefault(rel.replace("\\", "/"), fp)
+                files.setdefault(fp.name, fp)
+            p = files.get(sfn) or files.get(bn)
+        omit, nsh = False, 0
+        if p and (pk := str(p.resolve())) not in failed:
+            try:
+                sns = _load_raw(p, tables, sheets)
+            except Exception:
+                failed.add(pk)
+                sns = ()
+            if sns:
+                omit, nsh = len(sns) > 1 and not sheet, len(sns)
+                for sn in (([s for s in sns if s == sheet] or [s for s in sns if s.lower() == sl])[:1] if sheet and sns != [""] else sns):
+                    if (rw := tables.get((pk, sn), {}).get(rn)) is not None and (hit := _pcol(rw, col))[0]:
+                        return (True, hit[1], True, omit, nsh)
+        nl = l_sh.get(sfn) or l_sh.get(bn) or 0
+        omit, nsh = omit or (nl > 1 and not sheet), nsh or nl
+        for sh, rec in l_idx.get((sfn, rn)) or l_idx.get((bn, rn)) or ():
+            if (not sl or not sh or sh.lower() == sl) and (hit := _pcol(rec, col))[0]:
+                return (True, hit[1], False, omit, nsh)
+        return (False, None, False, omit, nsh)
+
+    return read_cell, edir
+
+
+def _reconcile_l1(mapping, read_cell, warns):
+    chk = raw_n = lit_n = 0
+    seen_ms, pd = set(), lambda x: parse_decimal(x, allow_unit=True)
+    for b in (mapping.get("elements") if isinstance(mapping, dict) else mapping) or ():
+        if not isinstance(b, dict) or b.get("derived"):
+            continue
+        rn, sf, sc, rsh = _ti(b.get("source_row")), _s(b.get("source_file")), _s(b.get("source_col")), _s(b.get("source_sheet") or b.get("sheet"))
+        if not (rn and rn > 0 and sf and sc):
+            continue
+        bn, sid = Path(sf).name, _s(b.get("svg_id")) or "?"
+        ok, rc, fraw, omit, nsh = read_cell(sf, rn, sc, rsh)
+        if omit and (bn, sid) not in seen_ms:
+            seen_ms.add((bn, sid))
+            warns.append(f"L1 multi-sheet {bn!r} [{sid}] omits source_sheet ({nsh})")
+        if not ok:
+            continue
+        chk, raw_n = chk + 1, raw_n + fraw
+        p, cv, csd = _cell_dec(rc)
+        er = b["raw"] if "raw" in b else b.get("raw_value", b.get("value"))
+        lit_n += er is not None and _s(er) == p["raw"]
+        bv, bsd, ref = pd(b.get("value")), pd(b.get("sd")), f"{bn}{f'[{rsh}]' if rsh else ''}:r{rn}[{sc}]"
+        if p["is_missing"] and bv is not None:
+            warns.append(f"L1 NA->num [{sid}] {ref} {p['raw']!r}->{b.get('value')}")
+        elif p["sd_missing"] and bsd is not None:
+            warns.append(f"L1 NR->SD [{sid}] {ref} {p['raw']!r}->{b.get('sd')}")
+        else:
+            for lb, bd, cd in (("drift", bv, cv), ("sd-drift", bsd, csd)):
+                if bd is not None and cd is not None and abs(bd - cd) > max(Decimal("1e-6"), Decimal("0.01") * max(abs(bd), abs(cd))):
+                    warns.append(f"L1 {lb} [{sid}] {ref}={cd} vs {bd}")
+    return chk, raw_n, lit_n
+
+
+def _txy(el, root):
+    if not (c := _ctm(el, root)):
+        return None
+    ts = next((n for n in el if _tag(n) == "tspan"), el)
+    return _l2r(*(_fs((el.get(k) or ts.get(k) or "0").strip(), 0.0) for k in "xy"), c)
+
+
+def _rbb(el, root):
+    if (tg := _tag(el)) not in _BAR_T:
+        return None
+    try:
+        if tg == "rect":
+            if (w := _fs(el.get("width"))) is None or (h := _fs(el.get("height"))) is None:
+                return None
+            x, y = _fa(el, "x"), _fa(el, "y")
+            bx = (x, y, x + w, y + h)
+        else:
+            bx = parse_rect_path(el.get("d") or "") if tg == "path" else parse_rect_points(el.get("points") or "")
+        c = compute_ctm(el, root)
+    except Exception:
+        return None
+    xs, ys = zip(*(_l2r(cx, cy, c) for cx in bx[::2] for cy in bx[1::2]))
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _ebb(el, root):
+    if (tg := _tag(el)) not in ("circle", "ellipse") or not (c := _ctm(el, root)):
+        return None
+    rx = _fs(el.get("r" if tg == "circle" else "rx"))
+    ry = rx if tg == "circle" else _fs(el.get("ry"))
+    return (*_l2r(_fa(el, "cx"), _fa(el, "cy"), c), rx * math.hypot(c[0], c[1]), ry * math.hypot(c[2], c[3])) if (rx or 0) > 0 and (ry or 0) > 0 else None
+
+
+def _bar_bb(el, root, dv):
+    if _tag(el) != "g":
+        return _rbb(el, root)
+    cands, q = [], list(el)
+    for ch in q:
+        if not _is_el(ch) or ch.get("data-value") is not None or (tg := _tag(ch)) in _SKIP:
+            continue
+        if tg == "g":
+            q.extend(ch)
+        elif (bb := _rbb(ch, root)):
+            cands.append(((bb[2] - bb[0]) * (bb[3] - bb[1]), bb))
+    pos = [c for c in cands if c[0] > 1e-6] if abs(dv) > 1e-9 else ()
+    return (max(pos)[1] if pos else cands[0][1]) if cands else None
+
+
+def _tick_num(el):
+    ts, raw = [c for c in el if _tag(c) == "tspan"], _txt(el).strip()
+    if len(ts) > 1:
+        inf = [(_lpt(_ip(c, "font-size"))[0] or 10.0, _fs(c.get("y")), _txt(c).strip().replace("−", "-")) for c in ts]
+        mf, y0 = max(x[0] for x in inf), inf[0][1]
+        is_s = lambda x: x[0] < mf * 0.9 or (y0 is not None and x[1] is not None and x[1] < y0 - 1)
+        b, s = "".join(x[2] for x in inf if not is_s(x)), "".join(x[2] for x in inf if is_s(x))
+        if b in ("10", "+10", "-10") and s:
+            raw = f"{b}^{s}"
+    return _f(raw.replace("−", "-").rstrip("% "))
+
+
+def _tick_pos(te, root, xy, iy):
+    tg = next((a for a in reversed(_anc(te)[:-1]) if (a.get("id") or "").startswith("ytick_" if iy else "xtick_")), None)
+    for n in tg.iter() if tg is not None else ():
+        if (nt := _tag(n)) in ("use", "line") and (c := _ctm(n, root)):
+            if nt == "use":
+                return (_l2r(_fa(n, "x"), _fa(n, "y"), c)[iy], True)
+            a, b = _l2r(_fa(n, "x1"), _fa(n, "y1"), c)[iy], _l2r(_fa(n, "x2"), _fa(n, "y2"), c)[iy]
+            if abs(a - b) <= 0.5:
+                return (0.5 * (a + b), True)
+    return (xy[iy], False)
+
+
+def _ols(xs, ys):
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    dx, dy = [v - mx for v in xs], [v - my for v in ys]
+    sxx, syy, sxy = sum(a * a for a in dx), sum(a * a for a in dy), sum(a * b for a, b in zip(dx, dy))
+    return (sl := sxy / sxx, my - sl * mx, sxy * sxy / (sxx * syy)) if sxx > 1e-12 and syy > 1e-12 else (0.0, my, 0.0)
+
+
+def _ov(a0, a1, b0, b1):
+    return (min(a1, b1) - max(a0, b0)) / max(min(a1 - a0, b1 - b0), 1e-6)
+
+
+def _is_hmap(bs):
+    if len(bs) < 4:
+        return False
+    nc = lambda sv: 1 + sum(b - a > 2.5 for a, b in zip(sv, sv[1:]))
+    nx, ny = nc(sorted(0.5 * (b[3] + b[5]) for b in bs)), nc(sorted(0.5 * (b[4] + b[6]) for b in bs))
+    ws, hs, av = [b[5] - b[3] for b in bs], [b[6] - b[4] for b in bs], [abs(b[2]) for b in bs]
+    return nx > 1 and ny > 1 and max(ws) - min(ws) <= 2.5 and max(hs) - min(hs) <= 2.5 and max(av) > min(av) * 1.05 + 1e-6 and len(bs) >= max(4, int(0.6 * nx * ny))
+
+
+def _is_hbar(bs):
+    if len(bs) < 2:
+        return False
+    px, nx = [b[3] for b in bs if b[2] > 0], [b[5] for b in bs if b[2] < 0]
+    sl, sr = bool(px) and max(px) - min(px) <= 2.5, bool(nx) and max(nx) - min(nx) <= 2.5
+    if not ((sl and sr and abs(px[0] - nx[0]) <= 2.5) if (px and nx) else (sl or sr)):
+        return False
+    py = [b[6] for b in bs if b[2] > 0]
+    return not (len(py) > 1 and max(py) - min(py) <= 2.5) and not any(_ov(a[4], a[6], b[4], b[6]) >= 0.5 for i, a in enumerate(bs) for b in bs[i + 1 :])
+
+
+def _build_axes(pts, kind, skipped):
+    cls = []
+    for p in sorted(pts, key=lambda q: q[:3]):
+        if (h := next((c for c in cls if c[0] == p[0] and abs(c[1] - p[1]) <= 6 and all(abs(q[2] - p[2]) > 1.5 for q in c[2])), None)):
+            h[2].append(p)
+            h[1] = sum(q[1] for q in h[2]) / len(h[2])
+        else:
+            cls.append([p[0], p[1], [p]])
+    out, sk = [], (lambda **kw: skipped.append(kw)) if skipped is not None else (lambda **kw: None)
+    for i, (pan, al, cp) in enumerate(cls):
+        cp.sort(key=lambda q: q[2])
+        cs, vs, n = [q[2] for q in cp], [q[4] for q in cp], len(cp)
+        if n < 2 or vs[0] == vs[1] or len({(b > a) - (b < a) for a, b in zip(vs, vs[1:])}) != 1 or (n < 3 and not any(q[6] for q in cp) and cs[-1] - cs[0] < 30):
+            continue
+        nm, sr, md, sl, it = pan or f"{kind}_axis_{i}", None, "linear", 0.0, 0.0
+        if n < 3:
+            sr = "fewer_than_3_ticks"
+            sk(axis=nm, reason=sr, tick_count=n)
+        elif (ls := _ols(vs, cs))[2] >= 0.99 and abs(ls[0]) >= 1e-9:
+            sl, it = ls[0], ls[1]
+        elif all(v > 0 for v in vs) and (lg := _ols([math.log10(v) for v in vs], cs))[2] >= 0.99 and abs(lg[0]) >= 1e-9:
+            md, sl, it = "log10", lg[0], lg[1]
+            sk(axis=nm, reason="nonlinear_or_log_axis", r2=round(ls[2], 4), log10_r2=round(lg[2], 4), log10_verified=True)
+        else:
+            sr = "nonlinear_or_log_axis"
+            sk(axis=nm, reason=sr, r2=round(ls[2], 4))
+        out.append(_NS(name=nm, pan=pan, al=al, lo=cs[0], hi=cs[-1], anc=next((q[5] for q in cp if q[5]), ""), skip=sr, mode=md, sl=sl, it=it, ex=all(q[3] for q in cp)))
+    return out
+
+
+def _reconcile_l2(svg_path, rtol, atol, warns, skipped):
+    root = load_svg(svg_path)[1]
+    def meta(el):
+        ps = [(n.get("id") or "", _tag(n)) for n in reversed(_anc(el)[:-1])]
+        return any(g in _SKIP for _, g in ps), next((i for i, g in ps if g == "g" and re.fullmatch(r"axes_\d+|panel_\w+", i)), ""), any(i.startswith("xtick_") for i, _ in ps), any(i.startswith("ytick_") for i, _ in ps)
+    yp, xp, bars, circs = [], [], [], []
+    for e in root.iter():
+        if not _is_el(e):
+            continue
+        tg = _tag(e)
+        if tg == "text":
+            sk0, pan, xt, yt = meta(e)
+            if sk0 or (vn := _tick_num(e)) is None or (xy := _txy(e, root)) is None:
+                continue
+            anc = _ip(e, "text-anchor").lower()
+            xt or yp.append((pan, xy[0], *_tick_pos(e, root, xy, True), vn, anc, yt))
+            yt or xp.append((pan, xy[1], *_tick_pos(e, root, xy, False), vn, anc, xt))
+        elif any(e.get(a) is not None for a in ("data-value", "data-x", "data-y")):
+            sk0, pan, _, _ = meta(e)
+            if sk0:
+                continue
+            eid, (dv, dxv, dyv) = e.get("id") or "?", (_f(e.get(a)) for a in ("data-value", "data-x", "data-y"))
+            if dv is not None and (bb := _bar_bb(e, root, dv)):
+                bars.append((eid, pan, dv, *bb))
+            elif (dxv, dyv, dv) != (None, None, None) and (ci := _ebb(e, root) if tg == "circle" else next((b for c in e.iter() if c is not e and _is_el(c) and c.get("data-value") is None and (b := _ebb(c, root)) and _tag(c) == "circle"), None)):
+                circs.append((eid, pan, dxv, dv if dyv is None else dyv, ci[0], ci[1]))
+    ya, xa, sk = _build_axes(yp, "y", skipped), _build_axes(xp, "x", None), lambda ax, rs, **kw: skipped.append({"axis": ax, "reason": rs, **kw})
+    for i, a in enumerate(ya):
+        for b in ya[i + 1 :]:
+            if _ov(a.lo, a.hi, b.lo, b.hi) >= 0.5 and abs(a.al - b.al) > 15:
+                lo, hi = (a, b) if a.al < b.al else (b, a)
+                rb = any(0.5 * (q[3] + q[5]) > hi.al for q in bars if q[6] >= min(lo.lo, hi.lo) - 25 and q[4] <= max(lo.hi, hi.hi) + 25)
+                if (lo.pan and lo.pan == hi.pan) or (hi.anc == "start" and lo.anc in ("end", "") and not rb):
+                    for z in (lo, hi):
+                        if not z.skip:
+                            z.skip = "dual_y_overlapping_band"
+                            sk(z.name, z.skip)
+    match = lambda axes, pan, x0, y0, x1, y1, iy: (sm[0] if len(sm := [k for k, z in enumerate(axes) if z.pan == pan]) == 1 else None) if pan else min((k for k, z in enumerate(axes) if (z.al <= x0 + 15 and z.lo - 30 <= y0 and (y1 <= z.hi + 30 or (z.mode == "log10" and y0 <= z.hi + 30)) if iy else z.lo - 30 <= x0 and x1 <= z.hi + 30 and abs(z.al - y1) <= 350)), key=lambda k: (x0 - axes[k].al if iy else abs(axes[k].al - y1)), default=None)
+    def chk_v(mid, dv, z, tip, span, lbl):
+        if z.mode == "log10":
+            if dv <= 0:
+                return 0
+            if abs((il := (tip - z.it) / z.sl) - math.log10(dv)) > (0.05 if z.ex else 0.15):
+                warns.append(f"L2 [{mid}] (log10) {lbl}={dv} vs {10 ** il:.4g}")
+            return 1
+        inf, exp = (span / abs(z.sl), abs(dv)) if span is not None else ((tip - z.it) / z.sl, dv)
+        if abs(inf - exp) > (tol := max(atol, rtol * abs(exp))):
+            warns.append(f"L2 [{mid}] {lbl}={dv} vs {'h' if lbl == 'data-value' else lbl}={inf:.3f} (tol={tol:.3f})")
+        return 1
+    chk, by_p = 0, {}
+    for b in bars:
+        by_p.setdefault(b[1], []).append(b)
+    for pan, pbs in by_p.items():
+        if _is_hmap(pbs):
+            sk(pan or "panel", "heatmap_grid_detected", cell_count=len(pbs))
+            continue
+        iy = not _is_hbar(pbs)
+        axes, grp = (ya if iy else xa), {}
+        for b in pbs:
+            if (ai := match(axes, b[1], b[3], b[4], b[5], b[6], iy)) is not None:
+                grp.setdefault(ai, []).append(b)
+        if not iy and not grp:
+            sk(pan or "x_axis", "horizontal_bars_no_xaxis", bar_count=len(pbs))
+        for ai, gbs in grp.items():
+            if (z := axes[ai]).skip:
+                continue
+            if iy and _is_hmap(gbs):
+                sk(z.name, "heatmap_grid_detected", cell_count=len(gbs))
+                continue
+            pb = [b[6] for b in gbs if b[2] > 0]
+            if iy and z.mode == "linear" and ((len(pb) > 1 and max(pb) - min(pb) > 2.5) or any(_ov(a[3], a[5], b[3], b[5]) >= 0.5 and min(a[6], b[6]) - max(a[4], b[4]) <= 2.5 and a[2] * b[2] > 0 for i, a in enumerate(gbs) for b in gbs[i + 1 :])):
+                sk(z.name, "stacked_bars_detected")
+                continue
+            for b in gbs:
+                lc, hc = (b[4], b[6]) if iy else (b[3], b[5])
+                chk += chk_v(b[0], b[2], z, (lc if z.sl < 0 else hc) if iy else (hc if z.sl > 0 else lc), abs(hc - lc), "data-value")
+    for cid, pan, dxv, dyv, cx, cy in circs:
+        for val, co, axes, iy, lb in ((dyv, cy, ya, True, "data-y"), (dxv, cx, xa, False, "data-x")):
+            if val is not None and (ai := match(axes, pan, cx, cy, cx, cy, iy)) is not None and not axes[ai].skip:
+                chk += chk_v(cid, val, axes[ai], co, None, lb)
+    return chk
+
+
+def _jload(v):
+    return v if v is None or isinstance(v, (dict, list)) else (json.loads(Path(v).read_text("utf-8-sig")) if _isf(v) else None)
+
+
+def reconcile_provenance(svg_path, mapping_path=None, ledger_path=None, input_dir=None, *, ledger=None, mapping=None, rel_tol=0.04, abs_tol=0.25):
+    """Run Tier-B Layer 1 (raw source + ledger) and Layer 2 (SVG geometry)."""
+    mo, lo = _jload(mapping_path if mapping is None else mapping), _jload(ledger_path if ledger is None else ledger)
+    if mapping is None and ledger is None:
+        il = isinstance(mo, dict) and bool({"sources", "parse_status"} & mo.keys()) and "elements" not in mo
+        im = isinstance(lo, list) or (isinstance(lo, dict) and bool({"elements", "mark_to_cells"} & lo.keys()) and "sources" not in lo)
+        if (il and (lo is None or im)) or (mo is None and im):
+            lo, mo = mo, lo
+    reader, edir = _make_reader(Path(input_dir) if input_dir else None, lo if isinstance(lo, dict) else None)
+    warns, sk, l1, raw_n, lit_n, l2 = [], [], 0, 0, 0, 0
+    if isinstance(mo, (dict, list)) and (isinstance(lo, dict) or edir):
+        try:
+            l1, raw_n, lit_n = _reconcile_l1(mo, reader, warns)
+        except Exception as e:
+            warns.append(f"L1:{e}")
+    if _isf(svg_path):
+        try:
+            l2 = _reconcile_l2(Path(svg_path), rel_tol, abs_tol, warns, sk)
+        except Exception as e:
+            warns.append(f"L2:{e}")
+    return {"skipped": not (l1 or l2 or warns or sk), "layer1_checked": l1, "layer2_checked": l2, "raw_source_reread": raw_n > 0, "raw_rows_checked": raw_n, "raw_literal_matches": lit_n, "skipped_axes": sk, "warnings": warns}
+
+
 def _cmap(fp):
- if fp not in _CMAP:
-  s=set()
-  try:
-   from fontTools.ttLib import TTCollection,TTFont
-   with(TTCollection if fp[-4:].lower()in(".ttc",".otc")else TTFont)(fp,lazy=1)as o:
-    for f in getattr(o,"fonts",(o,)):s.update(f.getBestCmap()or{})
-  except E:pass
-  _CMAP[fp]=frozenset(s)
- return _CMAP[fp]
+    if fp not in _CMAPS:
+        cps = set()
+        try:
+            from fontTools.ttLib import TTCollection, TTFont
+
+            with (TTCollection if fp[-4:].lower() in (".ttc", ".otc") else TTFont)(fp, lazy=True) as o:
+                for f in getattr(o, "fonts", (o,)):
+                    cps.update(f.getBestCmap() or {})
+        except Exception:
+            pass
+        _CMAPS[fp] = frozenset(cps)
+    return _CMAPS[fp]
+
+
 def _rfont(fam):
- if(k:=fam.lower())not in _FC:
-  r=""
-  try:
-   from matplotlib import font_manager as fm
-   try:fp=fm.findfont(fm.FontProperties(family=fam),fallback_to_default=0);r=fp if _F(fp)else""
-   except E:r=next((e.fname for e in fm.fontManager.ttflist if e.name.lower()==k and _F(e.fname)),"")
-  except E:pass
-  _FC[k]=r
- return _FC[k]
-def audit_svg_font_glyphs(svg_path,preserve_ids=None):
- _,r=_ld(svg_path);cf=""
- pids={s for x in([preserve_ids]if I(preserve_ids,S)else preserve_ids or())if(s:=S(x).strip())}
- for sty in _x(r,"style"):
-  for m in re.finditer(r"(?i)(?:^|[},])\s*text\s*\{([^{}]*)\}",re.sub(r"(?s)/\*.*?\*/","",_tx(sty))):cf=_ps(m[1]).get("font-family")or cf
- chk,mis,defs,warns,seen=0,[],[],[],set()
- def fc(el):
-  for n in _anc(el)[::-1]:
-   st=_ps(n.get("style")or"")
-   if(v:=st.get("font-family")or(m[1]if st.get("font")and(m:=_FSH.search(st["font"]))else"")or n.get("font-family")):break
-  else:v=cf
-  return[*{f:0 for p in v.split(",")if(f:=p.strip(" '\""))and f.lower()not in _GEN}]
- def go(nd,txt,full,eid):
-  nonlocal chk
-  cs=[(c,o)for c in txt if 8304<=(o:=ord(c))<=8351 or 880<=o<=1023 or c in _SCI]
-  if not cs or not(ch:=fc(nd))or not(ps:=[(f,p)for f in ch if(p:=_rfont(f))]):return
-  pcm,ucm=_cmap(ps[0][1]),{c for _,p in ps for c in _cmap(p)}
-  if not ucm:return
-  frz=bool(pids and any(a.get("id")in pids for a in _anc(nd)))
-  cjk,fs,sn=any("\u4e00"<=c<="\u9fff"for c in full),", ".join(ch),full.strip()[:80]
-  for c,cp in cs:
-   chk+=1
-   if cp not in(pcm if not cjk and 8304<=cp<=8351 else ucm):
-    hx=f"U+{cp:04X}"
-    if(k:=(hx,fs,sn[:40],frz))not in seen:
-     seen.add(k);d={"char":c,"codepoint":hx,"font_family":fs,"element_id":eid,"text_snippet":sn}
-     if frz:d["preserved"]=True
-     mis.append(d);(warns if frz else defs).append(f"Font {ps[0][0]!r} ({fs}) missing {c!r} ({hx}) in {sn[:55]!r}")
- for t in _x(r,"text"):
-  if any(_tg(n)in _SKIP for n in _anc(t)[:-1]):continue
-  full,eid=_tx(t),_id(t)
-  for n in t.iter():
-   if(n is t or _tg(n)=="tspan")and n.text:go(n,n.text,full,_id(n)or eid)
-   if n is not t and n.tail:go(n.getparent(),n.tail,full,eid)
- return{"checked_chars":chk,"missing_glyphs":mis,"defects":defs,"warnings":warns}
-def _rgb(s):
- if not s or(s:=s.strip().lower())[:4]=="url(":return None
- if(m:=re.match(r"rgba?\(([^)]+)\)$",s)):
-  p=m[1].replace(" ","").split(",")
-  return None if L(p)<3 or(L(p)>3 and(_f(p[3])or 0)<=0)else tuple(X(0,M(255,Q((_f(x[:-1])or 0)*2.55 if x[-1:]=="%"else(_f(x)or 0))))for x in p[:3])
- try:from matplotlib.colors import to_rgba;c=to_rgba(s);return tuple(Q(v*255)for v in c[:3])if c[3]>0 else None
- except E:return None
-def _con(c1,c2):l=sorted(U(w*(c/3294.6 if c<=10.0164 else((c/255+.055)/1.055)**2.4)for w,c in zip((.2126,.7152,.0722),r))for r in(c1,c2));return(l[1]+.05)/(l[0]+.05)
+    if (k := fam.lower()) not in _FONTS:
+        res = ""
+        try:
+            from matplotlib import font_manager as fm
+
+            hits = sorted(((e.style != "normal", e.weight not in ("normal", 400), e.fname) for e in fm.fontManager.ttflist if e.name.lower() == k and _isf(e.fname)))
+            res = hits[0][2] if hits else (fp if _isf(fp := fm.findfont(fm.FontProperties(family=fam), fallback_to_default=False)) else "")
+        except Exception:
+            pass
+        _FONTS[k] = res
+    return _FONTS[k]
+
+
+def audit_svg_font_glyphs(svg_path, preserve_ids=None):
+    """Audit scientific glyphs (U+2070..U+209F, Greek, math) via union cmap."""
+    root = load_svg(svg_path)[1]
+    frz_ids = {s for x in ([preserve_ids] if isinstance(preserve_ids, str) else (preserve_ids or ())) for p in str(x).split(",") if (s := p.strip())}
+    fspec = lambda d: d.get("font-family") or (m.group(1) if d.get("font") and (m := re.search(r"(?i)\b\d+(?:\.\d+)?(?:px|pt|em|rem|%|mm|cm|in)(?:/\S+)?\s+(.+)$", d["font"])) else "")
+    rules = [(s, fam) for s, dc in _style_rules(root) if (fam := fspec(dc))]
+    def_cf, rules = next((f for s, f in reversed(rules) if s.lower() == "text"), ""), [(s, f) for s, f in rules if s.lower() != "text"]
+    chk, mis, defs, warns, seen = 0, [], [], [], set()
+    def go(nd, txt, full, eid):
+        nonlocal chk
+        cs = [(c, o) for c in txt if 0x2070 <= (o := ord(c)) <= 0x209F or 0x0370 <= o <= 0x03FF or c in _SCI]
+        if not cs:
+            return
+        ancs = _anc(nd)
+        spec = next((v for n in reversed(ancs) if (v := fspec(_sd(n)) or n.get("font-family"))), "") or next((f for s, f in reversed(rules) if _sel_ok(s, nd)), def_cf)
+        ch = list(dict.fromkeys(f for p in spec.split(",") if (f := p.strip(" '\"")) and f.lower() not in _GEN_F))
+        if not (ps := [(f, p) for f in ch if (p := _rfont(f))]) or not (ucm := {cp for _, p in ps for cp in _cmap(p)}):
+            return
+        frz, fs, sn = bool(frz_ids and any(a.get("id") in frz_ids for a in ancs)), ", ".join(ch), full.strip()[:80]
+        for c, cp in cs:
+            chk += 1
+            if cp not in ucm and (dk := (hx := f"U+{cp:04X}", fs, sn[:40], frz)) not in seen:
+                seen.add(dk)
+                mis.append({"char": c, "codepoint": hx, "font_family": fs, "element_id": eid, "text_snippet": sn, **({"preserved": True} if frz else {})})
+                (warns if frz else defs).append(f"Font {ps[0][0]!r} ({fs}) missing {c!r} ({hx}) in {sn[:55]!r}")
+    for t in (n for n in root.iter() if _tag(n) == "text" and all(_tag(a) not in _SKIP for a in _anc(n)[:-1])):
+        full, eid = _txt(t), t.get("id") or ""
+        for n in t.iter():
+            if (n is t or _tag(n) == "tspan") and n.text:
+                go(n, n.text, full, n.get("id") or eid)
+            if n is not t and n.tail:
+                go(n.getparent(), n.tail, full, eid)
+    return {"checked_chars": chk, "missing_glyphs": mis, "defects": defs, "warnings": warns}
+
+
+def _shape_bg(e, tg, r):
+    if tg in ("rect", "path") and (b := _rbb(e, r)):
+        return ("b", b, (b[2] - b[0]) * (b[3] - b[1]))
+    if tg in ("circle", "ellipse") and (c := _ebb(e, r)):
+        return ("e", c, math.pi * c[2] * c[3])
+    if tg == "polygon" and (m := _ctm(e, r)):
+        try:
+            vs = [_l2r(x, y, m) for x, y in _parse_points(e.get("points") or "")]
+            xs, ys = zip(*vs)
+            if len(vs) > 2:
+                return ("p", vs, (max(xs) - min(xs)) * (max(ys) - min(ys)))
+        except ValueError:
+            pass
+
+
 def audit_svg_design(svg_path):
- _,r=_ld(svg_path);cnt=Counter(i for e in r.xpath(".//*[@id]")if(i:=e.get("id")))
- dup=sorted(k for k,v in cnt.items()if v>1);W=[f"Dup @id {k!r} ({cnt[k]}x)"for k in dup]
- vb=[_f(x)for x in _g(r,"viewBox").replace(","," ").split()];vba=vb[2]*vb[3]if L(vb)==4 and vb[2]and vb[3]else 0
- bg0,bxs,lc,th=(255,)*3,[],[],[]
- for e in r.iter():
-  if not _el(e):continue
-  ns=_anc(e)
-  if any(_tg(n)in _SKIP or _s(n,"display").lower()=="none"or _s(n,"visibility").lower()=="hidden"or not _op(_s(n,"opacity"))for n in ns):continue
-  tg,eid=_tg(e),e.get("id")
-  if tg in _RP and(fr:=_rgb(_s(e,"fill")))and((o:=_f(_s(e,"fill-opacity")))==None or o>=.5)and(bb:=_bb(e,r)):
-   a=(bb[2]-bb[0])*(bb[3]-bb[1])
-   if vba>0 and a>=.85*vba and not bxs:bg0=fr
-   elif a>4:bxs.append((bb,fr))
-  if tg=="text"and(txt:=_tx(e).strip()):
-   fw=_p(e,"fill")
-   if _op(_p(e,"fill-opacity"))and(fg:=_rgb(fw)if fw else(0,)*3):
-    bg=bg0
-    if(xy:=_xy(e,r)):
-     fs,an=_l(_p(e,"font-size"))or 8,_p(e,"text-anchor").lower()
-     px,py=xy[0]+{"end":-2,"middle":0}.get(an,2),xy[1]-.3*fs
-     bg=next((br for bb,br in bxs[::-1]if bb[0]<=px<=bb[2]and bb[1]<=py<=bb[3]),bg0)
-    if(rt:=_con(fg,bg))<3 and L(lc)<25:
-     lc.append({"id":eid,"text":txt[:50],"fg_rgb":[*fg],"bg_rgb":[*bg],"contrast_ratio":Q(rt,2)});W.append(f"Low contrast {rt:.2f} on {txt[:30]!r}")
-  if tg in _SHP and(sr:=_rgb(_s(e,"stroke")))and _op(so:=_s(e,"stroke-opacity")):
-   gd=any("grid"in(_id(n)+_g(n,"class")).lower()for n in ns)or(L(set(sr))==1 and sr[0]>=195 and(_s(e,"stroke-dasharray")or(fso:=_f(so))and fso<=.5))
-   if not gd and(sw:=_l(_s(e,"stroke-width")))and sw>0:
-    try:a,b,c,d,_,_=_c0(e,r);sc=A(a*d-b*c)**.5;sw*=sc if sc>1e-6 else 1
-    except V:pass
-    if 0<sw<.4 and L(th)<25:th.append({"id":eid,"tag":tg,"stroke_width_pt":Q(sw,3)});W.append(f"Hairline {sw:.3f}pt on <{tg} id={eid!r}>")
- return{"duplicate_ids":dup,"low_contrast":lc,"thin_strokes":th,"warnings":W}
+    """Tier-B audit: dup IDs, WCAG AA (<4.5), viewBox hairlines (<0.35pt), lints."""
+    r = load_svg(svg_path)[1]
+    cnt = Counter(i for e in r.xpath(".//*[@id]") if (i := e.get("id")))
+    dup = sorted(k for k, v in cnt.items() if v > 1)
+    warns = [f"Dup @id {k!r} ({cnt[k]}x)" for k in dup]
+    vb = [_f(x) for x in (r.get("viewBox") or "").replace(",", " ").split()]
+    vba, vb_pt = 0.0, 1.0
+    if len(vb) == 4 and (vb[2] or 0) > 0 and (vb[3] or 0) > 0:
+        vba = vb[2] * vb[3]
+        scs = [w / d for w, d in ((_lpt(r.get("width"))[0], vb[2]), (_lpt(r.get("height"))[0], vb[3])) if (w or 0) > 0]
+        vb_pt = math.sqrt(scs[0] * scs[1]) if len(scs) == 2 else (scs[0] if scs else 1.0)
+    to_pt = lambda raw, el: None if (vp := _lpt(raw))[0] is None else (_fs(raw, vp[0]) * vb_pt if vp[1] in ("", "px") else vp[0]) * (sc if (sc := (abs(c[0] * c[3] - c[1] * c[2]) ** 0.5 if (c := _ctm(el, r)) else 1.0)) > 1e-6 else 1.0)
+    in_p = lambda px, py, vs: sum(((yi > py) != (yj > py)) and px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi for (xi, yi), (xj, yj) in zip(vs, vs[-1:] + vs[:-1])) % 2 == 1
+    bg0, bgs, lc, th, asc_m, snakes, fpts, ppts, st = (255, 255, 255), [], [], [], 0, [], [], [], [(r, "")]
+    while st:
+        e, acid = st.pop()
+        if not _is_el(e) or (tg := _tag(e)) in _SKIP or _sp(e, "display").lower() == "none" or _sp(e, "visibility").lower() == "hidden" or not _vis(_sp(e, "opacity")):
+            continue
+        eid, cid = e.get("id"), f"{acid} {e.get('id') or ''} {e.get('class') or ''}".lower()
+        if (fr := _rgb(_sp(e, "fill"))) and (al := 1.0 if (fo := _f(_sp(e, "fill-opacity"))) is None else fo) >= 0.5 and (sb := _shape_bg(e, tg, r)):
+            col = tuple(round(a * al + b * (1 - al)) for a, b in zip(fr, bg0)) if al < 0.999 else fr
+            if sb[0] == "b" and vba > 0 and sb[2] >= 0.85 * vba and not bgs:
+                bg0 = col
+            elif sb[2] > 4:
+                bgs.append((sb[0], sb[1], col))
+        if tg == "text" and (txt := _txt(e).strip()):
+            asc_m += len(re.findall(r"(?:^|[\s(=,;:\[])-(\d)", txt))
+            if re.search(r"\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+){2,}\b", txt) and txt[:60] not in snakes and len(snakes) < 20:
+                snakes.append(txt[:60])
+            fs_s = _ip(e, "font-size")
+            if (efs := to_pt(fs_s, e)) is not None:
+                if re.search(r"suptitle|(?:fig(?:ure)?|main)_title", cid):
+                    fpts.append(efs)
+                elif len(txt) > 2 and re.search(r"(?:panel|ax(?:es)?|subplot)_title", cid):
+                    ppts.append(efs)
+            if _vis(_ip(e, "fill-opacity")) and (fg := _rgb(fw) if (fw := _ip(e, "fill")) else (0, 0, 0)):
+                bg = bg0
+                if (xy := _txy(e, r)):
+                    fs, bl = _fs(fs_s, 8.0) or 8.0, _ip(e, "dominant-baseline").lower()
+                    px = xy[0] + {"end": -2, "middle": 0}.get(_ip(e, "text-anchor").lower(), 2)
+                    dy = _s(e.get("dy") or next((c.get("dy") for c in e if _tag(c) == "tspan" and c.get("dy")), ""))
+                    py = xy[1] if bl in ("central", "middle") else xy[1] + (0.35 * fs if bl in ("hanging", "text-before-edge") else _fs(dy, 0.0) * (fs if dy.lower().endswith("em") else 1) - 0.3 * fs)
+                    bg = next((cl for kd, g, cl in reversed(bgs) if (kd == "b" and g[0] <= px <= g[2] and g[1] <= py <= g[3]) or (kd == "e" and ((px - g[0]) / g[2]) ** 2 + ((py - g[1]) / g[3]) ** 2 <= 1) or (kd == "p" and in_p(px, py, g))), bg0)
+                if (rt := _wcag(fg, bg)) < 4.5 and len(lc) < 25:
+                    lc.append({"id": eid, "text": txt[:50], "fg_rgb": list(fg), "bg_rgb": list(bg), "contrast_ratio": round(rt, 2)})
+                    warns.append(f"Low contrast {rt:.2f} (<4.5) on {txt[:30]!r}")
+        if tg in _SHAPES and (sr := _rgb(_sp(e, "stroke"))) and _vis(so := _sp(e, "stroke-opacity")):
+            gd = "grid" in cid or (sr[0] == sr[1] == sr[2] >= 195 and (_sp(e, "stroke-dasharray") or (_f(so) or 1) <= 0.5))
+            if not gd and (sw := to_pt(_sp(e, "stroke-width"), e)) and 0 < sw < 0.35 and len(th) < 25:
+                th.append({"id": eid, "tag": tg, "stroke_width_pt": round(sw, 3)})
+                warns.append(f"Hairline {sw:.3f}pt on <{tg} id={eid!r}>")
+        st.extend((c, cid) for c in reversed(e))
+    inv_t = bool(fpts and ppts and max(ppts) > max(fpts) + 0.1)
+    warns.extend(f"Advisory: {m}" for ok, m in ((asc_m, f"{asc_m} ASCII minus '-'"), (inv_t, f"inverted titles ({max(ppts, default=0):.1f}>{max(fpts, default=0):.1f}pt)"), (snakes, f"snake_case: {snakes[:3]}")) if ok)
+    return {"duplicate_ids": dup, "low_contrast": lc, "thin_strokes": th, "ascii_minus_count": asc_m, "inverted_title_hierarchy": inv_t, "raw_snake_case_labels": snakes, "warnings": warns}
+
+
+def _cell_key(el):
+    ps = [f"{px}{sv}" for v, px in ((el.get("source_file"), ""), (el.get("source_sheet") or el.get("sheet"), ""), (el.get("source_row"), "row="), (el.get("source_col"), "col=")) if (sv := _s(v))]
+    return ":".join(ps or ([f"entity={_s(el['entity'])}"] if el.get("entity") is not None else ()))
+
+
+def reverse_lookup(mapping, *, mark=None, cell=None, row=None, ledger=None, input_dir=None):
+    """Trace SVG mark IDs <-> source file/sheet/row/col/value/raw literal."""
+    if (mo := _jload(mapping)) is None:
+        raise FileNotFoundError(f"Mapping not found: {mapping!r}")
+    lo, isd = _jload(ledger), isinstance(mo, dict)
+    nd = lambda k: {str(x): [str(y) for y in (v if isinstance(v, list) else [v])] for x, v in (mo.get(k) or {}).items()} if isd else {}
+    m2c, c2m, by_id = nd("mark_to_cells"), nd("cell_to_marks"), {}
+    for el in (mo.get("elements") if isd else mo) or ():
+        if isinstance(el, dict) and (sid := _s(el.get("svg_id"))):
+            by_id.setdefault(sid, []).append(el)
+            if (ck := _cell_key(el)):
+                ck in m2c.setdefault(sid, []) or m2c[sid].append(ck)
+                sid in c2m.setdefault(ck, []) or c2m[ck].append(sid)
+    reader = _make_reader(Path(input_dir) if input_dir else None, lo if isinstance(lo, dict) else None)[0]
+    mq, cq, rq = _s(mark) or None, _s(cell) or None, None if row is None else int(row)
+    exact, aids = bool(cq and cq in c2m), set(m2c) | set(by_id)
+    cids = (aids & {mq}) if mq else aids
+    if cq:
+        cids &= set(c2m[cq]) if exact else {s for ck, ss in c2m.items() if cq.lower() in ck.lower() for s in ss}
+    hits = []
+    for sid in sorted(cids):
+        recs, scs = by_id.get(sid) or [{"svg_id": sid}], m2c.get(sid, [])
+        for rec in recs:
+            rn, ckr = _ti(rec.get("source_row")), _cell_key(rec)
+            if rq is not None and rn != rq and not any((km := re.search(r"(?:^|:)row=(\d+)(?:$|:)", k)) and int(km.group(1)) == rq for k in scs):
+                continue
+            if cq and len(recs) > 1 and ckr and (ckr != cq if exact else cq.lower() not in ckr.lower()):
+                continue
+            sf, sc, sh = _s(rec.get("source_file")) or None, _s(rec.get("source_col")) or None, _s(rec.get("source_sheet") or rec.get("sheet")) or None
+            rlit = rec["raw"] if "raw" in rec else rec.get("raw_value")
+            if rlit is None and sf and sc and rn and rn > 0 and (res := reader(sf, rn, sc, sh or ""))[0]:
+                rlit = _s(res[1])
+            rcs = [ckr] if ckr and len(recs) > 1 else (list(scs) or ([ckr] if ckr else []))
+            hits.append({"svg_id": sid, "cell_keys": rcs, "source_file": sf, "source_sheet": sh, "source_row": rn, "source_col": sc, "value": rec.get("value"), "sd": rec.get("sd"), "raw_literal": rlit, "derived": bool(rec.get("derived"))})
+    return {"query": {"mark": mq, "cell": cq, "row": rq}, "match_count": len(hits), "marks": sorted({h["svg_id"] for h in hits}), "cells": sorted({c for h in hits for c in h["cell_keys"]}), "matches": hits}
+
+
 def main():
- ap=argparse.ArgumentParser();add=ap.add_argument
- for f in"--svg --ledger --mapping --out --preserve-ids".split():add(f,default="")
- for f in"--glyphs --design".split():add(f,action="store_true")
- for f,v in(("--rel-tol",.04),("--abs-tol",.25)):add(f,type=F,default=v)
- a=ap.parse_args();sp=P(a.svg)if a.svg else None;ld=lambda s:json.loads(P(s).read_text("utf-8-sig"))if _F(s)else None
- lm,mm,rep=ld(a.ledger),ld(a.mapping),{}
- if lm!=None or mm!=None or(sp and not(a.glyphs or a.design)):rep["provenance"]=reconcile_provenance(sp,lm,mm,rel_tol=a.rel_tol,abs_tol=a.abs_tol)
- if _F(sp):
-  if a.glyphs:rep["glyphs"]=audit_svg_font_glyphs(sp,a.preserve_ids.split(","))
-  if a.design:rep["design"]=audit_svg_design(sp)
- rep=rep or{"skipped":True};a.out and sg._wjson(a.out,rep);pe.safe_print_json(rep)
-if __name__=="__main__":raise SystemExit(main())
+    ap = argparse.ArgumentParser(description="Provenance reconciler, glyph & design auditor (v2.2).")
+    for fl in "--svg --ledger --mapping --input-dir --out --preserve-ids --mark --cell".split():
+        ap.add_argument(fl, default="")
+    for fl in "--glyphs --design --reverse-lookup".split():
+        ap.add_argument(fl, action="store_true")
+    for fl, tp, dv in (("--row", int, None), ("--rel-tol", float, 0.04), ("--abs-tol", float, 0.25)):
+        ap.add_argument(fl, type=tp, default=dv)
+    a = ap.parse_args()
+    emit = lambda o, rc=0: (a.out and not rc and _wjson(a.out, o), safe_print_json(o), rc)[2]
+    idir, sp, rep = Path(a.input_dir) if a.input_dir else None, Path(a.svg) if a.svg else None, {}
+    if a.reverse_lookup:
+        if not _isf(a.mapping):
+            return emit({"error": "Valid --mapping required"}, 2)
+        rl = reverse_lookup(a.mapping, mark=a.mark, cell=a.cell, row=a.row, ledger=a.ledger if _isf(a.ledger) else None, input_dir=idir)
+        if not (a.svg or a.glyphs or a.design):
+            return emit(rl)
+        rep["reverse_lookup"] = rl
+    lo, mo = _jload(a.ledger), _jload(a.mapping)
+    if lo is not None or mo is not None or (sp and not (a.glyphs or a.design)):
+        rep["provenance"] = reconcile_provenance(sp, mo, lo, idir, rel_tol=a.rel_tol, abs_tol=a.abs_tol)
+    if _isf(sp):
+        if a.glyphs:
+            rep["glyphs"] = audit_svg_font_glyphs(sp, a.preserve_ids.split(","))
+        if a.design:
+            rep["design"] = audit_svg_design(sp)
+    return emit(rep or {"skipped": True})
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
