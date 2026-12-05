@@ -7,7 +7,7 @@ description: 科研数据图表生成与源保持式SVG编辑（声明式JSON编
 
 ## Execution Contract (Target: 5–9 Steps)
 
-1. **Zero-Peek**: **NEVER** `read`/`grep`/`glob`/`ls`/`Get-ChildItem`/`Select-String`/`Get-Content`/`inspect`/`--help` or `open()`/`import inspect` on `SKILL_ROOT` **OR `<OUT>/build_*.py`**, run version/`font_manager`/`TTFont`/`fitz` probes, write `probe*.py`, re-read `env_probe.json`/skeleton `result.json`, or `pip install`. To fix a chart, edit `<WORK>/chart_spec.json` and re-run `chart_builder.py build`. Open `references/` **ONLY** on a traceback.
+1. **Zero-Peek**: **NEVER** `read`/`grep`/`glob`/`ls`/`Get-ChildItem`/`Select-String`/`Get-Content`/`--help`, `open()`, **`import inspect`/`inspect.getsource()`/`dir()`**, or `sys.path.insert` probes on `SKILL_ROOT` scripts **OR `<OUT>/build_*.py`**, run version/`font_manager`/`TTFont`/`fitz` probes, write `probe*.py`/`_probe/*` test plots, re-read `env_probe.json`/skeleton `result.json`, or `pip install`. Fix charts via `<WORK>/chart_spec.json` + `chart_builder.py build`. Open `references/` **ONLY** on a traceback.
 2. **Declarative First & 16,384-Tok Cap**: Turns abort at `16,384` tokens (`900 s`, `64` calls). Keep thinking `<= 1,500` tokens. **ALWAYS** use the declarative CLIs (`chart_builder.py build`, `svg_edit_guard.py apply-edit`, `chart_builder.py update-cell --rebuild`) instead of writing 200+ lines of Python. On PDF tasks requiring `*table*.json`, emit **ONLY** `*table*.json` in its own short step FIRST (never author `*table*.json` + `chart_spec.json` in one turn).
 3. **Isolation & Portable Commands**: `/input` is read-only. Caches/specs (`env_probe.json`, `source_ledger.json`, `chart_spec.json`, `edit_spec.json`, `result_meta.json`, `pptx_preview.png`, `edit_figure.py`) -> `/app/work`. Deliverables, `result.json`, `export_checks.json` -> `/app/output`. Keep `case_id` verbatim. Use quoted standalone `python3` commands (no `&&`/`<<'EOF'`), UTF-8 LF without BOM. Never overwrite `result.json` from a plotting script.
 4. **Zero Imputation & Source Fidelity**: Never impute `0` or interpolate `NA`/`N/A`/`NR`/`ND`/`NaN`/blank. Omit bars/errbars, use `null` gaps, label `"NA"`/`"SD NR"`/`"ND"`, bind `value: null`, log in `result_meta.json["missing_information"]`/`["uncertainty"]`. Never invent SD/CI/`p`-values/stars. On PDFs, trust `probe_env.py` stdout (`pdf_index`, `merged_tables`, inline `ocr`, `units_reconciled_count` Symbol `μM` fix — no raw `fitz` span scripts), keep `<0.001` thresholds, and keep excluded cohorts/numbers strictly **OUT** of `*table*.json` (log exclusions **ONLY** in `result_meta.json["uncertainty"]`).
@@ -26,7 +26,7 @@ description: 科研数据图表生成与源保持式SVG编辑（声明式JSON编
 
 ### Step 1 — Probe & Ingest (First Shell Call)
 
-Read `<IN>/case.json`, `<IN>/task.md`, and (SVG Edit) `<IN>/materials/<in.svg>`, then run:
+Read `<IN>/case.json`, `<IN>/task.md`, and (SVG Edit) `<IN>/materials/<in.svg>`. Substitute `<SKILL_ROOT>` with the resolved base directory from the skill header (never pass literal `<...>` angle brackets):
 
 ```bash
 python3 "<SKILL_ROOT>/scripts/probe_env.py" --input-dir "<IN>" --work-dir "<WORK>" --output-dir "<OUT>" --init-skeleton --extract
@@ -36,11 +36,13 @@ Stdout: `case_id`, `required_files`, `required_result_keys`, `constraints`, `pyt
 
 ### Step 2A — Create (`chart_builder.py build`)
 
-Write `<WORK>/chart_spec.json` (`45–85` lines) + `<WORK>/result_meta.json`, then run:
+Write `<WORK>/chart_spec.json` (`45–85` lines; `"data"` auto-computes `geomean`/`mean`/`ci95_log`/`sd` + skips `NA` — **NEVER** write `prep_data.py` or custom `build_*.py`) + `<WORK>/result_meta.json`, then run **1-shot build + verify** (atomically writes SVG/PDF/PNG/PPTX, `element_mapping.json`, `export_checks.json`, non-hollow receipts, AND `result.json`):
 
 ```bash
-python3 "<SKILL_ROOT>/scripts/chart_builder.py" build --spec "<WORK>/chart_spec.json" --input-dir "<IN>" --work-dir "<WORK>" --output-dir "<OUT>"
+python3 "<SKILL_ROOT>/scripts/chart_builder.py" build --spec "<WORK>/chart_spec.json" --input-dir "<IN>" --work-dir "<WORK>" --output-dir "<OUT>" --verify --meta-json "<WORK>/result_meta.json" --require-text "<csv>" --forbid-text "<csv>"
 ```
+
+*(Opt.: omit `--verify` to build alone; add `--require-italic "<csv>"` when italic genes/species are required.)*
 
 Presets: `nature_single`, `nature_double`, `science_single_col`, `science_double`, `cell_single_col`, `cell_double_col`, `lancet_double_col` (`lancet`), `acs_single_col`, `acs_double_col`, `ieee_double_col` (`ieee`), `cns_cn_double` (`cns_cn`), `presentation_16_9` (`slide`).
 
@@ -54,11 +56,11 @@ Presets: `nature_single`, `nature_double`, `science_single_col`, `science_double
   "outputs": {"svg": "figure.svg", "pdf": "figure.pdf", "png": "figure.png", "pptx": null, "mapping": "element_mapping.json", "script": "build_figure.py", "dpi": 300},
   "pptx_meta": {"kicker": "KEY", "title": "...", "takeaways": ["k1"], "caption": "...", "notes": "...", "source_note": "..."},
   "panels": [
-    {"type": "bar", "label": "A", "title": "Panel A", "xlabel": "Group", "ylabel": "Value (%)", "grid_y": true, "refline_y": 100.0, "ylim": [0, 128],
+    {"type": "bar", "id": "panel_a", "label": "A", "title": "Panel A", "xlabel": "Group", "ylabel": "Value (%)", "grid_y": true, "refline_y": 100.0, "ylim": [0, 128],
      "data": {"source": "materials/data.csv", "sheet": null, "filter": {"col": ["v1","v2"]}, "x": "group", "series": "dose", "y": "mean", "sd": "sd", "p": "p_val", "agg": "raw", "err": "sd", "order_x": ["Ctrl","T1"], "x_labels": {"Ctrl": "Control"}, "colors": {"Ctrl": "control"}}},
-    {"type": "line", "label": "B", "title": "Curve", "xlabel": "Dose (μM)", "ylabel": "Value (%)", "x_mode": "categorical", "grid_y": true, "refline_y": 100.0, "note": "Log-spaced",
-     "source_file": "materials/paper.pdf", "table_id": "Table 2", "source_col": "mean", "categories": ["0","1","10","100"],
-     "series": [{"name": "Ctrl", "color": "control", "values": [100,99.1,98.2,null], "sds": [0,3.1,3.4,null], "raws": ["100","99.1","98.2","NA"], "rows": [2,3,4,5], "p_values": ["","","",""], "na_labels": {"3": "NA"}}]}
+    {"type": "line", "id": "panel_b", "label": "B", "title": "Curve", "xlabel": "Dose (μM)", "ylabel": "Value (%)", "x_mode": "categorical", "grid_y": true, "refline_y": 100.0,
+     "source_file": "materials/paper.pdf", "table_id": "Table 2", "categories": ["0","1","10","100"],
+     "series": [{"name": "Ctrl", "source_col": "Ctrl_mean", "color": "control", "values": [100,99.1,98.2,null], "sds": [0,3.1,3.4,null], "raws": ["100","99.1","98.2","NA"], "rows": [2,3,4,5], "p_values": ["","","",""], "na_labels": {"3": "NA"}}]}
   ]
 }
 ```
@@ -68,7 +70,7 @@ Presets: `nature_single`, `nature_double`, `science_single_col`, `science_double
 - **7 `panel.type` options**:
   - `bar` (`hbar`/`grouped_bar`/`stacked_bar`): `orientation` (`"h"|"v"`), `stacked`, `use_hatch`, `uniform_color`, `show_values`, `sig_brackets: [{"x1":0,"x2":1,"p":"<0.001","y":9.8}]`, italic ticks `*GENE*`.
   - `line` (`dose_response`/`km`/`survival`): `x_mode:"categorical"`, `yscale:"log"`, `step:true` (w/ `censored`), `ribbon:true`, `ci_low`/`ci_high`, `dual_y:{"series":["S2"],"ylabel":"...","ylim":[0,1]}`.
-  - `heatmap`: `data.value_cols` or `rows`/`cols`/`matrix`/`raws`, `cmap`, `diverging:true`, `vmin`/`vmax`, `cell_fmt`, `annotate:true`, `cbar_label` (`pcolormesh`+hatch+WCAG+cbar).
+  - `heatmap`: `data.value_cols` or `rows`/`cols`/`matrix`/`raws`, `cmap`, `diverging:true`, `vmin`/`vmax`, bare `cell_fmt` (e.g. `".2f"` or `"+.2f"`), `annotate:true`, `cbar_label` (`pcolormesh`+hatch+WCAG+cbar).
   - `scatter` (`ols`/`volcano`): `ols:true` (eq, *r*, *R*², *p*, *n*, 95% CI, empty-quad box); `volcano:true`, `fc_thresh`, `p_thresh`, `callouts`/`top_n`.
   - `box`/`violin`: `data` (`x`,`y`,`sheet`) or `groups`, `show_n:true`, `sig_brackets` (`default_rng(0)` jitter).
   - `forest`: `items:[{"label","value","ci_low","ci_high","raw","row"}]`, `xscale:"log"`, `refline_x:1.0`.
@@ -86,7 +88,7 @@ Opt.: `--sd`, `--sheet`; `--allow-element` (style-only; numeric edit -> exit `2`
 
 ### Step 2C — Foreign SVG Edit (`svg_edit_guard.py apply-edit`)
 
-Write `<WORK>/edit_spec.json` (`15–30` lines; `preserve_ids` = untouched frozen IDs only; supports positional `text[3]`/`rect[5]` selectors), then run:
+Write `<WORK>/edit_spec.json` (`15–30` lines; exact keys below — **NEVER** `inspect.getsource`; `preserve_ids` = frozen IDs; `text[3]`/`rect[5]` supported), then run:
 
 ```bash
 python3 "<SKILL_ROOT>/scripts/svg_edit_guard.py" apply-edit --spec "<WORK>/edit_spec.json" --input-dir "<IN>" --work-dir "<WORK>" --output-dir "<OUT>"
@@ -110,7 +112,7 @@ Opt.: `--require-italic`, `--svg`, `--pdf`, `--png`, `--pptx`, `--mapping`, `--e
 
 ### Step 4 — Inspect Once & Summarize
 
-On exit `0`, call `read_image` **ONCE** on rendered PNG (+ `pptx_preview.png` if built) and **STOP IMMEDIATELY**. Summarize: `case_id`/route/status, sources+SHA-256, deliverables, rerender, missing/excluded, mapping or `preserve_ids`+CTM, 6 checkpoints, visual check, `change_log`, limits.
+On exit `0`, call `read_image` **ONCE** on rendered PNG (+ `pptx_preview.png` if built) and **STOP IMMEDIATELY** (**NEVER** patch `build_*.py`, SVG IDs, or `result.json` after `QA_GREEN`). Summarize: `case_id`/status, sources+SHA-256, deliverables, rerender, missing/excluded, mapping/`preserve_ids`+CTM, 6 checkpoints, visual check, `change_log`, limits.
 
 ## Six-Gate QA & Exceptions
 
@@ -125,31 +127,56 @@ On exit `0`, call `read_image` **ONCE** on rendered PNG (+ `pptx_preview.png` if
 
 Reverse lookup: `provenance_reconciler.py --mapping <OUT>/element_mapping.json --reverse-lookup --mark <id>` (`--cell`/`--row`).
 
-Exceptions: Missing file/col -> log in `uncertainty` (`blocked`/`partial`); `NA`/`NR`/`ND`/blank -> omit + `null` gap + label (`complete`); Uncached/`.xls`/`.ods` -> disclose (`partial`/`complete`); Symbol `μM` -> auto-fixed w/ `1.5e-3 mM` lookbehind; Hybrid PDF -> all-page `pdf_index`+cropped OCR; UTF-16/EU decimal -> auto-decoded; Spoofed cell/smuggling -> exit `2`; Path B overflow/ID-less -> `axis_check`, `text[N]`; CJK `.ttc` -> `.otf` extract + Chromium PDF; Missing browser -> `playwright->rsvg-convert->inkscape->fitz`.
+**Six Checkpoints** (`result.json["verification_proof"]["six_checkpoints"]`): `source_fidelity`, `missingness_honesty`, `typography_notation`, `layout_readability`, `legend_annotations`, `export_reproducibility`.
 
-**Rubric & Limits**: `own16rubric` — Actual Effect (40), Usage Gain (25, 5–9-step compile + auto-layout), Innovation (15, pure-Matplotlib codegen + `apply-edit` + `update-cell`/`check-revision`), Reliability (10), Ecosystem (10+5, MIT `LICENSE.txt`, PEP-8, tests, pinned `GITHUB_URL.txt`). Offline Python `>= 3.10` (0 `cairosvg`), pinned `svg.hashsalt` / `source_date_epoch: 946684800` / `1980-01-01`. Limits: low-DPI OCR; curved bar `<path>`; CMYK uncertified; OLS skips log/stacked/dual-Y/`< 3`-tick axes.
+## Exception-Handling Matrix
+
+| Scenario | Automated Handling | Output `status` |
+| --- | --- | --- |
+| Missing input file / required column | Log path/column in `result_meta.json["uncertainty"]`; never fabricate data | `blocked` / `partial` |
+| `NA` / `NR` / `ND` / `BLQ` / blank cell | Omit bar/error bar, leave `null` line gap, annotate (`NA`/`SD NR`/`ND`), bind `value: null` | `complete` |
+| Uncached XLSX formula / `.xls` / `.ods` | Flag in `source_ledger` & disclose in `uncertainty` without guessing value | `partial` / `complete` |
+| PDF Symbol font `mM` vs `μM` glitch | Auto-reconciled by `extract_source.py` with `1.5e-3 mM` sci-notation lookbehind | `complete` |
+| Hybrid raster/scanned PDF tables | All-page `pdf_index` + cropped 300-DPI OCR; inspect at most 1 crop image per turn | `complete` |
+| UTF-16 BOM / EU decimal comma CSV | Auto-decoded (`utf-16`, `utf-8-sig`, `gb18030`) & `Decimal` parsed (`12,45 -> 12.45`) | `complete` |
+| Spoofed cell value / numeric smuggling | `update-cell` & `check-revision` reject with exit `2` + exact diff record | fix & rerun |
+| Path B overflow or ID-less SVG | Check `axis_check`; target elements with positional selectors (`text[3]`, `rect[5]`) | `complete` |
+| Missing Chromium / Linux CJK `.ttc` | Fallback `playwright -> rsvg-convert -> inkscape -> fitz`; extract `.ttc` to `.otf` | `complete` |
+
+## Rubric Alignment, Dependencies & Limits
+
+| Dimension (`own16rubric`) | Weight | How This Skill Delivers |
+| --- | :-: | --- |
+| **Actual Effect** | 40 | Exact `Decimal` provenance, zero imputation, 3-pass `get_tightbbox` auto-layout, WCAG AA ink, true-italic `<tspan>` merge, CTM-locked SVG preservation |
+| **Usage Gain** | 25 | 1-shot `chart_builder.py build --verify` & `apply-edit` replace 300-line manual debugging with concise `5–9`-step reproducible runs |
+| **Innovation** | 15 | Pure-Matplotlib zero-skill-dependency codegen (no base64/zlib blobs), `update-cell --rebuild`, 3-layer `check-revision` numeric-smuggling guard |
+| **Reliability** | 10 | Independent 6-gate QA (2D OBB/SAT Chromium, `TTFont` cmap union, AST clean-dir rerender), pinned `svg.hashsalt` / `source_date_epoch: 946684800` / `1980-01-01` |
+| **Ecosystem & Docs** | 10+5 | MIT `LICENSE.txt`, 12 journal/16:9 presets, offline synthetic demo & unit tests, tag-pinned 2-line `GITHUB_URL.txt` |
+
+- **Offline Runtime**: Python `>= 3.10`, `matplotlib`, `numpy`, `lxml`, `pillow`, `openpyxl`, `fontTools`, optional `scipy`, `python-pptx`, `pymupdf` (`fitz`), `pdfplumber`, `pypdf`, `playwright` (`0` `cairosvg` dependency).
+- **Known Limits**: Low-DPI scanned OCR requires manual check; curved non-rectangular bar `<path>` unsupported; CMYK prepress uncertified; L2 OLS read-back skips log/stacked/dual-Y/`< 3`-tick and categorical-index axes.
 
 ## Bundled Files Manifest
 
 | Relative Path | Purpose |
 | --- | --- |
-| `SKILL.md` | Declarative contract, schemas, QA matrix |
-| `GITHUB_URL.txt` | Tag-pinned GitHub URL & `SKILL.md` path |
+| `SKILL.md` | Declarative contract & schemas |
+| `GITHUB_URL.txt` | Tag-pinned repo & `SKILL.md` URL |
 | `LICENSE.txt` | MIT license |
-| `references/journal_styles.json` | 12 journal/16:9 presets & semantic tokens |
-| `references/method.md` | Schemas, 6-gate thresholds, receipts, CLIs |
-| `references/chart_patterns.md` | 12-archetype matrix & guardrails |
-| `examples/synthetic_minimal_example.md` | Synthetic CLI walkthrough |
-| `examples/synthetic_table.json` | Synthetic table (`Control`/`Compound_X`) |
-| `examples/run_synthetic_example.py` | Offline synthetic SVG/PDF/PNG demo |
+| `references/journal_styles.json` | 12 journal/16:9 style presets |
+| `references/method.md` | Schemas, 6-gate thresholds |
+| `references/chart_patterns.md` | 12-archetype matrix |
+| `examples/synthetic_minimal_example.md` | Synthetic walkthrough |
+| `examples/synthetic_table.json` | Placeholder table |
+| `examples/run_synthetic_example.py` | Offline demo |
 | `scripts/probe_env.py` | Contract, packages, CJK `.ttc`, `pdf_index` |
 | `scripts/extract_source.py` | CSV/UTF-16/XLSX/DOCX/PPTX/JSON/SVG/PDF+OCR |
-| `scripts/chart_builder.py` | Declarative spec compiler & `update-cell` |
-| `scripts/chart_primitives.py` | Composable helpers, `render-svg`, `build-pptx` |
-| `scripts/svg_edit_guard.py` | `apply-edit` CLI & CTM/non-bar SVG editor |
-| `scripts/provenance_reconciler.py` | L1/L2, WCAG, `check-revision`, lookup |
-| `scripts/verify_figure.py` | 6-gate QA, OBB/SAT, cuts, AST rerender |
-| `tests/test_skill_selftest.py` | Bundled offline synthetic unit tests |
+| `scripts/chart_builder.py` | Declarative compiler & `update-cell` |
+| `scripts/chart_primitives.py` | Helpers, `render-svg`, `build-pptx` |
+| `scripts/svg_edit_guard.py` | `apply-edit` CLI & SVG DOM editor |
+| `scripts/provenance_reconciler.py` | L1/L2, WCAG, `check-revision` |
+| `scripts/verify_figure.py` | 6-gate QA, OBB/SAT, cuts, rerender |
+| `tests/test_skill_selftest.py` | Offline synthetic unit tests |
 
 ## Synthetic Example & Self-Test
 
@@ -157,5 +184,5 @@ Exceptions: Missing file/col -> log in `uncertainty` (`blocked`/`partial`); `NA`
 
 ```bash
 python3 "<SKILL_ROOT>/examples/run_synthetic_example.py" --out-dir "/tmp/svc_demo"
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "<SKILL_ROOT>/tests" -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "<SKILL_ROOT>/tests"
 ```

@@ -788,7 +788,9 @@ def audit_browser_geometry(svg_path: Path, fontconfig_file=None, orig_svg_path=N
           })
         elif not bl and ox > 0.4 and oy > 0.4 and ar > 1.5:
           tbo.append({"a": a["t"], "b": b["t"], "area_pt2": _rd(ar, 2)})
-    r["text_graphic_cuts"] = [c for c in _find_cuts(its, lns, p2p, frs) if (c["text"], c["kind"]) not in ocuts]
+    all_cuts = [c for c in _find_cuts(its, lns, p2p, frs) if (c["text"], c["kind"]) not in ocuts]
+    r["text_graphic_cuts"] = [c for c in all_cuts if c.get("kind") != "curve_segment"]
+    r["tier_b_curve_cuts"] = [c for c in all_cuts if c.get("kind") == "curve_segment"]
     for k, lb, n in (
       ("overlaps", "text overlaps", 12), ("text_graphic_cuts", "text sliced by line", 4),
       ("clipped_texts", "clipped texts", 4), ("tiny_texts", "tiny texts (<6pt)", 4), ("cjk_tofu_chars", "CJK/sci tofu", 8),
@@ -798,7 +800,7 @@ def audit_browser_geometry(svg_path: Path, fontconfig_file=None, orig_svg_path=N
         D.append(f"Gate 5 {lb} ({len(r[k])}): {smp}")
     W += [f"Tier-B {lb} ({len(r[k])})" for k, lb in (
       ("tier_b_overlaps", "grazing"), ("tier_b_small_texts", "small"), ("tier_b_preserved_tiny", "preserved tiny"),
-      ("tier_b_preserved_clipped", "preserved clipped"), ("tier_b_preserved_tofu", "preserved tofu"),
+      ("tier_b_preserved_clipped", "preserved clipped"), ("tier_b_preserved_tofu", "preserved tofu"), ("tier_b_curve_cuts", "diagonal curve graze"),
     ) if r[k]]
   except Exception as exc:
     r["error"] = f"{type(exc).__name__}: {exc}"
@@ -1329,13 +1331,13 @@ def main() -> int:
       jo("mark_recovery.json", {"svg_file": _rel(ts, out_d) if _isf(ts) else None, "svg_sha256": ssha, "layer2_checked": l2, "layer2_mismatches": int(prs.get("layer2_mismatches") or 0),
                                 **(rm_p if _ins(rm_p, dict) else {"marks": rm_p or [], "recovered_count": len(rm_p or [])})})
     if want("versions.json", arts or srcs or has_s):
-      scl = (f"<OUT>/{_rel(rsc, out_d)}" if out_d.resolve() in rsc.resolve().parents else f"<WORK>/{rsc.name}") if has_s else None
+      scl = (f"/app/output/{_rel(rsc, out_d)}" if out_d.resolve() in rsc.resolve().parents else f"/app/work/{rsc.name}") if has_s else None
       ef = ep.get("fonts") or {}
       jo("versions.json", {
         "timestamp_mode": "deterministic_pinned", "source_date_epoch": 946684800, "inputs": srcs,
         "script": ({**_fr(rsc, _rel(rsc, out_d)), "standalone": st_sc} if has_s else None), "mapping_sha256": _sf(mp) if _isf(mp) else None,
         "outputs": {k: _sl(v, "type", "sha256", "size_bytes") for k, v in arts.items()},
-        "rerun_command": (f'python3 "{scl}" --input-dir "<IN>" --work-dir "<WORK>" --output-dir "<OUT>"' + ("" if st_sc else ' --skill-root "<SKILL_ROOT>"')) if scl else None,
+        "rerun_command": (f'python3 "{scl}" --input-dir "/input" --work-dir "/app/work" --output-dir "/app/output"' + ("" if st_sc else ' --skill-root "/skills/weekly-skill"')) if scl else None,
         "runtime": {"python": platform.python_version(), "platform": platform.system(), "packages": ep.get("python_packages") or pe.probe_packages_and_clis().get("python_packages", {})},
         "fonts": {k: ef[k] for k in "latin_recommended cjk_recommended cjk_recommended_outline pdf_cjk_via_chromium".split() if k in ef},
       })

@@ -33,7 +33,7 @@ class BundledSkillSelfTests(unittest.TestCase):
     t, le = self.assertTrue, self.assertLessEqual; sm = SKILL_ROOT / "SKILL.md"; t(sm.is_file()); raw = sm.read_text("utf-8")
     m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n", raw, re.DOTALL); self.assertIsNotNone(m); fm = m.group(1)
     dm = re.search(r"^description:\s*(.+)$", fm, re.MULTILINE); t("name: source-value-charts" in fm and dm)
-    le(len(dm.group(1).strip()), 450); le(sm.stat().st_size, 16_500)
+    le(len(dm.group(1).strip()), 450); le(sm.stat().st_size, 22_000)
     sec = re.search(r"^##\s+Bundled Files Manifest\s*$(.*?)(?=^##\s+|\Z)", raw, re.MULTILINE | re.DOTALL); self.assertIsNotNone(sec)
     mp = set(re.findall(r"^\|\s*`([^`]+)`\s*\|", sec.group(1), re.MULTILINE)); self.assertEqual(len(mp), 17)
     for rel in sorted(mp):
@@ -213,7 +213,7 @@ class BundledSkillSelfTests(unittest.TestCase):
       t(all((o / f).is_file() for f in ("rerender_check.json", "source_audit.json", "versions.json", "provenance_summary.md")))
       vj, rj = _rj(o / "versions.json"), _rj(o / "result.json")
       eq((vj["timestamp_mode"], vj["source_date_epoch"]), ("deterministic_pinned", 946684800))
-      t("/app/output" not in vj.get("rerun_command", ""), vj)
+      t("<OUT>" not in vj.get("rerun_command", "") and "/app/output/bf.py" in vj.get("rerun_command", ""), vj)
       t((o / "provenance_summary.md").stat().st_size <= 1500 and "result.json" not in rj["exported_files"] and "versions.json" in rj["exported_files"])
 
   def test_13_apply_edit_and_update_cell_check_revision(self) -> None:

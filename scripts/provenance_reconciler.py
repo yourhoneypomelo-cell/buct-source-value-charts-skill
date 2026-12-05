@@ -683,8 +683,19 @@ def _reconcile_l2(svg_p, rtol, atol, ws, skp, mks=None):
             for eid, _, dv, x0, y0, x1, y1 in gbs:
                 lc, hc = (y0, y1) if iy else (x0, x1)
                 chk += chv(eid, dv, z, (lc if z.sl < 0 else hc) if iy else (hc if z.sl > 0 else lc), abs(hc - lc), "data-value", "bar")
+    cat_x_pans = set()
+    for _pan in {c[1] for c in crs}:
+        _xs = [c[2] for c in crs if c[1] == _pan and c[2] is not None]
+        if len(_xs) >= 3 and all(abs(v - round(v)) < 1e-6 and v >= 0 for v in _xs):
+            _ix = sorted({int(round(v)) for v in _xs})
+            if _ix and _ix[0] == 0 and _ix == list(range(len(_ix))):
+                _pxa = [z for z in xa if not z.skip and (not z.pan or not _pan or z.pan == _pan)]
+                if any(z.mode == "log10" for z in _pxa):
+                    cat_x_pans.add(_pan)
     for cid, pan, dxv, dyv, cx, cy in crs:
         for val, co, axs, iy, lb in ((dyv, cy, ya, True, "data-y"), (dxv, cx, xa, False, "data-x")):
+            if not iy and pan in cat_x_pans:
+                continue
             if val is not None and (ai := mch(axs, pan, cx, cy, cx, cy, iy)) is not None and not axs[ai].skip:
                 chk += chv(cid, val, axs[ai], co, None, lb, "point")
     return chk, mat, mis, sum(1 for z in (*ya, *xa) if not z.skip)
