@@ -1,6 +1,6 @@
 # `source-value-charts`
 
-A Harbor-compliant DeepSeek Harness (`dsh`) Skill (**v4.0.0 / M9**, 12 files `<= 495 KB`, `SKILL.md <= 15 KB`, 100% 4-space PEP-8) for **publication-grade scientific data chart generation**, **DOM-level source-preserving SVG editing**, and **primary-source PDF/table/JSON/Office figure reconstruction**.
+A Harbor-compliant DeepSeek Harness (`dsh`) Skill (**v4.1.1 / M9**, 12 files `<= 495 KB`, `SKILL.md <= 15 KB`, 100% 4-space PEP-8) for **publication-grade scientific data chart generation**, **DOM-level source-preserving SVG editing**, and **primary-source PDF/table/JSON/Office figure reconstruction**.
 
 ## Architecture (Zero-Chromium Hot Path, 4 Lean Scripts)
 
