@@ -1,4 +1,4 @@
-"""Self-contained synthetic example for source-value-charts v3.2.0.
+"""Self-contained synthetic example for source-value-charts v4.0.0.
 
 Demonstrates the complete declarative workflow using synthetic data only:
 1. Writes a synthetic CSV containing true 0.0 and NA cells.
@@ -41,7 +41,7 @@ def run_demo(out_dir: Path, *, skip_browser: bool = False) -> dict[str, object]:
         SYNTHETIC_CSV, encoding="utf-8", newline="\n"
     )
     case_obj = {
-        "case_id": "synthetic_demo_v32",
+        "case_id": "synthetic_demo_v40",
         "output_contract": {
             "required_files": [
                 "result.json",
@@ -94,7 +94,7 @@ def run_demo(out_dir: Path, *, skip_browser: bool = False) -> dict[str, object]:
     )
 
     spec = {
-        "case_id": "synthetic_demo_v32",
+        "case_id": "synthetic_demo_v40",
         "preset": "nature_double",
         "width_mm": 180.0,
         "height_mm": 96.0,
@@ -169,7 +169,7 @@ def run_demo(out_dir: Path, *, skip_browser: bool = False) -> dict[str, object]:
 
 def main() -> int:
     """CLI entry point for the synthetic demonstration."""
-    parser = argparse.ArgumentParser(description="Run source-value-charts v3.2.0 synthetic demo.")
+    parser = argparse.ArgumentParser(description="Run source-value-charts v4.0.0 synthetic demo.")
     parser.add_argument("--out-dir", default="synthetic_demo_out")
     parser.add_argument("--skip-browser", action="store_true")
     args = parser.parse_args()

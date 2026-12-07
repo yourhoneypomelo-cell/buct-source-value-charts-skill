@@ -106,8 +106,8 @@ class PublicSkillSmokeTests(unittest.TestCase):
             }
             spec_p = work / "chart_spec.json"
             spec_p.write_text(json.dumps(spec), encoding="utf-8")
-            rc, summ = ct.run_build(spec_p, inp, work, out, verify=True, verify_args={"require_italic": "Genus species", "skip_browser": True, "skip_rerender": True})
-            self.assertEqual(rc, 0, f"chart_tool run --verify failed: {summ}")
+            summ = ct.run_build(spec_p, inp, work, out, verify=True, skip_browser=True, require_italic=["Genus species"], skip_rerender=True)
+            self.assertEqual(int(summ.get("verify_rc", 0)), 0, f"chart_tool run --verify failed: {summ}")
 
             orig_svg = inp / "orig.svg"
             orig_svg.write_text(

@@ -1,4 +1,4 @@
-"""Standalone self-tests for the source-value-charts v3.2.0 Skill package.
+"""Standalone self-tests for the source-value-charts v4.0.0 Skill package.
 
 Runs hermetically inside the Skill directory using only stdlib + standard
 scientific Python libraries (matplotlib, numpy, PIL, lxml, openpyxl, python-pptx).
@@ -42,7 +42,7 @@ EXPECTED_FILES = {
 
 
 class SkillSelfTests(unittest.TestCase):
-    """Comprehensive unit and E2E self-tests for source-value-charts v3.2.0."""
+    """Comprehensive unit and E2E self-tests for source-value-charts v4.0.0."""
 
     def test_01_manifest_and_frontmatter(self) -> None:
         repo_wrappers = {
@@ -62,13 +62,13 @@ class SkillSelfTests(unittest.TestCase):
             actual -= repo_wrappers
         self.assertEqual(actual, EXPECTED_FILES)
         skill_bytes = (SKILL_ROOT / "SKILL.md").read_bytes()
-        self.assertLessEqual(len(skill_bytes), 22_000)
+        self.assertLessEqual(len(skill_bytes), 15_000)
         self.assertFalse(skill_bytes.startswith(b"\xef\xbb\xbf"))
         self.assertNotIn(b"\r\n", skill_bytes)
         txt = skill_bytes.decode("utf-8")
         self.assertTrue(txt.startswith("---\nname: source-value-charts\ndescription:"))
         total_bytes = sum((SKILL_ROOT / rel).stat().st_size for rel in actual)
-        self.assertLessEqual(total_bytes, 500_000)
+        self.assertLessEqual(total_bytes, 495_000)
         for rel in actual:
             raw = (SKILL_ROOT / rel).read_bytes()
             self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"BOM in {rel}")
@@ -415,6 +415,113 @@ class SkillSelfTests(unittest.TestCase):
                 change_record={"row": 3, "col": "val", "new_value": 3.5}, preserve_ids=["p0"],
             )
             self.assertFalse(chk_bad["passed"])
+
+    def test_11_v40_zero_chromium_fast_gate5_and_ood_features(self) -> None:
+        import chart_tool as ct
+        import ingest as ing
+
+        with tempfile.TemporaryDirectory(prefix="svc_v40_") as td:
+            base = Path(td)
+            inp, wk, out = base / "in", base / "wk", base / "out"
+            (inp / "materials").mkdir(parents=True)
+            wk.mkdir()
+            out.mkdir()
+            mat = {
+                "study": "OOD Smoke",
+                "measurements": [
+                    {"pathway": "Oxidative phosphorylation and mitochondrial electron transport",
+                     "group": "Vehicle control baseline medium", "val": 1.2, "lo": 0.9, "hi": 1.5},
+                    {"pathway": "Oxidative phosphorylation and mitochondrial electron transport",
+                     "group": "Compound X 10 uM inhibitor treatment", "val": 4.8, "lo": 4.2, "hi": None},
+                    {"pathway": "DNA double-strand break homologous recombination repair",
+                     "group": "Vehicle control baseline medium", "val": 1.0, "lo": 0.8, "hi": 1.2},
+                    {"pathway": "DNA double-strand break homologous recombination repair",
+                     "group": "Compound X 10 uM inhibitor treatment", "val": 3.4, "lo": 2.9, "hi": 3.9},
+                ],
+            }
+            (inp / "materials" / "material.json").write_text(
+                json.dumps(mat, indent=2) + "\n", encoding="utf-8"
+            )
+            (inp / "materials" / "nested.csv").write_text(
+                "grp,sample_id,score\nCtrl,S1,10\nCtrl,S1,10\nCtrl,S1,10\nCtrl,S2,20\nCtrl,S2,20\n",
+                encoding="utf-8",
+            )
+            (inp / "materials" / "heat.csv").write_text(
+                "st,per,fc\nS1,P1,0.0\nS1,P2,3.6\nS2,P1,-1.2\nS2,P2,NA\nS3,P1,NA\nS3,P2,NA\n",
+                encoding="utf-8",
+            )
+            (inp / "case.json").write_text(
+                json.dumps({
+                    "case_id": "v40_ood_unit",
+                    "output_contract": {
+                        "required_files": [
+                            "result.json", "fig.svg", "fig.pdf", "fig.png",
+                            "element_mapping.json", "build_fig.py",
+                        ],
+                        "required_result_keys": ["case_id", "status", "deliverables", "verification"],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            prof = ing.probe_environment(inp, wk, out)
+            self.assertFalse(prof.get("chromium_probed"))
+            led = ing.extract_all(inp, wk)
+            m_src = next(s for s in led["sources"] if s["relative_path"].endswith("material.json"))
+            self.assertTrue(m_src.get("table", {}).get("row_count", 0) == 4)
+            spec = {
+                "case_id": "v40_ood_unit",
+                "preset": "nature_double",
+                "width_mm": 180.0,
+                "height_mm": 100.0,
+                "grid": [1, 3],
+                "title": "*Homo sapiens* OOD Check",
+                "outputs": {
+                    "svg": "fig.svg", "pdf": "fig.pdf", "png": "fig.png",
+                    "script": "build_fig.py", "mapping": "element_mapping.json",
+                },
+                "panels": [
+                    {
+                        "label": "A", "type": "hbar", "title": "Pathways",
+                        "data": {
+                            "source_file": "materials/material.json", "x": "pathway", "y": "val",
+                            "group": "group", "ci_low_col": "lo", "ci_high_col": "hi",
+                        },
+                    },
+                    {
+                        "label": "B", "type": "bar", "title": "Nested",
+                        "data": {
+                            "source_file": "materials/nested.csv", "x": "grp", "y": "score",
+                            "sample_col": "sample_id", "agg": "mean", "error": "sd",
+                        },
+                    },
+                    {
+                        "label": "C", "type": "heatmap", "title": "Diverging",
+                        "vmin": -1.2, "vmax": 3.6, "center": 0.0, "cmap": "RdBu_r",
+                        "data": {
+                            "source_file": "materials/heat.csv",
+                            "x": "per", "series": "st", "y": "fc",
+                        },
+                    },
+                ],
+            }
+            spec_p = wk / "chart_spec.json"
+            spec_p.write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
+            res = ct.run_build(
+                spec_p, inp, wk, out, verify=True,
+                require_text=["Homo sapiens"], forbid_text=["Mus musculus"],
+                require_italic=["Homo sapiens"],
+            )
+            self.assertEqual(res.get("verify_rc"), 0, res)
+            script_txt = (out / "build_fig.py").read_text(encoding="utf-8")
+            self.assertNotIn("sync_playwright", script_txt)
+            self.assertLessEqual(len(script_txt.splitlines()), 230)
+            ec = json.loads((out / "export_checks.json").read_text(encoding="utf-8"))
+            self.assertEqual(ec["browser_geometry"]["backend"], "pure_python_fonttools")
+            mp = json.loads((out / "element_mapping.json").read_text(encoding="utf-8"))
+            nested_m = [m for m in mp["marks"] if m.get("panel") == "panel_b"]
+            self.assertEqual(len(nested_m), 1)
+            self.assertAlmostEqual(float(nested_m[0]["value"]), 15.0, places=2)
+            self.assertIn("sample_rows", nested_m[0])
 
 
 if __name__ == "__main__":
