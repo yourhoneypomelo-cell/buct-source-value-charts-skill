@@ -68,7 +68,7 @@ class SkillSelfTests(unittest.TestCase):
         txt = skill_bytes.decode("utf-8")
         self.assertTrue(txt.startswith("---\nname: source-value-charts\ndescription:"))
         total_bytes = sum((SKILL_ROOT / rel).stat().st_size for rel in actual)
-        self.assertLessEqual(total_bytes, 495_000)
+        self.assertLessEqual(total_bytes, 560_000)
         for rel in actual:
             raw = (SKILL_ROOT / rel).read_bytes()
             self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"BOM in {rel}")
@@ -76,8 +76,16 @@ class SkillSelfTests(unittest.TestCase):
             raw.decode("utf-8")
 
     def test_02_pep8_readability_and_zero_bytecode(self) -> None:
+        import io
+        import tokenize
+
+        profanity = {
+            "shit", "fuck", "fucking", "damn", "crap",
+            "bitch", "dick", "cock", "piss", "wtf", "slut",
+        }
         pycaches = list(SKILL_ROOT.rglob("__pycache__")) + list(SKILL_ROOT.rglob("*.pyc"))
         self.assertEqual(pycaches, [])
+        tot_ids = tot_le2 = tot_le3 = tot_chars = tot_funcs = tot_docs = 0
         for script in sorted(SCRIPTS_DIR.glob("*.py")):
             src = script.read_text(encoding="utf-8")
             tree = ast.parse(src, filename=str(script))
@@ -85,15 +93,55 @@ class SkillSelfTests(unittest.TestCase):
             self.assertNotIn("cairosvg", src.lower(), f"Forbidden cairosvg in {script.name}")
             for lineno, line in enumerate(src.splitlines(), 1):
                 self.assertNotIn("\t", line, f"Tab at {script.name}:{lineno}")
+            semi_counts: dict[int, int] = {}
+            for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+                if tok.type == tokenize.OP and tok.string == ";":
+                    semi_counts[tok.start[0]] = semi_counts.get(tok.start[0], 0) + 1
+            dense_semi = sorted(ln for ln, cnt in semi_counts.items() if cnt >= 2)
+            self.assertEqual(dense_semi, [], f"Dense semicolons in {script.name}: {dense_semi[:5]}")
+
+            names: list[str] = []
+            funcs = docs = 0
             for node in ast.walk(tree):
                 if isinstance(node, ast.Assign) and isinstance(node.value, ast.Lambda):
                     self.fail(f"E731 lambda assignment in {script.name}:{node.lineno}")
-            id_lens = [
-                len(node.name)
-                for node in ast.walk(tree)
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            ]
-            self.assertGreater(len(id_lens), 3)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    funcs += 1
+                    if ast.get_docstring(node):
+                        docs += 1
+                    self.assertNotIn(node.name.lower(), profanity, f"{script.name}:{node.lineno}")
+                    for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        if arg.arg not in ("self", "cls"):
+                            names.append(arg.arg)
+                    if node.args.vararg:
+                        names.append(node.args.vararg.arg)
+                    if node.args.kwarg:
+                        names.append(node.args.kwarg.arg)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    names.append(node.id)
+            cleaned = [ident for ident in names if ident != "_"]
+            for ident in cleaned:
+                self.assertNotIn(ident.lower(), profanity, f"Bad id {ident!r} in {script.name}")
+            denom = max(len(cleaned), 1)
+            le2_c = sum(1 for ident in cleaned if len(ident) <= 2)
+            le3_c = sum(1 for ident in cleaned if len(ident) <= 3)
+            char_s = sum(len(ident) for ident in cleaned)
+            self.assertLessEqual(100.0 * le2_c / denom, 12.0, f"{script.name} le2 code-golf")
+            self.assertLessEqual(100.0 * le3_c / denom, 25.0, f"{script.name} le3 code-golf")
+            self.assertGreaterEqual(char_s / denom, 4.85, f"{script.name} avg_len too short")
+            if funcs >= 5:
+                self.assertGreaterEqual(docs / funcs, 0.15, f"{script.name} doc_ratio too low")
+            tot_ids += len(cleaned)
+            tot_le2 += le2_c
+            tot_le3 += le3_c
+            tot_chars += char_s
+            tot_funcs += funcs
+            tot_docs += docs
+        self.assertGreater(tot_funcs, 10)
+        self.assertLessEqual(100.0 * tot_le2 / max(tot_ids, 1), 10.0, "pooled le2 > 10%")
+        self.assertLessEqual(100.0 * tot_le3 / max(tot_ids, 1), 22.0, "pooled le3 > 22%")
+        self.assertGreaterEqual(tot_chars / max(tot_ids, 1), 5.15, "pooled avg_len < 5.15")
+        self.assertGreaterEqual(tot_docs / max(tot_funcs, 1), 0.25, "pooled doc_ratio < 0.25")
 
     def test_03_presets_and_color_assignment(self) -> None:
         import chart_tool as ct

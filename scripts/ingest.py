@@ -151,79 +151,85 @@ def _norm_schema(spec):
 
 
 def resolve_contract_aliases(case_data: dict[str, Any]) -> dict[str, Any]:
-    dt = case_data if isinstance(case_data, dict) else {}
-    ro = dt.get("output_contract")
-    ct = ro if isinstance(ro, dict) else {}
-    rqk = ("required_files", "required_outputs", "expected_outputs",
-           "expected_files", "deliverables", "outputs")
-    opk = ("optional_files", "optional_outputs", "optional")
-    req, opt = [], []
+    """Resolve `case.json` schema variants into normalized deliverables."""
+    data = case_data if isinstance(case_data, dict) else {}
+    raw_out = data.get("output_contract")
+    contract = raw_out if isinstance(raw_out, dict) else {}
+    req_k = ("required_files", "required_outputs", "expected_outputs",
+             "expected_files", "deliverables", "outputs")
+    opt_k = ("optional_files", "optional_outputs", "optional")
+    required, optional = [], []
 
-    def _add(nd, is_o=False):
-        if isinstance(nd, str):
-            nm = re.sub(r"^(?:\./|/?app/output/|/?output/)+", "",
-                        nd.strip().replace("\\", "/")).lstrip("/")
-            dst = opt if is_o else req
-            if nm and nm not in dst:
-                dst.append(nm)
-        elif isinstance(nd, list):
-            for e in nd:
-                _add(e, is_o)
-        elif isinstance(nd, dict) and "properties" not in nd:
-            fl = is_o or nd.get("required") is False or nd.get("optional") is True
-            pv = nd.get("path") or nd.get("file") or nd.get("filename")
-            if isinstance(pv, str):
-                _add(pv, fl)
-            elif nd.get("type") != "object":
-                for k, v in nd.items():
-                    lo = str(k).lower()
-                    if lo in opk or lo in rqk or lo not in _META:
-                        _add(v, True if lo in opk else fl)
+    def _add(node, is_opt=False):
+        if isinstance(node, str):
+            norm = re.sub(r"^(?:\./|/?app/output/|/?output/)+", "",
+                          node.strip().replace("\\", "/")).lstrip("/")
+            dest = optional if is_opt else required
+            if norm and norm not in dest:
+                dest.append(norm)
+        elif isinstance(node, list):
+            for entry in node:
+                _add(entry, is_opt)
+        elif isinstance(node, dict) and "properties" not in node:
+            flag = is_opt or node.get("required") is False or node.get("optional") is True
+            pval = node.get("path") or node.get("file") or node.get("filename")
+            if isinstance(pval, str):
+                _add(pval, flag)
+            elif node.get("type") != "object":
+                for field, value in node.items():
+                    low = str(field).lower()
+                    if low in opt_k or low in req_k or low not in _META:
+                        _add(value, True if low in opt_k else flag)
 
-    if isinstance(ro, list):
-        _add(ro)
+    if isinstance(raw_out, list):
+        _add(raw_out)
     else:
-        for blk in (ct, dt):
-            for k in rqk:
-                _add(blk.get(k))
-            for k in opk:
-                _add(blk.get(k), True)
-        if not req:
-            _add([x for x in (ct.get("required") or [])
-                  if isinstance(x, str) and ("/" in x or _EXT.search(x))])
-    opt = [x for x in opt if x not in req]
-    if "result.json" not in req and "result.json" not in opt:
-        req.append("result.json")
-    exc = [str(n) for n in ct if str(n).lower() in _META]
-    scs = [s for s in (ct.get("result_schema"), ct.get("result_json"), dt.get("result_schema"), ct)
-           if isinstance(s, dict)]
-    ps = next((s["properties"] for s in scs if isinstance(s.get("properties"), dict)), None)
-    tps = {str(n).strip(): _norm_schema(v) for n, v in (ps or {}).items()}
-    if not tps:
-        src = ct["result_json"] if isinstance(ct.get("result_json"), dict) else ct
-        for n, v in src.items():
-            cl = str(n).strip()
-            if cl.lower() in _META:
-                exc.append(cl)
-            elif cl:
-                tps[cl] = _norm_schema(v)
-    rks = (ct.get("required_result_keys") or ct.get("result_keys")
-           or next((s["required"] for s in scs[:-1] if isinstance(s.get("required"), list)), None)
-           or dt.get("required_result_keys")
-           or [x for x in (ct.get("required") or [])
-               if isinstance(x, str) and not _EXT.search(x) and "/" not in x])
-    exp = list(dict.fromkeys([str(x).strip() for x in (rks if isinstance(rks, list) else [])
-                              if str(x).strip()] + list(tps)))
-    for f in exp:
-        tps.setdefault(f, {"type": "string"})
-    return {"case_id": str(dt.get("case_id") or "").strip(),
-            "task_type": str(dt.get("task_type") or dt.get("mode") or "").strip(),
-            "required_files": req, "optional_files": opt,
-            "all_expected_files": list(dict.fromkeys(req + opt)), "expected_result_keys": exp,
-            "expected_result_types": tps, "schema_meta_excluded": sorted(set(exc))}
+        for block in (contract, data):
+            for field in req_k:
+                _add(block.get(field))
+            for field in opt_k:
+                _add(block.get(field), True)
+        if not required:
+            _add([item for item in (contract.get("required") or [])
+                  if isinstance(item, str) and ("/" in item or _EXT.search(item))])
+    optional = [item for item in optional if item not in required]
+    if "result.json" not in required and "result.json" not in optional:
+        required.append("result.json")
+    excluded = [str(name) for name in contract if str(name).lower() in _META]
+    schemas = [src for src in (contract.get("result_schema"), contract.get("result_json"),
+                               data.get("result_schema"), contract) if isinstance(src, dict)]
+    props = next((src["properties"] for src in schemas
+                  if isinstance(src.get("properties"), dict)), None)
+    types = {str(name).strip(): _norm_schema(spec) for name, spec in (props or {}).items()}
+    if not types:
+        source = (contract.get("result_json")
+                  if isinstance(contract.get("result_json"), dict) else contract)
+        for name, value in source.items():
+            clean = str(name).strip()
+            (excluded if clean.lower() in _META else []).append(clean)
+            if clean and clean.lower() not in _META:
+                types[clean] = _norm_schema(value)
+    rkeys = (contract.get("required_result_keys") or contract.get("result_keys")
+             or next((src["required"] for src in schemas[:-1]
+                      if isinstance(src.get("required"), list)), None)
+             or data.get("required_result_keys")
+             or [item for item in (contract.get("required") or [])
+                 if isinstance(item, str) and not _EXT.search(item) and "/" not in item])
+    expected = list(dict.fromkeys([str(item).strip() for item in (
+        rkeys if isinstance(rkeys, list) else []) if str(item).strip()] + list(types)))
+    for field in expected:
+        types.setdefault(field, {"type": "string"})
+    return {"case_id": str(data.get("case_id") or "").strip(),
+        "task_type": str(data.get("task_type") or data.get("mode") or "").strip(),
+        "required_files": required, "optional_files": optional,
+        "all_expected_files": list(dict.fromkeys(required + optional)),
+        "expected_result_keys": expected, "expected_result_types": types,
+        "schema_meta_excluded": sorted(set(excluded)),
+    }
 
 
 def init_result_skeleton(case_contract: dict[str, Any], output_dir: Path) -> Path:
+    """Write schema-typed starter `output_dir/result.json` (`in_progress`)."""
     dest = Path(output_dir) / "result.json"
     prior = _read_json(dest, {})
     if isinstance(prior, dict) and prior.get("case_status") == "complete":
@@ -257,12 +263,14 @@ def init_result_skeleton(case_contract: dict[str, Any], output_dir: Path) -> Pat
 
 
 def docker_chromium_args() -> list[str]:
+    """Return headless Chromium flags required inside Linux containers."""
     return ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
         "--font-render-hinting=none",
     ]
 
 
 def probe_packages_and_clis() -> dict[str, Any]:
+    """Probe Python modules via `find_spec` (zero heavy imports) and CLIs."""
     packages = {name: bool(importlib.util.find_spec(name)) for name in _PKGS}
     binaries = {name: (shutil.which(name) is not None) for name in _BINS}
     chromium = shutil.which("chromium") or shutil.which("google-chrome")
@@ -281,6 +289,7 @@ def probe_packages_and_clis() -> dict[str, Any]:
 
 def extract_ttc_face_for_mpl(ttc_path: str, face_index: int, out_dir: Path,
 ) -> tuple[str | None, str | None]:
+    """Extract a `.ttc` subfont atomically for Matplotlib; return `(path, outline)`."""
     temp_path = None
     try:
         source, slot, dest_dir = Path(ttc_path), int(face_index), Path(out_dir)
@@ -312,6 +321,7 @@ def extract_ttc_face_for_mpl(ttc_path: str, face_index: int, out_dir: Path,
 
 
 def probe_fonts(work_dir: Path) -> dict[str, Any]:
+    """Detect Latin/CJK fonts, inspect `.ttc` outlines, and configure Linux fontconfig."""
     work, font_env, found, latin = Path(work_dir), {}, [], "DejaVu Sans"
     work.mkdir(parents=True, exist_ok=True)
     if sys.platform.startswith("linux"):
@@ -405,6 +415,7 @@ def probe_fonts(work_dir: Path) -> dict[str, Any]:
 def probe_environment(
     input_dir: Path, work_dir: Path, output_dir: Path, *, check_chromium: bool = False,
 ) -> dict[str, Any]:
+    """Probe contract, workorder, `resources.yaml`, packages, CLIs, and fonts."""
     root, work = Path(input_dir).resolve(), Path(work_dir).resolve()
     work.mkdir(parents=True, exist_ok=True)
     Path(output_dir).resolve().mkdir(parents=True, exist_ok=True)
@@ -560,6 +571,7 @@ def _row_spans(numbers):
 
 
 def _summarize_table(headers, raw_rows, row_nums, *, sheet=None, preview_cap=80):
+    """Compute column statistics, NA cells with row IDs, and group summaries."""
     ncols, nrows = len(headers), len(raw_rows)
     eu_flags = [dots == 0 and eu_h > 0 and (us_h == 0 or eu_h > us_h * 2)
         for col_i in range(ncols)
@@ -574,13 +586,18 @@ def _summarize_table(headers, raw_rows, row_nums, *, sheet=None, preview_cap=80)
     tcols, num_cols = [[] for _ in range(ncols)], [[] for _ in range(ncols)]
     na_cnt, na_expl, na_blk, preview = [0] * ncols, [], [], []
     slugs = [re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") for name in headers]
-    id_col = next((i for w in ("record_id", "sample_id", "subject_id", "id")
-                   for i, sl in enumerate(slugs) if sl == w), None)
+    id_col = next(
+        (col_idx for key_name in ("record_id", "sample_id", "subject_id", "id")
+         for col_idx, slug in enumerate(slugs) if slug == key_name),
+        None,
+    )
     for row_i, record in enumerate(raw_rows):
         ex_row, line_v = row_nums[row_i], ([] if row_i < preview_cap else None)
-        rid = (_SP.sub(" ", str(record[id_col])).strip()
-               if id_col is not None and id_col < len(record) and record[id_col] is not None
-               else "")
+        row_id = (
+            _SP.sub(" ", str(record[id_col])).strip()
+            if id_col is not None and id_col < len(record) and record[id_col] is not None
+            else ""
+        )
         for col_i in range(ncols):
             text, number, mkind = _parse_cell(
                 record[col_i] if col_i < len(record) else None, eu_flags[col_i])
@@ -592,7 +609,7 @@ def _summarize_table(headers, raw_rows, row_nums, *, sheet=None, preview_cap=80)
                 if len(dest) < 160:
                     dest.append({"row": ex_row, "column": headers[col_i],
                                  "raw_value": text or "<blank>", "kind": mkind,
-                                 **({"row_id": rid} if rid and col_i != id_col else {}),
+                                 **({"row_id": row_id} if row_id and col_i != id_col else {}),
                                  **({"sheet": sheet} if sheet is not None else {})})
             if line_v is not None:
                 line_v.append(text)
@@ -676,100 +693,115 @@ def _ingest_delimited(path):
 
 
 def _ingest_spreadsheet(path):
-    def _build(packed):
-        shs, cmap = {}, {}
-        for nm, gr, pre, fs in packed:
-            if not gr:
-                shs[nm] = _summarize_table([], [], [], sheet=nm)
+    def _build_book(packed):
+        sheets, col_map = {}, {}
+        for name, grid, pre, fsheet in packed:
+            if not grid:
+                sheets[name] = _summarize_table([], [], [], sheet=name)
                 continue
-            mw = max(pre[:15], default=1)
-            hrs = [i for i, r in enumerate(gr[:15])
-                   if any(c is not None and str(c).strip() != "" for c in r)
-                   and not (pre[i] == 1 and mw >= 2)]
-            hi = max(hrs, default=0, key=lambda i: sum(
-                isinstance(c, str) and not _NUM.match(c.strip()) for c in gr[i]
-            ) * 2 + pre[i] - i * 0.15)
-            w = max((i + 1 for r in gr[hi:] for i, c in enumerate(r)
-                     if c is not None and str(c).strip() != ""), default=len(gr[hi]))
-            hds, rs, rns = _dedup(gr[hi][:w]), [], []
-            for er, r in enumerate(gr[hi + 1:], hi + 2):
-                tr = list(r[:w])
-                if fs is not None:
-                    for ci, c in enumerate(tr):
-                        if c is None and isinstance(ex := fs.cell(er, ci + 1).value, str):
-                            if ex.startswith("="):
-                                tr[ci] = ex
-                if any(c is not None and str(c).strip() != "" for c in tr):
-                    rs.append(tr)
-                    rns.append(er)
-            shs[nm] = {**_summarize_table(hds, rs, rns, sheet=nm, preview_cap=200),
-                       "header_row": hi + 1}
-            for col in hds:
-                cmap.setdefault(col, []).append(nm)
-        return {"sheet_names": list(shs), "sheets": shs, "colliding_columns": {
-            c: list(dict.fromkeys(ns)) for c, ns in cmap.items() if len(set(ns)) >= 2}}
+            max_w = max(pre[:15], default=1)
+            hrows = [index for index, record in enumerate(grid[:15])
+                     if any(cell is not None and str(cell).strip() != "" for cell in record)
+                     and not (pre[index] == 1 and max_w >= 2)]
+            hidx = max(hrows, default=0, key=lambda index: (sum(
+                        isinstance(cell, str) and not _NUM.match(cell.strip())
+                        for cell in grid[index])
+                    * 2
+                    + pre[index]
+                    - index * 0.15),
+            )
+            width = max((index + 1 for record in grid[hidx:] for index, cell in enumerate(record)
+                         if cell is not None and str(cell).strip() != ""), default=len(grid[hidx]))
+            heads, rows, rnums = _dedup(grid[hidx][:width]), [], []
+            for ex_row, record in enumerate(grid[hidx + 1:], hidx + 2):
+                trimmed = list(record[:width])
+                if fsheet is not None:
+                    for col_i, cell in enumerate(trimmed):
+                        if cell is None:
+                            expr = fsheet.cell(ex_row, col_i + 1).value
+                            if isinstance(expr, str) and expr.startswith("="):
+                                trimmed[col_i] = expr
+                if any(cell is not None and str(cell).strip() != "" for cell in trimmed):
+                    rows.append(trimmed)
+                    rnums.append(ex_row)
+            sheets[name] = {**_summarize_table(heads, rows, rnums, sheet=name, preview_cap=200),
+                            "header_row": hidx + 1}
+            for column in heads:
+                col_map.setdefault(column, []).append(name)
+        return {"sheet_names": list(sheets), "sheets": sheets, "colliding_columns": {
+                column: list(dict.fromkeys(names))
+                for column, names in col_map.items()
+                if len(set(names)) >= 2},
+        }
 
-    def _load_xlsx(xp):
+    def _load_xlsx(xpath):
         import openpyxl
 
-        bk, fb, pk = openpyxl.load_workbook(xp, data_only=True), None, []
+        book, fbook, packed = openpyxl.load_workbook(xpath, data_only=True), None, []
         try:
-            for nm in bk.sheetnames:
-                sh = bk[nm]
-                mr, mc = sh.max_row or 0, sh.max_column or 0
-                if not mr or not mc:
-                    pk.append((nm, [], [], None))
+            for name in book.sheetnames:
+                sheet = book[name]
+                mrow, mcol = sheet.max_row or 0, sheet.max_column or 0
+                if not mrow or not mcol:
+                    packed.append((name, [], [], None))
                     continue
-                pre = [sum(sh.cell(ri, ci).value is not None for ci in range(1, mc + 1))
-                       for ri in range(1, min(mr, 15) + 1)]
-                for mg in list(sh.merged_cells.ranges):
-                    orig = sh.cell(mg.min_row, mg.min_col).value
-                    sh.unmerge_cells(str(mg))
-                    for ri in range(mg.min_row, mg.max_row + 1):
-                        for ci in range(mg.min_col, mg.max_col + 1):
-                            sh.cell(ri, ci).value = orig
-                gr = [list(r) for r in sh.iter_rows(1, mr, 1, mc, values_only=True)]
-                if fb is None and any(c is None for r in gr[1:] for c in r):
-                    fb = openpyxl.load_workbook(xp, data_only=False)
-                pk.append((nm, gr, pre, fb[nm] if fb is not None else None))
-            return _build(pk)
+                pre = [sum(sheet.cell(ridx, cidx).value is not None for cidx in range(1, mcol + 1))
+                       for ridx in range(1, min(mrow, 15) + 1)]
+                for merged in list(sheet.merged_cells.ranges):
+                    origin = sheet.cell(merged.min_row, merged.min_col).value
+                    sheet.unmerge_cells(str(merged))
+                    for ridx in range(merged.min_row, merged.max_row + 1):
+                        for cidx in range(merged.min_col, merged.max_col + 1):
+                            sheet.cell(ridx, cidx).value = origin
+                grid = [
+                    list(record) for record in sheet.iter_rows(1, mrow, 1, mcol, values_only=True)
+                ]
+                if fbook is None and any(cell is None for record in grid[1:] for cell in record):
+                    fbook = openpyxl.load_workbook(xpath, data_only=False)
+                packed.append((name, grid, pre, fbook[name] if fbook is not None else None))
+            return _build_book(packed)
         finally:
-            bk.close()
-            if fb is not None:
-                fb.close()
+            book.close()
+            if fbook is not None:
+                fbook.close()
 
-    sfx = path.suffix.lower()
-    if sfx in (".xlsx", ".xlsm"):
+    suffix = path.suffix.lower()
+    if suffix in (".xlsx", ".xlsm"):
         return _load_xlsx(path)
-    if sfx == ".xls" and importlib.util.find_spec("xlrd"):
+    if suffix == ".xls" and importlib.util.find_spec("xlrd"):
         try:
             import xlrd
 
-            bk = xlrd.open_workbook(str(path))
-            return _build([(nm, gr, [sum(str(c).strip() != "" for c in r) for r in gr[:15]], None)
-                for nm in bk.sheet_names() for sh in (bk.sheet_by_name(nm),)
-                for gr in ([sh.row_values(i) for i in range(sh.nrows)],)])
+            book = xlrd.open_workbook(str(path))
+            return _build_book([(name, grid,
+                        [sum(str(cell).strip() != "" for cell in record) for record in grid[:15]],
+                        None,
+                    )
+                    for name in book.sheet_names()
+                    for sheet in (book.sheet_by_name(name),)
+                    for grid in ([sheet.row_values(index) for index in range(sheet.nrows)],)])
         except Exception:
             pass
-    if bn := (shutil.which("soffice") or shutil.which("libreoffice")):
-        with tempfile.TemporaryDirectory(prefix="ingest_lo_") as td:
-            rt = Path(td)
-            pr, hm, od = rt / f"lo_{os.getpid()}", rt / "home", rt / "out"
-            for fd in (pr, hm, od):
-                fd.mkdir(parents=True, exist_ok=True)
-            em = {**os.environ, "HOME": str(hm), "XDG_CONFIG_HOME": str(hm / "cfg"),
-                  "XDG_CACHE_HOME": str(hm / "cache")}
-            cmd = [bn, f"-env:UserInstallation={pr.resolve().as_uri()}", "--headless",
+    binary = shutil.which("soffice") or shutil.which("libreoffice")
+    if binary:
+        with tempfile.TemporaryDirectory(prefix="ingest_lo_") as tdir:
+            root_t = Path(tdir)
+            prof, home, out_dir = root_t / f"lo_{os.getpid()}", root_t / "home", root_t / "out"
+            for folder in (prof, home, out_dir):
+                folder.mkdir(parents=True, exist_ok=True)
+            emap = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / "cfg"),
+                    "XDG_CACHE_HOME": str(home / "cache")}
+            command = [binary, f"-env:UserInstallation={prof.resolve().as_uri()}", "--headless",
                    "--norestore", "--nolockcheck", "--nodefault", "--convert-to", "xlsx",
-                   "--outdir", str(od), str(path)]
-            for att in range(2):
-                if _run_proc(cmd, 60, em).returncode == 81 and att == 0:
+                   "--outdir", str(out_dir), str(path)]
+            for attempt in range(2):
+                if _run_proc(command, 60, emap).returncode == 81 and attempt == 0:
                     continue
-                cv = od / f"{path.stem}.xlsx"
-                if cv.is_file() and cv.stat().st_size > 0:
-                    return {**_load_xlsx(cv), "converted_via": "soffice"}
+                conv = out_dir / f"{path.stem}.xlsx"
+                if conv.is_file() and conv.stat().st_size > 0:
+                    return {**_load_xlsx(conv), "converted_via": "soffice"}
                 break
-    raise RuntimeError(f"Cannot read {sfx}")
+    raise RuntimeError(f"Cannot read {suffix}")
 
 
 def _scalar(value):
@@ -902,11 +934,17 @@ def _extract_inline_tables(root):
 
 
 def _ingest_pdf(path, *, ocr_dpi=220, work_dir=None):
-    def _fix(txt, mic):
-        return _UNIT.sub(lambda m: (f"{m.group(1)}μ{m.group(3)}"
-            if (f"{m.group(1).strip()}|{m.group(3)}" in mic
-                or (m.group(2) == "u" and m.group(3) in ("M", "g/mL", "L")))
-            else m.group(0)), txt.translate(_PUA).translate(_LIG))
+    """Extract PDF page text (Symbol/PUA/ligature normalized, no italic markup), tables, OCR."""
+    def _fix_units(text, micro):
+        return _UNIT.sub(
+            lambda match: (
+                f"{match.group(1)}μ{match.group(3)}"
+                if (f"{match.group(1).strip()}|{match.group(3)}" in micro
+                    or (match.group(2) == "u" and match.group(3) in ("M", "g/mL", "L")))
+                else match.group(0)
+            ),
+            text.translate(_PUA).translate(_LIG),
+        )
 
     ptexts, pital, pmicro, fdoc, pcount, tables = [], [], [], None, 0, []
     try:
@@ -915,138 +953,171 @@ def _ingest_pdf(path, *, ocr_dpi=220, work_dir=None):
 
             fdoc = fitz.open(str(path))
             pcount = len(fdoc)
-            for pg in fdoc:
-                raw_txt = str(pg.get_text("text") or "")
-                itals, up, mic = [], set(), set()
-                for blk in pg.get_text("dict").get("blocks", []):
-                    for ln in (blk.get("lines", []) if blk.get("type") == 0 else ()):
-                        pts = []
-                        for sp in ln.get("spans", []):
-                            tx = str(sp.get("text") or "").translate(_PUA).translate(_LIG)
-                            fn = str(sp.get("font") or "").lower()
-                            tx = tx.translate(_ASC) if "symbol" in fn else tx
-                            cl = tx.strip()
-                            if (cl and len(cl) >= 2 and any(c.isalpha() for c in cl)
-                                    and (int(sp.get("flags") or 0) & 2 or "italic" in fn
-                                         or "oblique" in fn)):
-                                itals.append(cl)
+            for page in fdoc:
+                lines, itals, upright, micro = [], [], set(), set()
+                for block in page.get_text("dict").get("blocks", []):
+                    for lobj in (block.get("lines", []) if block.get("type") == 0 else ()):
+                        parts = []
+                        for span in lobj.get("spans", []):
+                            text = str(span.get("text") or "").translate(_PUA).translate(_LIG)
+                            fname = str(span.get("font") or "").lower()
+                            text = text.translate(_ASC) if "symbol" in fname else text
+                            clean = text.strip()
+                            if (clean and len(clean) >= 2 and any(char.isalpha() for char in clean)
+                                    and (int(span.get("flags") or 0) & 2 or "italic" in fname
+                                         or "oblique" in fname)):
+                                itals.append(clean)
                             else:
-                                up.update(re.findall(r"\b[A-Z][A-Z0-9\-]{2,}\b", cl))
-                            pts.append(tx)
-                        if lt := "".join(pts).strip():
-                            for m in re.finditer(r"(\d+(?:\.\d+)?)\s*[μµ](M|g/mL|L|g|m)\b", lt):
-                                mic.add(f"{m.group(1)}|{m.group(2)}")
-                ptexts.append(raw_txt)
-                pital.append([t for t in dict.fromkeys(itals) if t not in up])
-                pmicro.append(mic)
+                                upright.update(re.findall(r"\b[A-Z][A-Z0-9\-]{2,}\b", clean))
+                            parts.append(text)
+                        ltext = "".join(parts).strip()
+                        if ltext:
+                            ltext = _UNIT.sub(
+                                lambda match: (
+                                    f"{match.group(1)}μ{match.group(3)}"
+                                    if (match.group(2) == "u"
+                                        and match.group(3) in ("M", "g/mL", "L"))
+                                    else match.group(0)
+                                ),
+                                ltext,
+                            )
+                            lines.append(ltext)
+                            for match in re.finditer(
+                                r"(\d+(?:\.\d+)?)\s*[μµ](M|g/mL|L|g|m)\b", ltext):
+                                micro.add(f"{match.group(1)}|{match.group(2)}")
+                ptexts.append("\n".join(lines))
+                pital.append([token for token in dict.fromkeys(itals) if token not in upright])
+                pmicro.append(micro)
         if importlib.util.find_spec("pdfplumber"):
             import pdfplumber
 
             opts = {"vertical_strategy": "text", "horizontal_strategy": "text", "snap_tolerance": 3}
-            with pdfplumber.open(str(path)) as plm:
-                pcount = max(pcount, len(plm.pages))
-                for pn, pg in enumerate(plm.pages, 1):
-                    mic = pmicro[pn - 1] if pn <= len(pmicro) else set()
-                    fd = pg.find_tables()
-                    tm = not fd
-                    for tb in (pg.find_tables(table_settings=opts) if tm else fd):
-                        rs = [[_fix(_SP.sub(" ", str(c or "")).strip(), mic) for c in r]
-                              for r in (tb.extract() or []) if any(str(c or "").strip() for c in r)]
-                        if len(rs) < 2:
+            with pdfplumber.open(str(path)) as plumber:
+                pcount = max(pcount, len(plumber.pages))
+                for pnum, page in enumerate(plumber.pages, 1):
+                    micro = pmicro[pnum - 1] if pnum <= len(pmicro) else set()
+                    found = page.find_tables()
+                    tmode = not found
+                    for tobj in (page.find_tables(table_settings=opts) if tmode else found):
+                        rows = [[_fix_units(_SP.sub(" ", str(cell or "")).strip(), micro)
+                                 for cell in row_data] for row_data in (tobj.extract() or [])
+                                if any(str(cell or "").strip() for cell in row_data)]
+                        if len(rows) < 2:
                             continue
-                        _, top, _, bot = tb.bbox
-                        ab = pg.crop((0, max(0.0, top - 48), pg.width, top)).extract_text() or ""
-                        bl = pg.crop((0, bot, pg.width, min(float(pg.height), bot + 72))
-                                     ).extract_text() or ""
-                        cap = next((_fix(l.strip(), mic) for l in reversed(ab.splitlines())
-                                    if _CAP.match(l.strip()) or "continued" in l.lower()), "")
-                        if tm:
-                            fl = [c for r in rs for c in r if c]
-                            nm = sum(bool(re.match(r"^[+-]?\d|^[<>≤≥]\s*\d", c)) for c in fl)
-                            if (len(rs[0]) < 2 or len(fl) <= 0.4 * sum(len(r) for r in rs)
-                                    or (not cap and (nm < 0.25 * max(len(fl), 1) or len(rs) > 45))):
+                        _, top, _, bot = tobj.bbox
+                        above = (
+                            page.crop((0, max(0.0, top - 48), page.width, top)).extract_text() or ""
+                        )
+                        below = (page.crop((0, bot, page.width, min(float(page.height), bot + 72))
+                            ).extract_text()
+                            or "")
+                        limit = next((_fix_units(line.strip(), micro)
+                                for line in reversed(above.splitlines())
+                                if _CAP.match(line.strip()) or "continued" in line.lower()), "",
+                        )
+                        if tmode:
+                            filled = [cell for row_data in rows for cell in row_data if cell]
+                            nums = sum(
+                                bool(re.match(r"^[+-]?\d|^[<>≤≥]\s*\d", cell)) for cell in filled)
+                            if (len(rows[0]) < 2
+                                or len(filled) <= 0.4 * sum(len(row_data) for row_data in rows)
+                                or (not limit
+                                    and (nums < 0.25 * max(len(filled), 1) or len(rows) > 45))):
                                 continue
-                        ns = [_fix(l.strip(), mic) for l in bl.splitlines()
-                              if _FOOT.match(l.strip())][:6]
-                        hd, bd = _dedup(rs[0]), rs[1:]
-                        if tables and pn == tables[-1]["end_page"] + 1:
-                            pv = tables[-1]
-                            hl = not cap and top < 180 and any(re.search(r"\d", c) for c in rs[0])
-                            ic = hd == pv["headers"] or hl or re.search(
-                                r"cont(?:inued|\.)|续", cap, re.I
-                            )
-                            if len(hd) == len(pv["headers"]) and ic:
-                                pv["rows"].extend(bd if hd == pv["headers"] else rs)
-                                pv["end_page"], pv["row_count"] = pn, len(pv["rows"])
-                                pv["footnotes"].extend(n for n in ns if n not in pv["footnotes"])
+                        notes = [_fix_units(line.strip(), micro)
+                                 for line in below.splitlines() if _FOOT.match(line.strip())][:6]
+                        heads, body = _dedup(rows[0]), rows[1:]
+                        if tables and pnum == tables[-1]["end_page"] + 1:
+                            prev = tables[-1]
+                            hless = (not limit and top < 180
+                                     and any(re.search(r"\d", cell) for cell in rows[0]))
+                            is_cont = (heads == prev["headers"] or hless
+                                       or re.search(r"cont(?:inued|\.)|续", limit, re.I))
+                            if len(heads) == len(prev["headers"]) and is_cont:
+                                prev["rows"].extend(body if heads == prev["headers"] else rows)
+                                prev["end_page"], prev["row_count"] = pnum, len(prev["rows"])
+                                prev["footnotes"].extend(
+                                    note for note in notes if note not in prev["footnotes"])
                                 continue
-                        tables.append({"table_id": f"T{len(tables) + 1}", "start_page": pn,
-                            "end_page": pn, "caption": cap, "headers": hd, "row_count": len(bd),
-                            "rows": bd[:200], "footnotes": ns})
-        caps = [{"page": n, "text": l.strip()[:180]} for n, tx in enumerate(ptexts, 1)
-                for l in tx.splitlines() if _CAP.match(l.strip())][:40]
-        lows = [n for n, tx in enumerate(ptexts, 1) if len(_SP.sub("", tx)) < 40]
-        tpgs = {p for tb in tables for p in range(tb["start_page"], tb["end_page"] + 1)}
-        hybs = [(pn, max(ims)[1]) for pn in range(1, pcount + 1)
-                if fdoc is not None and pn not in lows and pn not in tpgs
-                for ims in ([(int(i[2]) * int(i[3]), int(i[0]))
-                             for i in fdoc[pn - 1].get_images(full=True)
-                             if int(i[2]) >= 180 and int(i[3]) >= 60],) if ims]
+                        tables.append({"table_id": f"T{len(tables) + 1}", "start_page": pnum,
+                            "end_page": pnum, "caption": limit, "headers": heads,
+                                "row_count": len(body), "rows": body[:200], "footnotes": notes,
+                            })
+        caps = [{"page": number, "text": line.strip()[:180]} for number, txt in enumerate(ptexts, 1)
+                for line in txt.splitlines() if _CAP.match(line.strip())][:40]
+        lows = [number for number, txt in enumerate(ptexts, 1) if len(_SP.sub("", txt)) < 40]
+        tpages = {
+            pnum for table in tables for pnum in range(table["start_page"], table["end_page"] + 1)
+        }
+        hybrids = [(pnum, max(imgs)[1]) for pnum in range(1, pcount + 1)
+            if fdoc is not None and pnum not in lows and pnum not in tpages
+            for imgs in ([(int(info[2]) * int(info[3]), int(info[0]))
+                          for info in fdoc[pnum - 1].get_images(full=True)
+                          if int(info[2]) >= 180 and int(info[3]) >= 60],) if imgs]
         tess = shutil.which("tesseract") or next(
-            (str(Path(b) / "Tesseract-OCR/tesseract.exe") for b in (
+            (str(Path(base) / "Tesseract-OCR/tesseract.exe") for base in (
                 os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")
-            ) if b and (Path(b) / "Tesseract-OCR/tesseract.exe").is_file()), None,
+            ) if base and (Path(base) / "Tesseract-OCR/tesseract.exe").is_file()), None,
         )
         ocr_pages, rpaths, rcount = [], [], 0
-        pers = (Path(work_dir).resolve() / "pdf_pages") if work_dir is not None else None
-        tgts = [(pn, 0) for pn in lows[:6]] + hybs[:4]
-        if tgts and (work_dir is not None or tess):
-            if pers:
-                pers.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="ingest_ocr_") as td:
-                for pn, xr in tgts:
-                    png = (pers / f"{path.stem}_p{pn}.png") if pers else (Path(td) / f"p{pn}.png")
+        persist = (Path(work_dir).resolve() / "pdf_pages") if work_dir is not None else None
+        targets = [(pnum, 0) for pnum in lows[:6]] + hybrids[:4]
+        if targets and (work_dir is not None or tess):
+            if persist:
+                persist.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="ingest_ocr_") as tdir:
+                for pnum, xref in targets:
+                    png = ((persist / f"{path.stem}_p{pnum}.png")
+                        if persist
+                        else (Path(tdir) / f"p{pnum}.png"))
                     if fdoc is not None:
-                        fdoc[pn - 1].get_pixmap(dpi=ocr_dpi).save(str(png))
+                        fdoc[pnum - 1].get_pixmap(dpi=ocr_dpi).save(str(png))
                     if png.is_file():
                         rcount += 1
-                        if pers:
+                        if persist:
                             rpaths.append(png.as_posix())
                     if tess:
-                        ip = png
-                        if xr and fdoc is not None:
-                            eo = fdoc.extract_image(xr)
-                            ip = Path(td) / f"p{pn}.{eo.get('ext') or 'png'}"
-                            ip.write_bytes(eo["image"])
-                        tx = _run_proc([tess, str(ip), "stdout", "--psm", "6"], 30).stdout.strip()
-                        if tx:
-                            ocr_pages.append({"page": pn,
-                                "kind": "hybrid_image" if xr else "scanned", "text": tx[:3000]})
-        deg = bool(lows and (not tess or rcount < min(len(lows), 6)))
+                        img_p = png
+                        if xref and fdoc is not None:
+                            ext_obj = fdoc.extract_image(xref)
+                            img_p = Path(tdir) / f"p{pnum}.{ext_obj.get('ext') or 'png'}"
+                            img_p.write_bytes(ext_obj["image"])
+                        text = _run_proc([tess, str(img_p), "stdout", "--psm", "6"], 30
+                        ).stdout.strip()
+                        if text:
+                            ocr_pages.append({"page": pnum,
+                                    "kind": "hybrid_image" if xref else "scanned",
+                                    "text": text[:3000],
+                                })
+        degraded = bool(lows and (not tess or rcount < min(len(lows), 6)))
         tpaths = []
-        if pers is not None:
-            pers.mkdir(parents=True, exist_ok=True)
-            for n, tx in enumerate(ptexts, 1):
-                if tx.strip():
-                    (pers / f"page_{n}.txt").write_text(
-                        tx.replace("\r\n", "\n").replace("\r", "\n"), encoding="utf-8", newline="\n"
+        if persist is not None:
+            persist.mkdir(parents=True, exist_ok=True)
+            for number, txt in enumerate(ptexts, 1):
+                if txt.strip():
+                    page_file = persist / f"page_{number}.txt"
+                    page_file.write_text(
+                        txt.replace("\r\n", "\n").replace("\r", "\n"),
+                        encoding="utf-8", newline="\n",
                     )
-                    tpaths.append(f"work/pdf_pages/page_{n}.txt")
-        all_it = list(dict.fromkeys(t for pl in pital for t in pl))[:40]
-        pg_it = {str(n): ts[:20] for n, ts in enumerate(pital, 1) if ts}
+                    tpaths.append(f"work/pdf_pages/page_{number}.txt")
+        all_italics = list(dict.fromkeys(term for page_list in pital for term in page_list))[:40]
+        page_italics = {str(num): terms[:20] for num, terms in enumerate(pital, 1) if terms}
     finally:
         if fdoc is not None:
             fdoc.close()
-    return {"page_count": pcount, "tables": tables,
-        "page_texts": [{"page": n, "text": tx[:12000]} for n, tx in enumerate(ptexts, 1)],
+    return {"page_count": pcount, "tables": tables, "page_texts": [
+            {"page": number, "text": txt[:12000]} for number, txt in enumerate(ptexts, 1)],
         "pdf_index": {"page_count": pcount, "table_count": len(tables), "captions": caps,
-            "low_text_pages": lows, "hybrid_image_pages": [p[0] for p in hybs],
-            "italic_terms": all_it, "page_italics": pg_it},
-        "ocr_pages": ocr_pages, "rendered_pages": rpaths, "rendered_page_count": rcount,
-        "text_pages": tpaths, "ocr_degraded": deg}
+            "low_text_pages": lows, "hybrid_image_pages": [pair[0] for pair in hybrids],
+            "italic_terms": all_italics, "page_italics": page_italics,
+        }, "ocr_pages": ocr_pages, "rendered_pages": rpaths, "rendered_page_count": rcount,
+        "text_pages": tpaths, "ocr_degraded": degraded,
+    }
 
 
 def _ingest_svg(path):
+    """Inspect SVG dimensions, panels, groups, transforms, CSS rules, and text nodes."""
     text, codec = _decode_bytes(path.read_bytes())
     if importlib.util.find_spec("lxml"):
         from lxml import etree
@@ -1071,21 +1142,28 @@ def _ingest_svg(path):
             "data:image/" in str(value).lower() for value in elem.attrib.values()):
             raster = True
         if local == "g" and len(transforms) < 12:
-            tr = _SP.sub(" ", elem.attrib.get("transform") or "").strip()
-            y0, ys = elem.attrib.get("data-y-baseline"), elem.attrib.get("data-y-scale")
-            ok_tr = bool(tr) and not re.fullmatch(
+            trans_text = _SP.sub(" ", elem.attrib.get("transform") or "").strip()
+            y_base = elem.attrib.get("data-y-baseline")
+            y_scale = elem.attrib.get("data-y-scale")
+            is_non_id = bool(trans_text) and not re.fullmatch(
                 r"(?:translate\(0(?:\.0+)?(?:,0(?:\.0+)?)?\)|scale\(1(?:\.0+)?(?:,1(?:\.0+)?)?\))+",
-                re.sub(r"\s+", "", tr))
-            if ok_tr or y0 or ys:
-                sc = f" [y0={y0},s={ys}]" if (y0 or ys) else ""
-                transforms.append({"id": elem_id or f"g_{counts['g']}",
-                                   "transform": f"{tr if ok_tr else 'id'}{sc}"[:90]})
+                re.sub(r"\s+", "", trans_text),
+            )
+            if is_non_id or y_base or y_scale:
+                scale_tag = f" [y0={y_base},s={y_scale}]" if (y_base or y_scale) else ""
+                transforms.append({
+                    "id": elem_id or f"g_{counts['g']}",
+                    "transform": f"{trans_text if is_non_id else 'id'}{scale_tag}"[:90],
+                })
         elif local == "style" and len(css_rules) < 16:
-            cl = re.sub(r"/\*.*?\*/", "", "".join(elem.itertext()), flags=re.S)
-            for grp, dcl in re.findall(r"([^{}]+)\{([^{}]*)\}", cl):
-                if (sel := _SP.sub(" ", grp).strip()) and len(css_rules) < 16:
-                    css_rules.append({"selector": sel[:60],
-                                      "style": _SP.sub(" ", dcl).strip()[:80]})
+            css_body = re.sub(r"/\*.*?\*/", "", "".join(elem.itertext()), flags=re.S)
+            for selector_group, decl_text in re.findall(r"([^{}]+)\{([^{}]*)\}", css_body):
+                selector = _SP.sub(" ", selector_group).strip()
+                if selector and len(css_rules) < 16:
+                    css_rules.append({
+                        "selector": selector[:60],
+                        "style": _SP.sub(" ", decl_text).strip()[:80],
+                    })
         if elem_id:
             if local == "g" and len(groups) < 40:
                 groups.append(elem_id)
@@ -1110,135 +1188,170 @@ def _ingest_svg(path):
 def _ingest_office(path, suffix):
     is_doc = suffix == ".docx"
 
-    def _ns(m):
-        h = re.search(r"(\d+)", Path(m).stem)
-        return int(h.group(1)) if h else 0
+    def _nstem(member):
+        hit = re.search(r"(\d+)", Path(member).stem)
+        return int(hit.group(1)) if hit else 0
 
-    def _tx(nd):
-        ps, st = [], [nd]
-        while st:
-            el = st.pop()
-            loc = _xml_tag(el)
-            if not loc or (is_doc and loc in ("del", "delText")):
+    def _text(node):
+        parts, stack = [], [node]
+        while stack:
+            elem = stack.pop()
+            local = _xml_tag(elem)
+            if not local or (is_doc and local in ("del", "delText")):
                 continue
-            ps.append((el.text or "") if loc == "t"
-                      else (" " if loc in ("tab", "br", "cr") else ""))
-            st.extend(reversed(list(el)))
-        return _SP.sub(" ", "".join(ps)).strip()
+            parts.append(
+                (elem.text or "") if local == "t" else (" " if local in ("tab", "br", "cr") else "")
+            )
+            stack.extend(reversed(list(elem)))
+        return _SP.sub(" ", "".join(parts)).strip()
 
-    def _ca(par, num=False):
-        if par is None:
+    def _cache(parent, numeric=False):
+        if parent is None:
             return []
-        tgs = ("numCache", "numLit") if num else ("strCache", "strLit", "numCache", "numLit")
-        bx = next((n for tg in tgs for n in par.iter() if _xml_tag(n) == tg), None)
-        if bx is None:
+        tags = ("numCache", "numLit") if numeric else ("strCache", "strLit", "numCache", "numLit")
+        box = next(
+            (node for tag_name in tags for node in parent.iter() if _xml_tag(node) == tag_name),
+            None,
+        )
+        if box is None:
             return []
-        pts, isn = {}, num or _xml_tag(bx) in ("numCache", "numLit")
-        for pn in (n for n in bx.iter() if _xml_tag(n) == "pt"):
-            ri = pn.attrib.get("idx", "")
-            sl = int(ri) if ri.isdigit() else len(pts)
-            vn = _xml_child(pn, "v")
-            rb = (vn.text or "").strip() if vn is not None else ""
-            nb = _parse_cell(rb, False)[1] if isn else None
-            pts[sl] = ((nb if nb is not None else (rb or None)) if isn else rb)
-        return [pts.get(i) for i in range(max(pts, default=-1) + 1)]
+        pts, is_num = {}, numeric or _xml_tag(box) in ("numCache", "numLit")
+        for pnode in (node for node in box.iter() if _xml_tag(node) == "pt"):
+            ridx = pnode.attrib.get("idx", "")
+            slot = int(ridx) if ridx.isdigit() else len(pts)
+            vnode = _xml_child(pnode, "v")
+            raw_bytes = (vnode.text or "").strip() if vnode is not None else ""
+            number = _parse_cell(raw_bytes, False)[1] if is_num else None
+            pts[slot] = (
+                (number if number is not None else (raw_bytes or None)) if is_num else raw_bytes)
+        return [pts.get(idx) for idx in range(max(pts, default=-1) + 1)]
 
     paras, tables, notes, charts = [], [], [], []
-    with zipfile.ZipFile(path) as zf:
-        nms = zf.namelist()
-        mbs = ((["word/document.xml"] if "word/document.xml" in nms else []) if is_doc else
-               sorted((n for n in nms if re.match(r"^ppt/slides/slide\d+\.xml$", n)), key=_ns))
-        for mb in mbs:
-            rt = ElementTree.fromstring(zf.read(mb))
-            sc = _xml_child(rt, "body") or rt if is_doc else list(rt.iter())
-            lns = [t for n in sc if _xml_tag(n) == "p" for t in (_tx(n),) if t]
-            paras.extend(lns if is_doc else ([f"[{Path(mb).stem}] {' | '.join(lns)[:500]}"] if lns
-                                             else []))
-            for tn in (n for n in sc if _xml_tag(n) == "tbl"):
-                rs = [[_tx(c) for c in r if _xml_tag(c) == "tc"]
-                      for r in tn if _xml_tag(r) == "tr"]
-                if rs:
-                    tables.append(_summarize_table(_dedup(rs[0]), rs[1:],
-                                                   list(range(2, len(rs) + 1))))
-        if not is_doc:
-            rmap = {}
-            for rn in nms:
-                if m := re.match(r"^ppt/slides/_rels/slide(\d+)\.xml\.rels$", rn):
-                    for rp in ElementTree.fromstring(zf.read(rn)).iter():
-                        tg = (rp.attrib.get("Target") or "").strip().replace("\\", "/")
-                        if _xml_tag(rp) == "Relationship" and tg and "://" not in tg:
-                            nm = tg.lstrip("/") if tg.startswith("/") else posixpath.normpath(
-                                posixpath.join("ppt/slides", tg))
-                            rmap.setdefault(nm, int(m.group(1)))
-            cfs = sorted((n for n in nms if re.match(r"^ppt/charts/chart\d+\.xml$", n)),
-                         key=_ns)[:30]
-            for cn in cfs:
-                try:
-                    cr = ElementTree.fromstring(zf.read(cn))
-                    tn = next((n for n in cr.iter() if _xml_tag(n) == "title"), None)
-                    ti = " ".join(
-                        (n.text or "").strip() for n in (tn.iter() if tn is not None else ())
-                        if _xml_tag(n) in ("t", "v") and (n.text or "").strip()
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        members = ((["word/document.xml"] if "word/document.xml" in names else [])
+            if is_doc
+            else sorted((name for name in names if re.match(r"^ppt/slides/slide\d+\.xml$", name)),
+                key=_nstem,
+            ))
+        for member in members:
+            root = ElementTree.fromstring(archive.read(member))
+            scope = _xml_child(root, "body") or root if is_doc else list(root.iter())
+            lines = [
+                text for node in scope if _xml_tag(node) == "p" for text in (_text(node),) if text
+            ]
+            paras.extend(lines
+                if is_doc
+                else ([f"[{Path(member).stem}] {' | '.join(lines)[:500]}"] if lines else []))
+            for tnode in (node for node in scope if _xml_tag(node) == "tbl"):
+                rows = [[_text(cell) for cell in row_data if _xml_tag(cell) == "tc"]
+                        for row_data in tnode if _xml_tag(row_data) == "tr"]
+                if rows:
+                    tables.append(
+                        _summarize_table(_dedup(rows[0]), rows[1:], list(range(2, len(rows) + 1)))
                     )
-                    pl = next((n for n in cr.iter() if _xml_tag(n) == "plotArea"), cr)
-                    ct = next((_xml_tag(c) for c in pl if _xml_tag(c).endswith("Chart")), "chart")
-                    ser = []
-                    for i, sn in enumerate((n for n in pl.iter() if _xml_tag(n) == "ser"), 1):
-                        txn = _xml_child(sn, "tx")
-                        tv = _ca(txn, False)
-                        vn = next((n for n in txn.iter() if _xml_tag(n) == "v"), None) if (
-                            txn is not None
-                        ) else None
-                        snm = str(tv[0]) if (tv and tv[0]) else (
-                            (vn.text or "").strip() if vn is not None else f"series_{i}"
+        if not is_doc:
+            rel_map = {}
+            for rname in names:
+                match = re.match(r"^ppt/slides/_rels/slide(\d+)\.xml\.rels$", rname)
+                if match:
+                    for rel_path in ElementTree.fromstring(archive.read(rname)).iter():
+                        tgt = (rel_path.attrib.get("Target") or "").strip().replace("\\", "/")
+                        if _xml_tag(rel_path) == "Relationship" and tgt and "://" not in tgt:
+                            norm = tgt.lstrip("/") if tgt.startswith("/") else posixpath.normpath(
+                                posixpath.join("ppt/slides", tgt))
+                            rel_map.setdefault(norm, int(match.group(1)))
+            chart_files = sorted(
+                (name for name in names if re.match(r"^ppt/charts/chart\d+\.xml$", name)),
+                key=_nstem, )[:30]
+            for cname in chart_files:
+                try:
+                    croot = ElementTree.fromstring(archive.read(cname))
+                    tnode = next((node for node in croot.iter() if _xml_tag(node) == "title"), None)
+                    title = " ".join((node.text or "").strip()
+                        for node in (tnode.iter() if tnode is not None else ())
+                        if _xml_tag(node) in ("t", "v") and (node.text or "").strip())
+                    plot = next(
+                        (node for node in croot.iter() if _xml_tag(node) == "plotArea"), croot)
+                    ctype = next(
+                        (_xml_tag(child) for child in plot if _xml_tag(child).endswith("Chart")),
+                        "chart",
+                    )
+                    series = []
+                    ser_nodes = (node for node in plot.iter() if _xml_tag(node) == "ser")
+                    for index, series_node in enumerate(ser_nodes, 1):
+                        tx_node = _xml_child(series_node, "tx")
+                        tx_vals = _cache(tx_node, False)
+                        vnode = (
+                            next((node for node in tx_node.iter() if _xml_tag(node) == "v"), None)
+                            if tx_node is not None else None)
+                        sname = str(tx_vals[0]) if (tx_vals and tx_vals[0]) else (
+                            (vnode.text or "").strip() if vnode is not None else f"series_{index}"
                         )
-                        ctn, vln = _xml_child(sn, "cat", "xVal"), _xml_child(sn, "val", "yVal")
-                        cts = _ca(ctn, ctn is not None and _xml_tag(ctn) == "xVal")
-                        vls = _ca(vln, True)
-                        it = {"name": snm, "categories": cts, "values": vls,
-                              "point_count": len(vls)}
-                        if (en := _xml_child(sn, "errBars")) is not None:
-                            if eb := {sd: ev for sd in ("plus", "minus")
-                                      for ev in (_ca(_xml_child(en, sd), True),) if ev}:
-                                it["error_bars"] = eb
-                        ser.append(it)
-                    charts.append({"chart_file": cn, "slide": rmap.get(cn), "chart_type": ct,
-                                   "title": ti, "series": ser})
-                    bs = ser[0]["categories"] if ser else []
-                    al = bs and all((it["categories"] or bs) == bs and len(it["values"]) == len(bs)
-                                    for it in ser)
-                    hd = _dedup(["category", *[it["name"] for it in ser]]) if al else [
-                        "series", "category", "value"]
-                    rs = ([[bs[i], *[it["values"][i] for it in ser]] for i in range(len(bs))] if al
-                          else [[it["name"], it["categories"][i] if i < len(it["categories"])
-                                 else i + 1, v] for it in ser for i, v in enumerate(it["values"])])
-                    if rs:
-                        tables.append({"chart_file": cn, "slide": rmap.get(cn), "chart_title": ti,
-                            **_summarize_table(hd, rs, list(range(1, len(rs) + 1)))})
+                        cat_n = _xml_child(series_node, "cat", "xVal")
+                        val_n = _xml_child(series_node, "val", "yVal")
+                        cats = _cache(cat_n, cat_n is not None and _xml_tag(cat_n) == "xVal")
+                        vals = _cache(val_n, True)
+                        item = {"name": sname, "categories": cats, "values": vals,
+                                "point_count": len(vals)}
+                        err_n = _xml_child(series_node, "errBars")
+                        if err_n is not None:
+                            ebars = {side: ev for side in ("plus", "minus")
+                                     for ev in (_cache(_xml_child(err_n, side), True),) if ev}
+                            if ebars:
+                                item["error_bars"] = ebars
+                        series.append(item)
+                    charts.append({"chart_file": cname, "slide": rel_map.get(cname),
+                                   "chart_type": ctype, "title": title, "series": series})
+                    base = series[0]["categories"] if series else []
+                    aligned = base and all(
+                        (item["categories"] or base) == base and len(item["values"]) == len(base)
+                        for item in series)
+                    if aligned:
+                        heads = _dedup(["category", *[item["name"] for item in series]])
+                        rows = [[base[idx], *[item["values"][idx] for item in series]]
+                                for idx in range(len(base))]
+                    else:
+                        heads = ["series", "category", "value"]
+                        rows = [[item["name"],
+                             item["categories"][idx] if idx < len(item["categories"]) else idx + 1,
+                             value]
+                            for item in series for idx, value in enumerate(item["values"])]
+                    if rows:
+                        tables.append({
+                            "chart_file": cname, "slide": rel_map.get(cname), "chart_title": title,
+                            **_summarize_table(heads, rows, list(range(1, len(rows) + 1))), })
                 except Exception:
                     pass
-            nfs = sorted((n for n in nms if re.match(r"^ppt/notesSlides/notesSlide\d+\.xml$", n)),
-                         key=_ns)
-            for nn in nfs:
+            note_files = sorted(
+                (name for name in names if re.match(r"^ppt/notesSlides/notesSlide\d+\.xml$", name)),
+                key=_nstem,
+            )
+            for nname in note_files:
                 try:
-                    nr = ElementTree.fromstring(zf.read(nn))
-                    nl = [pt for sh in nr.iter() if _xml_tag(sh) == "sp"
-                          and not any(_xml_tag(x) == "ph" and x.attrib.get("type") == "sldNum"
-                                      for x in sh.iter())
-                          for pn in sh.iter() if _xml_tag(pn) == "p"
-                          for pt in ("".join((t.text or "") for t in pn.iter()
-                                             if _xml_tag(t) == "t").strip(),) if pt]
-                    if nl:
-                        sl = rmap.get(nn, _ns(nn) if _ns(nn) <= len(mbs) else None)
-                        notes.append({"slide": sl, "notes_file": nn, "text": "\n".join(nl)[:2000]})
+                    nroot = ElementTree.fromstring(archive.read(nname))
+                    nlines = [ptxt for shape in nroot.iter() if _xml_tag(shape) == "sp"
+                        and not any(_xml_tag(item) == "ph" and item.attrib.get("type") == "sldNum"
+                                    for item in shape.iter())
+                        for pnode in shape.iter() if _xml_tag(pnode) == "p"
+                        for ptxt in ("".join((tnode.text or "") for tnode in pnode.iter()
+                                             if _xml_tag(tnode) == "t").strip(),) if ptxt]
+                    if nlines:
+                        slide = rel_map.get(
+                            nname, _nstem(nname) if _nstem(nname) <= len(members) else None)
+                        notes.append(
+                            {"slide": slide, "notes_file": nname, "text": "\n".join(nlines)[:2000]}
+                        )
                 except Exception:
                     pass
     return {"paragraphs": paras[:100], "tables": tables,
-            **({} if is_doc else {"notes": notes, "charts": charts})}
+        **({} if is_doc else {"notes": notes, "charts": charts}),
+    }
 
 
 def extract_all(input_dir: Path, work_dir: Path | None = None, *, ocr_dpi: int = 220,
 ) -> dict[str, Any]:
+    """Ingest all material files and task/case inline tables into a lossless ledger."""
     root, sources, errors = Path(input_dir).resolve(), [], 0
     for full, rel_path in _walk_files(root):
         suffix, blob = full.suffix.lower(), full.read_bytes()
@@ -1314,6 +1427,7 @@ def _md_table(headers, rows, limit, max_rows):
 
 
 def _fmt_table(label, summary, limit, max_grp, prefix=""):
+    """Format a compact Markdown table summary with NA cell row IDs."""
     def _num(value):
         return (
             "-" if value is None else (f"{value:.4g}" if isinstance(value, float) else str(value))
@@ -1330,10 +1444,13 @@ def _fmt_table(label, summary, limit, max_grp, prefix=""):
         for item in summary["na_cells"]
         if item.get("kind") == "explicit" or item["column"] in scols]
     if shown:
-        output.append("NA: " + "; ".join(
-            f"{prefix}R{it['row']}({it['row_id']}):{it['column']}={it['raw_value']}"
-            if it.get("row_id") else f"{prefix}R{it['row']}:{it['column']}={it['raw_value']}"
-            for it in shown[:16]))
+        na_parts = [
+            (f"{prefix}R{item['row']}({item['row_id']}):{item['column']}={item['raw_value']}"
+             if item.get("row_id")
+             else f"{prefix}R{item['row']}:{item['column']}={item['raw_value']}")
+            for item in shown[:16]
+        ]
+        output.append("NA: " + "; ".join(na_parts))
     if rcount <= 25 and summary["rows"]:
         output.extend(_md_table(["row", *heads],
                 [[row_data["row"], *row_data["values"]] for row_data in summary["rows"]], limit,
@@ -1361,145 +1478,201 @@ def _fmt_table(label, summary, limit, max_grp, prefix=""):
 
 
 def format_compact_stdout(
-    env_profile: dict[str, Any], ledger: dict[str, Any], max_bytes: int = 6144,
-) -> str:
-    ctr, fnt = env_profile.get("contract") or {}, env_profile.get("fonts") or {}
+    env_profile: dict[str, Any], ledger: dict[str, Any], max_bytes: int = 6144, ) -> str:
+    """Format actionable environment, workorder, and source facts within `max_bytes`."""
+    ctr, fonts = env_profile.get("contract") or {}, env_profile.get("fonts") or {}
+    cjk_via_chr = bool(fonts.get("pdf_cjk_via_chromium"))
     head = [
         f"CASE: {env_profile.get('case_id', '')} | PATH: {env_profile.get('recommended_path')} "
         f"| STATUS: {ledger['parse_status']} | CJK: {bool(env_profile.get('needs_cjk'))} "
         f"| CHROMIUM: {bool(env_profile.get('chromium_ok'))}",
-        f"FONTS: latin={fnt.get('latin_recommended')} | cjk={fnt.get('cjk_recommended')} "
-        f"({fnt.get('cjk_recommended_outline')}) "
-        f"| pdf_cjk_via_chromium={bool(fnt.get('pdf_cjk_via_chromium'))}",
+        f"FONTS: latin={fonts.get('latin_recommended')} | cjk={fonts.get('cjk_recommended')} "
+        f"({fonts.get('cjk_recommended_outline')}) | pdf_cjk_via_chromium={cjk_via_chr}",
         "REQUIRED: " + (", ".join(ctr.get("required_files") or []) or "none"),
     ]
-    for lb, kn in (("OPTIONAL", "optional_files"), ("RESULT_KEYS", "expected_result_keys")):
-        if ctr.get(kn):
-            head.append(f"{lb}: " + ", ".join(ctr[kn]))
-    wo = env_profile.get("workorder")
-    wo_rel = str(wo.get("_relative_path") or "") if isinstance(wo, dict) else ""
-    if isinstance(wo, dict) and wo:
-        wj = json.dumps({k: v for k, v in wo.items() if k != "_relative_path"}, ensure_ascii=False)
-        head.append(f"WORKORDER ({wo_rel or 'workorder.json'}): {wj[:420]}")
-    out_s, has_in = "", any(i["kind"] == "inline_table" for i in ledger["sources"])
-    for lim, grp, tlm, rlm in ((48, 24, 700, 120), (30, 12, 320, 45), (18, 6, 120, 18)):
-        ls = list(head)
-        for it in ledger["sources"]:
-            rp, kd = it["relative_path"], it["kind"]
-            if it.get("parse_error"):
-                ls.append(f"## {rp} [PARSE_ERROR: {it['parse_error']}]")
-            elif kd in ("table", "inline_table"):
-                ls.extend(_fmt_table(rp, it["table"], lim, grp))
-            elif kd == "spreadsheet":
-                bk = it["spreadsheet"]
-                ls.append(f"## {rp} sheets={','.join(bk['sheet_names'])}")
-                if bk["colliding_columns"]:
-                    ls.append("COLLIDING_COLUMNS: " + "; ".join(
-                        f"{c}->{','.join(ns)}" for c, ns in bk["colliding_columns"].items()
-                    ))
-                for sn, sm in bk["sheets"].items():
-                    ls.extend(_fmt_table(f"{rp}!{sn}", sm, lim, grp, f"{sn}!"))
-            elif kd == "pdf":
-                inf = it["pdf"]
-                ls.append(f"## {rp} ({inf['page_count']}p, {len(inf['tables'])} tables, "
-                          f"ocr_degraded={inf['ocr_degraded']})")
-                for tb in inf["tables"]:
-                    sp, ep = tb["start_page"], tb["end_page"]
-                    pgs = f"p{sp}" if sp == ep else f"p{sp}-{ep}"
-                    ls.append(f"### {tb['table_id']} ({pgs}, {tb['row_count']}r) {tb['caption']}"
-                              .rstrip())
-                    ls.extend(_md_table(tb["headers"], tb["rows"], lim, rlm))
-                    ls.extend(f"FN: {n[:tlm]}" for n in tb["footnotes"][:4])
-                if inf["pdf_index"]["captions"]:
-                    ls.append("CAPTIONS: " + "; ".join(
-                        f"p{c['page']}:{c['text'][:68]}" for c in inf["pdf_index"]["captions"][:10]
-                    ))
-                if it_t := (inf["pdf_index"].get("italic_terms") or []):
-                    ls.append("ITALICS: " + ", ".join(it_t[:16]))
-                if inf.get("rendered_pages"):
-                    ls.append("RENDERED_PAGES: " + ", ".join(inf["rendered_pages"][:6]))
-                for oe in inf["ocr_pages"][:4]:
-                    ls.append(f"OCR p{oe['page']} ({oe.get('kind', 'ocr')}):\n"
-                              f"{oe['text'][:max(tlm, 900)]}")
-                if inf.get("text_pages"):
-                    ls.append("TEXT_PAGES: " + ", ".join(inf["text_pages"][:8]))
-                for pe in inf["page_texts"][:6]:
-                    pt = str(pe.get("text") or "").strip()
-                    if pt and (not inf["tables"] or re.search(r"table\s*\d|±|\d+\.\d+", pt, re.I)):
-                        ls.append(f"TEXT p{pe['page']}:\n{pt[:1400]}")
-            elif kd == "svg":
-                inf = it["svg"]
-                ls.append(f"## {rp} viewBox={inf['viewBox']} size={inf['width']}x{inf['height']}"
-                          + (" [EMBEDDED_RASTER]" if inf["has_embedded_raster"] else ""))
-                if inf["panel_ids"]:
-                    ls.append("PANELS: " + ", ".join(inf["panel_ids"][:12]))
-                if inf.get("transforms"):
-                    ls.append("TRANSFORMS: " + "; ".join(
-                        f"{t['id']}={t['transform']}" for t in inf["transforms"][:6]))
-                if inf.get("css_rules"):
-                    ls.append("CSS: " + "; ".join(
-                        f"{r['selector']}{{{r['style'][:56]}}}" for r in inf["css_rules"][:6]))
-                if inf["sample_ids"]:
-                    ls.append("IDS: " + "; ".join(
-                        f"{t}:{','.join(vs[:6])}" for t, vs in inf["sample_ids"].items()
-                    ))
-                if inf["text_items"]:
-                    ls.append("TEXTS: " + " | ".join(
-                        f"{r['id'] or 't'}={r['text'][:28]}" for r in inf["text_items"][:12]
-                    ))
-            elif kd in ("docx", "pptx"):
-                off = it["office"]
-                chs, nts = off.get("charts") or [], off.get("notes") or []
-                ls.append(f"## {rp} ({len(off['paragraphs'])}p, {len(off['tables'])}t"
-                          + (f", {len(chs)}ch, {len(nts)}n)" if kd == "pptx" else ")"))
-                ls.extend("  " + p[:tlm] for p in off["paragraphs"][:5])
-                ls.extend(f"  [note s{n.get('slide')}] {n['text'][:tlm]}" for n in nts[:4])
-                for i, sm in enumerate(off["tables"], 1):
-                    ls.extend(_fmt_table(f"{rp}#{sm.get('chart_title') or f'T{i}'}", sm, lim, grp))
-            elif kd == "json":
-                inf = it["json"]
-                if rp == wo_rel and not inf.get("tables"):
+    for label, key_name in (("OPTIONAL", "optional_files"),
+                            ("RESULT_KEYS", "expected_result_keys")):
+        if ctr.get(key_name):
+            head.append(f"{label}: " + ", ".join(ctr[key_name]))
+    workorder = env_profile.get("workorder")
+    wo_rel = str(workorder.get("_relative_path") or "") if isinstance(workorder, dict) else ""
+    if isinstance(workorder, dict) and workorder:
+        wo_body = {k: v for k, v in workorder.items() if k != "_relative_path"}
+        wo_json = json.dumps(wo_body, ensure_ascii=False)[:420]
+        head.append(f"WORKORDER ({wo_rel or 'workorder.json'}): {wo_json}")
+    rendered, has_inline = "", any(item["kind"] == "inline_table" for item in ledger["sources"])
+    for limit, groups, tlim, rlim in ((48, 24, 700, 120), (30, 12, 320, 45), (18, 6, 120, 18)):
+        lines = list(head)
+        for item in ledger["sources"]:
+            rel_path, kind = item["relative_path"], item["kind"]
+            if item.get("parse_error"):
+                lines.append(f"## {rel_path} [PARSE_ERROR: {item['parse_error']}]")
+            elif kind in ("table", "inline_table"):
+                lines.extend(_fmt_table(rel_path, item["table"], limit, groups))
+            elif kind == "spreadsheet":
+                book = item["spreadsheet"]
+                lines.append(f"## {rel_path} sheets={','.join(book['sheet_names'])}")
+                if book["colliding_columns"]:
+                    cstr = "; ".join(f"{column}->{','.join(names)}"
+                                     for column, names in book["colliding_columns"].items())
+                    lines.append("COLLIDING_COLUMNS: " + cstr)
+                for sname, summary in book["sheets"].items():
+                    lines.extend(
+                        _fmt_table(f"{rel_path}!{sname}", summary, limit, groups, f"{sname}!"))
+            elif kind == "pdf":
+                info = item["pdf"]
+                lines.append(f"## {rel_path} ({info['page_count']}p, {len(info['tables'])} tables, "
+                             f"ocr_degraded={info['ocr_degraded']})")
+                for table in info["tables"]:
+                    spg, epg = table["start_page"], table["end_page"]
+                    pages_str = f"p{spg}" if spg == epg else f"p{spg}-{epg}"
+                    hdr = f"### {table['table_id']} ({pages_str}, {table['row_count']}r) "
+                    lines.append((hdr + str(table["caption"])).rstrip())
+                    lines.extend(_md_table(table["headers"], table["rows"], limit, rlim))
+                    lines.extend(f"FN: {note[:tlim]}" for note in table["footnotes"][:4])
+                if info["pdf_index"]["captions"]:
+                    caps = "; ".join(f"p{ci['page']}:{ci['text'][:68]}"
+                                     for ci in info["pdf_index"]["captions"][:10])
+                    lines.append("CAPTIONS: " + caps)
+                italic_terms = info["pdf_index"].get("italic_terms") or []
+                if italic_terms:
+                    lines.append("ITALICS: " + ", ".join(italic_terms[:16]))
+                if info.get("rendered_pages"):
+                    lines.append("RENDERED_PAGES: " + ", ".join(info["rendered_pages"][:6]))
+                for ocr_entry in info["ocr_pages"][:4]:
+                    okind, otxt = ocr_entry.get("kind", "ocr"), ocr_entry["text"][:max(tlim, 900)]
+                    lines.append(f"OCR p{ocr_entry['page']} ({okind}):\n{otxt}")
+                if info.get("text_pages"):
+                    lines.append("TEXT_PAGES: " + ", ".join(info["text_pages"][:8]))
+                for pt_ent in info["page_texts"][:6]:
+                    ptxt = str(pt_ent.get("text") or "").strip()
+                    has_num = bool(re.search(r"table\s*\d|±|\d+\.\d+", ptxt, re.I))
+                    if ptxt and (not info["tables"] or has_num):
+                        lines.append(f"TEXT p{pt_ent['page']}:\n{ptxt[:1400]}")
+            elif kind == "svg":
+                info = item["svg"]
+                lines.append(
+                    f"## {rel_path} viewBox={info['viewBox']} size={info['width']}x{info['height']}"
+                    + (" [EMBEDDED_RASTER]" if info["has_embedded_raster"] else ""))
+                if info["panel_ids"]:
+                    lines.append("PANELS: " + ", ".join(info["panel_ids"][:12]))
+                if info.get("transforms"):
+                    trans_line = "; ".join(
+                        f"{entry['id']}={entry['transform']}" for entry in info["transforms"][:6]
+                    )
+                    lines.append("TRANSFORMS: " + trans_line[:280])
+                if info.get("css_rules"):
+                    css_line = "; ".join(
+                        f"{rule['selector']}{{{rule['style'][:56]}}}"
+                        for rule in info["css_rules"][:6]
+                    )
+                    lines.append("CSS: " + css_line[:320])
+                if info["sample_ids"]:
+                    sids = "; ".join(f"{tag_name}:{','.join(vals[:6])}"
+                                     for tag_name, vals in info["sample_ids"].items())
+                    lines.append("IDS: " + sids)
+                if info["text_items"]:
+                    tstr = " | ".join(f"{record['id'] or 't'}={record['text'][:28]}"
+                                      for record in info["text_items"][:12])
+                    lines.append("TEXTS: " + tstr)
+            elif kind in ("docx", "pptx"):
+                off = item["office"]
+                charts, notes = off.get("charts") or [], off.get("notes") or []
+                lines.append(f"## {rel_path} ({len(off['paragraphs'])}p, {len(off['tables'])}t"
+                             + (f", {len(charts)}ch, {len(notes)}n)" if kind == "pptx" else ")"))
+                lines.extend("  " + para[:tlim] for para in off["paragraphs"][:5])
+                lines.extend(
+                    f"  [note s{note.get('slide')}] {note['text'][:tlim]}" for note in notes[:4])
+                for index, summary in enumerate(off["tables"], 1):
+                    tlabel = f"{rel_path}#{summary.get('chart_title') or f'T{index}'}"
+                    lines.extend(_fmt_table(tlabel, summary, limit, groups))
+            elif kind == "json":
+                info = item["json"]
+                if rel_path == wo_rel and not info.get("tables"):
                     continue
-                ls.append(f"## {rp} json({inf['top_type']},{inf['length']}) "
-                          + ",".join(inf["top_keys"]))
-                if inf.get("metadata"):
-                    ls.append("META: " + json.dumps(inf["metadata"], ensure_ascii=False)[:tlm])
-                for tb in inf.get("tables") or []:
-                    ls.extend(_fmt_table(f"{rp}:{tb['key_path']}", tb, lim, grp))
-                if not inf.get("tables") and inf.get("preview"):
-                    ls.append("PREVIEW: " + inf["preview"][:tlm])
-            elif kd == "raster" and it.get("image"):
-                im = it["image"]
-                ls.append(f"## {rp} raster {im['width']}x{im['height']} {im['mode']}")
-            elif kd == "text":
-                ls.append(f"## {rp}: {it['text']['preview'][:tlm]}")
-                for i, tb in enumerate(it["text"].get("tables") or [], 1):
-                    ls.extend(_fmt_table(f"{rp}#T{i}", tb, lim, grp))
-        if not has_in:
-            for tb in ledger.get("inline_tables") or []:
-                sk = tb.get("key_path") or tb.get("table_index", 1)
-                ls.extend(_fmt_table(f"{tb.get('source', 'inline')}:{sk}", tb, lim, grp))
-        out_s = "\n".join(ls).strip() + "\n"
-        if len(out_s.encode("utf-8")) <= max_bytes:
-            return out_s
+                jkeys = ",".join(info["top_keys"])
+                lines.append(f"## {rel_path} json({info['top_type']},{info['length']}) {jkeys}")
+                if info.get("metadata"):
+                    lines.append("META: " + json.dumps(info["metadata"], ensure_ascii=False)[:tlim])
+                for table in info.get("tables") or []:
+                    jlabel = f"{rel_path}:{table['key_path']}"
+                    lines.extend(_fmt_table(jlabel, table, limit, groups))
+                if not info.get("tables") and info.get("preview"):
+                    lines.append("PREVIEW: " + info["preview"][:tlim])
+            elif kind == "raster" and item.get("image"):
+                img = item["image"]
+                lines.append(f"## {rel_path} raster {img['width']}x{img['height']} {img['mode']}")
+            elif kind == "text":
+                lines.append(f"## {rel_path}: {item['text']['preview'][:tlim]}")
+                for index, table in enumerate(item["text"].get("tables") or [], 1):
+                    lines.extend(_fmt_table(f"{rel_path}#T{index}", table, limit, groups))
+        if not has_inline:
+            for table in ledger.get("inline_tables") or []:
+                sub_key = table.get("key_path") or table.get("table_index", 1)
+                tag_name = f"{table.get('source', 'inline')}:{sub_key}"
+                lines.extend(_fmt_table(tag_name, table, limit, groups))
+        rendered = "\n".join(lines).strip() + "\n"
+        if len(rendered.encode("utf-8")) <= max_bytes:
+            return rendered
     kept, used = [], 0
-    for ln in out_s.splitlines():
-        bl = (ln + "\n").encode("utf-8")
-        if used + len(bl) > max_bytes:
+    for line in rendered.splitlines():
+        blob = (line + "\n").encode("utf-8")
+        if used + len(blob) > max_bytes:
             break
-        kept.append(ln)
-        used += len(bl)
+        kept.append(line)
+        used += len(blob)
     if kept:
         return "\n".join(kept) + "\n"
-    return out_s.encode()[:max_bytes].decode("utf-8", "ignore")
+    return rendered.encode()[:max_bytes].decode("utf-8", "ignore")
+
+
+def emit_draft_spec(env_profile: dict[str, Any], ledger: dict[str, Any], out_path: Path) -> Path:
+    """Write minimal starter `chart_spec.json` from first tabular source."""
+    sfile, sname, heads, ncols, gby = "", None, [], [], []
+    for item in ledger["sources"]:
+        table = item.get("table")
+        if table is None and item["kind"] == "spreadsheet" and item["spreadsheet"]["sheets"]:
+            sname = next(iter(item["spreadsheet"]["sheets"]))
+            table = item["spreadsheet"]["sheets"][sname]
+        elif table is None and item["kind"] in ("docx", "pptx") and item["office"]["tables"]:
+            table = item["office"]["tables"][0]
+        elif table is None and item["kind"] == "pdf" and item["pdf"]["tables"]:
+            sfile, heads = item["relative_path"], item["pdf"]["tables"][0]["headers"]
+            break
+        if table is not None:
+            sfile, heads, ncols = (item["relative_path"], table["headers"],
+                list(table["column_stats"]),
+            )
+            gby = table["group_summaries"][0]["group_by"] if table["group_summaries"] else []
+            break
+    if not heads and ledger.get("inline_tables"):
+        first = ledger["inline_tables"][0]
+        sfile, heads, ncols = first.get("source", ""), first["headers"], list(first["column_stats"])
+        gby = first["group_summaries"][0]["group_by"] if first["group_summaries"] else []
+    fonts, reqs = env_profile["fonts"], env_profile["contract"]["required_files"]
+    xcol = gby[0] if gby else (heads[0] if heads else "")
+    family = ((fonts["cjk_recommended"] if env_profile["needs_cjk"] else None)
+              or fonts["latin_recommended"] or "DejaVu Sans")
+    draft = {"case_id": env_profile["case_id"], "status": "draft",
+        "recommended_path": env_profile["recommended_path"], "source_file": sfile, "sheet": sname,
+        "chart_type": "grouped_bar" if len(gby) >= 2 else "bar_with_points", "x_column": xcol,
+        "y_columns": [column for column in ncols if column != xcol][:2] or heads[1:2],
+        "group_by": gby, "font_family": family,
+        "pdf_cjk_via_chromium": bool(fonts["pdf_cjk_via_chromium"]),
+        "primary_output": next((name for name in reqs if name != "result.json"), "figure.svg"),
+    }
+    _write_json(Path(out_path), draft)
+    return Path(out_path)
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point combining environment probe and source ingestion."""
     parser = argparse.ArgumentParser(description="Unified probe and source ingestion CLI.")
     for flag in ("--input-dir", "--work-dir", "--output-dir"):
         parser.add_argument(flag, required=True)
     for flag in ("--init-skeleton", "--check-chromium", "--no-chromium", "--json"):
         parser.add_argument(flag, action="store_true")
+    parser.add_argument("--emit-draft", default="")
     parser.add_argument("--max-stdout-bytes", type=int, default=6144)
     parser.add_argument("--ocr-dpi", type=int, default=220)
     args = parser.parse_args(argv)
@@ -1517,32 +1690,56 @@ def main(argv: list[str] | None = None) -> int:
     )
     profile.update(parse_status=ledger["parse_status"], ledger_path=ledger_path)
     _write_json(env_file, profile, sort_keys=True)
+    draft = (emit_draft_spec(profile, ledger, Path(args.emit_draft)).resolve().as_posix()
+             if args.emit_draft else None)
     if args.json:
         sys.stdout.write(json.dumps({"case_id": profile["case_id"],
                     "recommended_path": profile["recommended_path"],
                     "parse_status": ledger["parse_status"], "needs_cjk": profile["needs_cjk"],
                     "file_count": ledger["file_count"], "error_count": ledger["error_count"],
                     "env_profile_path": env_file.as_posix(), "ledger_path": ledger_path,
+                    "draft_spec_path": draft,
                 }, ensure_ascii=False, indent=2,
             )
             + "\n")
     else:
         sys.stdout.write(format_compact_stdout(profile, ledger, max_bytes=args.max_stdout_bytes))
-        srcs = ledger.get("sources") or []
-        has_pdf = any(s.get("kind") == "pdf" for s in srcs)
-        rtbls = [n for n in ((profile.get("contract") or {}).get("required_files") or [])
-                 if n.lower().endswith(".json") and "table" in Path(n).name.lower()]
-        lpdf = any(s.get("kind") == "pdf" and int((s.get("pdf") or {}).get("page_count") or 0) >= 3
-                   for s in srcs)
-        if has_pdf and (rtbls or lpdf):
-            pfx = out_dir.as_posix().rstrip("/") or "<OUT>"
-            pfx = "<OUT>" if pfx == "." else pfx
-            act = (f"Write {', '.join(f'{pfx}/{n.lstrip(chr(47))}' for n in rtbls)} ALONE first"
-                   if rtbls else "Extract PDF tables first")
+        sources = ledger.get("sources") or []
+        has_pdf = any(item.get("kind") == "pdf" for item in sources)
+        req_files = (profile.get("contract") or {}).get("required_files") or []
+        req_tables = [
+            fname for fname in req_files
+            if fname.lower().endswith(".json") and "table" in Path(fname).name.lower()
+        ]
+        if not req_tables and isinstance(profile.get("workorder"), dict):
+            wo_text = json.dumps(profile["workorder"], ensure_ascii=False)
+            seen_mats = {item.get("relative_path", "") for item in sources}
+            for match in re.findall(r'"([A-Za-z0-9_./-]*table[A-Za-z0-9_.-]*\.json)"', wo_text, re.I):
+                cleaned = re.sub(
+                    r"^(?:\./|/?app/output/|/?output/)+", "", match.replace("\\", "/")
+                ).lstrip("/")
+                if (cleaned and not cleaned.lower().startswith("materials/")
+                        and cleaned not in seen_mats and cleaned not in req_tables):
+                    req_tables.append(cleaned)
+        long_pdf = any(
+            item.get("kind") == "pdf" and int((item.get("pdf") or {}).get("page_count") or 0) >= 3
+            for item in sources
+        )
+        out_prefix = out_dir.as_posix().rstrip("/") or "<OUT>"
+        out_prefix = "<OUT>" if out_prefix == "." else out_prefix
+        if has_pdf and (req_tables or long_pdf):
+            table_paths = ", ".join(f"{out_prefix}/{name.lstrip('/')}" for name in req_tables)
+            action_hint = (
+                f"Write {table_paths} ALONE first" if req_tables else "Extract PDF tables first"
+            )
             sys.stdout.write(
-                f"NEXT (1-FILE-PER-TURN <16k): {act}, copying source_quote verbatim from "
+                f"NEXT (1-FILE-PER-TURN <16k): {action_hint}, copying source_quote verbatim from "
                 "work/pdf_pages/page_*.txt preserving ± exactly; write chart_spec.json + "
-                "result_meta.json in the NEXT turn.\n")
+                "result_meta.json in the NEXT turn.\n"
+            )
+        elif req_tables:
+            table_paths = ", ".join(f"{out_prefix}/{name.lstrip('/')}" for name in req_tables)
+            sys.stdout.write(f"TABLE_OUTPUT: {table_paths}\n")
     return 0
 
 

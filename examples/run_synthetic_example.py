@@ -1,6 +1,11 @@
-"""Self-contained synthetic declarative workflow demo for source-value-charts v4.1.1.
+"""Self-contained synthetic example for source-value-charts v4.0.0.
 
-Runs ingest.py -> chart_tool.py run --verify on synthetic CSV (incl. 0.0 & NA).
+Demonstrates the complete declarative workflow using synthetic data only:
+1. Writes a synthetic CSV containing true 0.0 and NA cells.
+2. Runs scripts/ingest.py to build env_profile.json and source_ledger.json.
+3. Builds a 2-panel figure via scripts/chart_tool.py run --spec ... --verify.
+4. Emits standalone build_synthetic.py, editable SVG/PDF/PNG, element_mapping.json,
+   and contract-complete result.json with zero skill imports in the emitted script.
 """
 from __future__ import annotations
 

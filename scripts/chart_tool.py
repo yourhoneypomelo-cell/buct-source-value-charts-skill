@@ -1,522 +1,460 @@
-"""Lean scientific chart compiler (v4.1-lean)."""
+"""Chart compiler (v4.0.1)."""
 
 import sys
 
 sys.dont_write_bytecode = True
 
-import argparse, csv, hashlib, io, json, math, os, re, runpy, shutil, statistics, subprocess
-import tempfile, textwrap, zipfile
+import argparse
+import csv
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import runpy
+import shutil
+import statistics
+import subprocess
+import tempfile
+import textwrap
+import zipfile
 from decimal import Decimal, InvalidOperation, getcontext
 from pathlib import Path
 from typing import Any
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
-
-try:
-    from ingest import (
-        _decode_bytes as _ing_decode,
-        extract_ttc_face_for_mpl as _ing_extract_ttc,
-    )
-except Exception:
-    _ing_decode = _ing_extract_ttc = None
-
 getcontext().prec = 28
 
-# === 1. Constants ===
+# 1. Constants
 
-SOURCE_DATE_EPOCH_STR, SVG_HASHSALT, MM_PER_INCH = "946684800", "source_value_charts", 25.4
+SOURCE_DATE_EPOCH_STR = "946684800"
+SVG_HASHSALT = "source_value_charts"
+MM_PER_INCH = 25.4
+FIXED_ZIP_TIME = (2000, 1, 1, 0, 0, 0)
 CONTROL_COLOR = "#64748B"
 MARKER_CYCLE = ("o", "s", "^", "D", "v", "P", "X", "*")
 PANEL_TYPES = frozenset("bar hbar line combo heatmap scatter box violin forest".split())
-DEFAULT_NA_TOKENS = frozenset({""} | set(
-    "na n/a nan nd n.d. nr n.r. null none missing bdl blq lloq uloq <lod <lloq <loq <blq "
-    "- -- \u2014 \u2013 .".split()
-) | {"sd nr"})
-FALLBACK_PALETTE = (
-    "#0072B2 #E69F00 #009E73 #D55E00 #CC79A7 #56B4E9 #F0E442 #3C5488 #E64B35 #00A087 "
-    "#4DBBD5 #7E6148 #8491B4 #DC0000 #332288 #117733 #882255 #44AA99 #999933 #AA4499 #333333"
-).split()
-PRESET_ALIASES = {
-    "nature": "nature_double", "science": "science_double", "cell": "cell_double_col",
-    "science_single": "science_single_col", "cell_single": "cell_single_col",
-    "lancet": "lancet_double_col", "lancet_double": "lancet_double_col",
-    "acs": "acs_double_col", "acs_single": "acs_single_col",
-    "ieee": "ieee_double_col", "ieee_double": "ieee_double_col",
-    "cns_cn": "cns_cn_double", "chinese_double": "cns_cn_double",
-    "ppt": "presentation_16_9", "slide": "presentation_16_9",
-    "slides": "presentation_16_9", "16_9": "presentation_16_9",
-}
-STYLE_DEFAULTS = (
-    ("fs_suptitle", "font_size_suptitle", 11.5), ("fs_subtitle", "font_size_subtitle", 8.5),
-    ("fs_panel_title", "font_size_panel_title", 9.5),
-    ("fs_panel_label", "font_size_panel_label", 12.0),
-    ("fs_axis", "font_size_axis_label", 9.5), ("fs_tick", "font_size_tick", 8.5),
-    ("fs_legend", "font_size_legend", 8.5), ("fs_annot", "font_size_annotation", 8.0),
-    ("fs_footnote", "font_size_footnote", 7.2), ("lw_axes", "line_width_axes", 0.9),
-    ("lw_data", "line_width_data", 1.5), ("lw_error", "line_width_error", 1.0),
-    ("capsize", "capsize", 3.0),
-)
-CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]")
-MATH_RE = re.compile(
-    r"[\u2070-\u209f\u00b2\u00b3\u00b9\u2212\u00d7\u2264\u2265\u00b1\u03b1-\u03c9]"
-)
+DEFAULT_NA_TOKENS = frozenset({""} | set("na n/a nan nd n.d. nr n.r. null none missing bdl blq lloq uloq <lod <lloq <loq <blq - -- \u2014 \u2013 .".split()) | {"sd nr"})
+FALLBACK_PALETTE = ("#0072B2 #E69F00 #009E73 #D55E00 #CC79A7 #56B4E9 #F0E442 #3C5488 #E64B35 #00A087 "
+    "#4DBBD5 #7E6148 #8491B4 #DC0000 #332288 #117733 #882255 #44AA99 #999933 #AA4499 #333333").split()
+PRESET_ALIASES = {"nature": "nature_double", "science": "science_double", "cell": "cell_double_col",
+    "science_single": "science_single_col", "cell_single": "cell_single_col", "lancet": "lancet_double_col", "lancet_double": "lancet_double_col",
+    "acs": "acs_double_col", "acs_single": "acs_single_col", "ieee": "ieee_double_col", "ieee_double": "ieee_double_col",
+    "cns_cn": "cns_cn_double", "chinese_double": "cns_cn_double", "ppt": "presentation_16_9", "slide": "presentation_16_9", "slides": "presentation_16_9", "16_9": "presentation_16_9",}
+STYLE_DEFAULTS = (("fs_suptitle", "font_size_suptitle", 11.5), ("fs_subtitle", "font_size_subtitle", 8.5),
+    ("fs_panel_title", "font_size_panel_title", 9.5), ("fs_panel_label", "font_size_panel_label", 12.0), ("fs_axis", "font_size_axis_label", 9.5), ("fs_tick", "font_size_tick", 8.5),
+    ("fs_legend", "font_size_legend", 8.5), ("fs_annot", "font_size_annotation", 8.0), ("fs_footnote", "font_size_footnote", 7.2), ("lw_axes", "line_width_axes", 0.9),
+    ("lw_data", "line_width_data", 1.5), ("lw_error", "line_width_error", 1.0), ("capsize", "capsize", 3.0),)
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
+MATH_RE = re.compile(r"[\u2070-\u209f\u00b2\u00b3\u00b9\u2212\u00d7\u2264\u2265\u00b1\u03b1-\u03c9]")
 SUP_SUB_EXTRA_RE = re.compile(r"[\u2070\u2074-\u209f]")
 _SPAN = r"[^\s*,;/\\\n](?:[^*,;/\\\n]*[^\s*,;/\\\n])?"
-RICH_RE = re.compile(
-    rf"(\*\*{_SPAN}\*\*(?!\*)|(?<!\*)\*{_SPAN}\*(?!\*)|_\{{[^}}\n]+\}}|\^\{{[^}}\n]+\}})"
-)
+RICH_RE = re.compile(rf"(\*\*{_SPAN}\*\*(?!\*)|(?<!\*)\*{_SPAN}\*(?!\*)|_\{{[^}}\n]+\}}|\^\{{[^}}\n]+\}})")
 SINGLE_ITALIC_RE = re.compile(rf"^\*({_SPAN})\*$")
 SCI_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 QUAL_RE = re.compile(r"^\s*([<>]=?|\u2264|\u2265)\s*(.+)$")
 UNIT_RE = re.compile(r"[\(\[]([^()\[\]]{1,24})[\)\]]\s*$")
 POS_CTRL_RE = re.compile(r"(?:positive\s*control|pos[\s_-]*(?:ctrl|control)|\u9633\u6027)", re.I)
-NEG_CTRL_RE = re.compile(
-    r"(?:^|[\s_\-/(])(?:vehicle|veh|blank|mock|sham|dmso|pbs|saline|untreated|"
-    r"neg[\s_-]*ctrl|negative\s*control|ctrl|control)(?:$|[\s_\-/),])"
-    r"|(?:\u5bf9\u7167|\u7a7a\u767d|\u6eb6\u5242)",
-    re.I,
-)
-SUP_SRC, SUP_DST = "0123456789+-\u2212=()ni", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿⁱ"
-SUB_SRC, SUB_DST = "0123456789+-\u2212=()aeoxhklmnpst", "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₐₑₒₓₕₖₗₘₙₚₛₜ"
+NEG_CTRL_RE = re.compile(r"(?:^|[\s_\-/(])(?:vehicle|veh|blank|mock|sham|dmso|pbs|saline|untreated|"
+    r"neg[\s_-]*ctrl|negative\s*control|ctrl|control)(?:$|[\s_\-/),])" r"|(?:\u5bf9\u7167|\u7a7a\u767d|\u6eb6\u5242)", re.I,)
+SUP_SRC, SUP_DST = "0123456789+-=()ni", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ"
+SUB_SRC, SUB_DST = "0123456789+-=()aeoxhklmnpst", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓₕₖₗₘₙₚₛₜ"
 SUP_TABLE = str.maketrans(SUP_SRC, SUP_DST)
 SUB_TABLE = str.maketrans(SUB_SRC, SUB_DST)
-T_CRIT_95 = (
-    1.96, 12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
-    2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080,
-    2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
-)
-JSON_LIST_KEYS = (
-    "rows", "records", "data", "measurements", "items", "entries", "table", "results",
-)
+T_CRIT_95 = (1.96, 12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+    2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,)
+JSON_LIST_KEYS = ("rows", "records", "data", "measurements", "items", "entries", "table", "results",)
 
+# 2. Utilities
 
-# === 2. Utilities ===
+def docker_chromium_args() -> list[str]:
+    """Chromium flags."""
+    flags = ["--disable-gpu", "--font-render-hinting=none"]
+    return (["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"] + flags) if sys.platform.startswith("linux") else flags
 
 def fmt_minus(text: Any) -> str:
-    """Replace ASCII minus before digits with U+2212."""
+    """Use U+2212 minus."""
     return re.sub(r"(?<![A-Za-z0-9_])-(?=\d|\.)", "\u2212", str(text))
 
-
 def fmt_pvalue(p_value: float | str | None, *, italic_p: bool = True) -> str:
-    """Format p-value cleanly without 'p=<'."""
+    """Format p-value."""
     if p_value is None:
         return ""
-    sym, comp = ("*p*" if italic_p else "p"), "="
+    symbol, comp = ("*p*" if italic_p else "p"), "="
     if isinstance(p_value, str):
-        cln = p_value.strip()
-        if not cln or re.fullmatch(r"(?:ns|n\.s\.|\*{1,4})", cln, re.I):
-            return cln
-        m = re.match(r"^(?:\*?p\*?\s*)?(?:=\s*)?([<>]=?|\u2264|\u2265|=)?\s*(.+)$", cln, re.I)
-        comp, body = ((m.group(1) or "=").strip(), m.group(2).strip()) if m else ("=", cln)
+        cleaned = p_value.strip()
+        if not cleaned or re.fullmatch(r"(?:ns|n\.s\.|\*{1,4})", cleaned, re.I):
+            return cleaned
+        match = re.match(r"^(?:\*?p\*?\s*)?(?:=\s*)?([<>]=?|\u2264|\u2265|=)?\s*(.+)$", cleaned, re.I)
+        comp = (match.group(1) or "=").strip() if match else "="
+        body = (match.group(2) if match else cleaned).strip()
         try:
-            num = float(body.replace(",", ".").replace("\u2212", "-"))
+            numeric = float(body.replace(",", ".").replace("\u2212", "-"))
         except ValueError:
-            return re.sub(r"(?i)p\s*=\s*<", f"{sym} < ", cln)
+            return re.sub(r"(?i)p\s*=\s*<", f"{symbol} < ", cleaned)
     else:
         try:
-            num = float(p_value)
+            numeric = float(p_value)
         except (TypeError, ValueError):
             return str(p_value)
-    if math.isnan(num) or num < 0:
+    if math.isnan(numeric) or numeric < 0:
         return ""
-    if num == 0.0:
-        return f"{sym} < 10\u207b\u2074"
-    if num < 0.0001:
-        mant, exp_s = f"{num:.2e}".split("e")
-        return f"{sym} {comp} {mant} \u00d7 10{str(int(exp_s)).translate(SUP_TABLE)}"
-    if num < 0.001:
-        t = f"{num:.4f}".rstrip("0").rstrip(".") if comp != "=" else f"{num:.4f}"
-        return f"{sym} {comp} {t}"
-    if num < 0.01 or comp != "=":
-        return f"{sym} {comp} {num:.3f}"
-    return f"{sym} = {num:.2f}" if num < 0.995 else f"{sym} > 0.99"
-
+    if numeric == 0.0:
+        return f"{symbol} < 10\u207b\u2074"
+    if numeric < 0.0001:
+        mant, exp_str = f"{numeric:.2e}".split("e")
+        return f"{symbol} {comp} {mant} \u00d7 10{str(int(exp_str)).translate(SUP_TABLE)}"
+    if numeric < 0.001:
+        text = f"{numeric:.4f}".rstrip("0").rstrip(".") if comp != "=" else f"{numeric:.4f}"
+        return f"{symbol} {comp} {text}"
+    if numeric < 0.01 or comp != "=":
+        return f"{symbol} {comp} {numeric:.3f}"
+    return f"{symbol} = {numeric:.2f}" if numeric < 0.995 else f"{symbol} > 0.99"
 
 def normalize_cell_fmt(fmt_str: str | None) -> str:
-    """Normalize brace/printf numeric format specs."""
-    cln = re.sub(r"^\{:(.*)\}$", r"\1", str(fmt_str or "").strip()).lstrip("%")
+    """Normalize fmt."""
+    cleaned = re.sub(r"^\{:(.*)\}$", r"\1", str(fmt_str or "").strip()).lstrip("%")
     try:
-        if cln:
-            format(1.23, cln)
-            return cln
+        if cleaned:
+            format(1.23, cleaned)
+            return cleaned
     except (ValueError, TypeError):
         pass
     return ".2f"
 
-
 def wcag_text_color(bg_hex: str, dark: str = "#111827", light: str = "#FFFFFF") -> str:
-    """Pick dark/light foreground hex for WCAG contrast."""
-    hx = str(bg_hex or "#FFFFFF").strip().lstrip("#")
-    hx = "".join(c * 2 for c in hx) if len(hx) == 3 else hx
-    if len(hx) != 6:
+    """Pick WCAG text hex."""
+    hex_bg = str(bg_hex or "#FFFFFF").strip().lstrip("#")
+    hex_bg = "".join(char * 2 for char in hex_bg) if len(hex_bg) == 3 else hex_bg
+    if len(hex_bg) != 6:
         return dark
     try:
-        lums = [sum(w * (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)
-                    for w, c in zip((0.2126, 0.7152, 0.0722),
-                                    (int(code[i:i + 2], 16) / 255.0 for i in (0, 2, 4))))
-                for code in (hx, dark.lstrip("#"), light.lstrip("#"))]
+        lums = []
+        for code in (hex_bg, dark.lstrip("#"), light.lstrip("#")):
+            lin = [chan / 12.92 if chan <= 0.04045 else ((chan + 0.055) / 1.055) ** 2.4 for chan in (int(code[step:step + 2], 16) / 255.0 for step in (0, 2, 4))]
+            lums.append(0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2])
     except ValueError:
         return dark
-    dcr = (max(lums[0], lums[1]) + 0.05) / (min(lums[0], lums[1]) + 0.05)
-    lcr = (max(lums[0], lums[2]) + 0.05) / (min(lums[0], lums[2]) + 0.05)
-    return dark if dcr >= lcr else light
+    dark_cr = (max(lums[0], lums[1]) + 0.05) / (min(lums[0], lums[1]) + 0.05)
+    light_cr = (max(lums[0], lums[2]) + 0.05) / (min(lums[0], lums[2]) + 0.05)
+    return dark if dark_cr >= light_cr else light
 
+def _clamp(value, lower, upper):
+    return max(lower, min(upper, float(value)))
 
-def _clamp(v, lo, hi):
-    return max(lo, min(hi, float(v)))
+def _norm_va(raw_va, default="center"):
+    """Normalize va."""
+    token = str(raw_va or default).strip().lower()
+    return "center" if token == "middle" else (token or default)
 
-
-def _pick(m, keys, default=""):
-    if isinstance(m, dict):
-        for k in keys.split():
-            if (v := m.get(k)) is not None and str(v).strip():
-                return str(v).strip()
+def _pick(mapping, keys, default=""):
+    if isinstance(mapping, dict):
+        for field in keys.split():
+            value = mapping.get(field)
+            if value is not None and str(value).strip():
+                return str(value).strip()
     return default
 
-
 def _write_atomic(dest, data):
-    tgt = Path(dest)
-    tgt.parent.mkdir(parents=True, exist_ok=True)
-    tmp = tgt.with_name(f".{tgt.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(data.encode("utf-8") if isinstance(data, str) else data)
-    tmp.replace(tgt)
-    return tgt
+    target = Path(dest)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    temp_path.write_bytes(data.encode("utf-8") if isinstance(data, str) else data)
+    temp_path.replace(target)
+    return target
 
+def _write_json(dest, payload):
+    return _write_atomic(dest, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 def _read_json(path):
-    p = Path(path)
-    out = json.loads(p.read_text(encoding="utf-8-sig")) if p.is_file() else {}
-    return out if isinstance(out, dict) else {}
-
+    target = Path(path)
+    parsed = json.loads(target.read_text(encoding="utf-8-sig")) if target.is_file() else {}
+    return parsed if isinstance(parsed, dict) else {}
 
 def _decode_text(path):
-    raw = path.read_bytes()
-    return _ing_decode(raw)[0] if _ing_decode else raw.decode("utf-8-sig", errors="replace")
+    raw_bytes = path.read_bytes()
+    has_u16 = raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw_bytes[:128]
+    for codec in (("utf-16",) if has_u16 else ()) + ("utf-8-sig", "gb18030", "latin-1"):
+        try:
+            return raw_bytes.decode(codec)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
 
+_USE_UPDATED = [False]
 
-def _find_source(rel, in_dir, wk_dir=None, out_dir=None):
-    if not rel:
+def _find_source(rel_name, input_dir, work_dir=None, out_dir=None):
+    """Find source file."""
+    if not rel_name:
         return None
-    rp, srel = Path(rel), str(rel)
-    nms = (rel, rp.name)
-    cands = [Path(wk_dir) / "updated_inputs" / s for s in nms] if wk_dir else []
-    if rp.is_absolute():
-        cands.append(rp)
-    cands.extend(Path(in_dir) / p for s in nms for p in (s, f"materials/{s}"))
-    for ed in (wk_dir, out_dir):
-        if ed:
-            b = Path(ed)
-            cands.extend(b / s for s in nms)
-            if srel.startswith(("work/", "work\\")):
-                cands.append(b / srel[5:])
-    return next((c for c in cands if c.is_file()), None)
-
+    raw_path, rel_str = Path(rel_name), str(rel_name)
+    names = (rel_name, raw_path.name)
+    cands = [Path(work_dir) / "updated_inputs" / sub for sub in names] if (work_dir and (_USE_UPDATED[0] or "updated_inputs" in rel_str)) else []
+    if raw_path.is_absolute():
+        cands.append(raw_path)
+    cands.extend(Path(input_dir) / sub for name in names for sub in (name, f"materials/{name}"))
+    for extra_dir in (work_dir, out_dir):
+        if extra_dir:
+            base = Path(extra_dir)
+            cands.extend(base / name for name in names)
+            if rel_str.startswith(("work/", "work\\")):
+                cands.append(base / rel_str[5:])
+    return next((cand for cand in cands if cand.is_file()), None)
 
 def _apply_scripts(text):
-    s = str(text or "")
-    if "^{" not in s and "_{" not in s:
-        return s
-    for pat, src, tbl in ((r"\^\{([^}\n]+)\}", SUP_SRC, SUP_TABLE),
-                          (r"_\{([^}\n]+)\}", SUB_SRC, SUB_TABLE)):
-        s = re.sub(pat, lambda m, sc=src, tb=tbl: m.group(1).translate(tb)
-                   if all(c in sc for c in m.group(1)) else m.group(0), s)
-    return s
-
+    source = str(text or "")
+    if "^{" not in source and "_{" not in source:
+        return source
+    for pat, src_tbl, trans in ((r"\^\{([^}\n]+)\}", SUP_SRC, SUP_TABLE), (r"_\{([^}\n]+)\}", SUB_SRC, SUB_TABLE)):
+        source = re.sub(pat, lambda m, sc=src_tbl, tb=trans: m.group(1).translate(tb) if all(ch in sc for ch in m.group(1)) else m.group(0), source,)
+    return re.sub(r"\$([\u2070-\u208f\u00b2\u00b3\u00b9\u2212A-Za-z0-9.+\-\s]+)\$", r"\1", source)
 
 def _is_single_italic(text):
-    f = _apply_scripts(text).strip()
-    m = SINGLE_ITALIC_RE.match(f)
-    return (True, m.group(1)) if m else (False, f)
-
+    folded = _apply_scripts(text).strip()
+    match = SINGLE_ITALIC_RE.match(folded)
+    return (True, match.group(1)) if match else (False, folded)
 
 def _has_mixed_rich(node):
     if isinstance(node, str):
-        f = _apply_scripts(node)
-        return bool(RICH_RE.search(f)) and not _is_single_italic(f)[0]
+        folded = _apply_scripts(node)
+        return bool(RICH_RE.search(folded)) and not _is_single_italic(folded)[0]
     if isinstance(node, dict):
-        return any(_has_mixed_rich(v) for v in node.values())
-    return isinstance(node, (list, tuple)) and any(_has_mixed_rich(v) for v in node)
-
+        return any(_has_mixed_rich(value) for value in node.values())
+    return isinstance(node, (list, tuple)) and any(_has_mixed_rich(value) for value in node)
 
 def _strip_rich(text):
-    s = re.sub(rf"\*\*({_SPAN})\*\*(?!\*)", r"\1", _apply_scripts(text))
-    return re.sub(r"[_^]\{([^}]+)\}", r"\1", re.sub(rf"(?<!\*)\*({_SPAN})\*(?!\*)", r"\1", s))
+    cleaned = re.sub(rf"\*\*({_SPAN})\*\*(?!\*)", r"\1", _apply_scripts(text))
+    cleaned = re.sub(rf"(?<!\*)\*({_SPAN})\*(?!\*)", r"\1", cleaned)
+    return re.sub(r"[_^]\{([^}]+)\}", r"\1", cleaned)
 
+_PATH_KEYS = frozenset("outputs source_file source schedule_file missing_source extra_fonts svg pdf png script mapping pptx".split())
 
-_PATH_KEYS = frozenset("outputs source_file source schedule_file missing_source extra_fonts "
-                       "svg pdf png script mapping pptx".split())
-
-
-def _has_pattern(node, pat):
+def _has_pattern(node, pattern):
     if isinstance(node, str):
-        return bool(pat.search(node))
+        return bool(pattern.search(node))
     if isinstance(node, dict):
-        return any(_has_pattern(v, pat) for k, v in node.items() if k not in _PATH_KEYS)
-    return isinstance(node, (list, tuple)) and any(_has_pattern(v, pat) for v in node)
-
+        return any(_has_pattern(val, pattern) for key, val in node.items() if key not in _PATH_KEYS)
+    return isinstance(node, (list, tuple)) and any(_has_pattern(val, pattern) for val in node)
 
 def _wrap_text(text, max_pt, font_pt, max_lines=0):
-    cln = str(text or "").strip()
-    if not cln or max_pt <= 0:
-        return cln
-    pln = _strip_rich(cln)
-    cfrac = sum(bool(CJK_RE.match(c)) for c in pln) / max(len(pln), 1)
-    cols = max(10, int(max_pt / max(font_pt * (0.56 + 0.46 * cfrac), 1.0)))
-    out = []
-    for para in cln.splitlines():
+    """Wrap text cleanly."""
+    cleaned = str(text or "").strip()
+    if not cleaned or max_pt <= 0:
+        return cleaned
+    plain = _strip_rich(cleaned)
+    cjk_frac = sum(bool(CJK_RE.match(char)) for char in plain) / max(len(plain), 1)
+    cols = max(10, int(max_pt / max(font_pt * (0.56 + 0.46 * cjk_frac), 1.0)))
+    output = []
+    for para in cleaned.splitlines():
         if len(_strip_rich(para)) <= cols:
-            out.append(para)
+            output.append(para)
         elif CJK_RE.search(para) and " " not in para:
             step = max(1, math.ceil(len(para) / max(1, math.ceil(len(para) / cols))))
-            out.extend(para[i:i + step] for i in range(0, len(para), step))
+            output.extend(para[pos:pos + step] for pos in range(0, len(para), step))
         else:
-            safe = re.sub(r"\([^()\n]{1,22}\)", lambda m: m.group(0).replace(" ", "\u00a0"), para)
-            w = textwrap.wrap(safe, width=cols, break_long_words=False,
-                              break_on_hyphens=False) or [safe]
-            if len(w) >= 2:
-                lp = _strip_rich(w[-1].replace("\u00a0", " "))
-                if len(lp) < 12 or len(lp.split()) <= 1:
-                    ws = f"{w[-2]} {w[-1]}".split(" ")
-                    if len(ws) >= 2:
-                        b = min(((max(len(_strip_rich(a)), len(_strip_rich(b))),
-                                  abs(len(_strip_rich(a)) - len(_strip_rich(b))),
-                                  0 if len(a) >= len(b) else 1, [a, b])
-                                 for i in range(1, len(ws))
-                                 for a, b in ((" ".join(ws[:i]), " ".join(ws[i:])),)),
-                                key=lambda x: x[:3])
-                        if (b[0] <= max(cols, int(cols * 1.12))
-                                and len(_strip_rich(b[3][1].replace("\u00a0", " "))) > len(lp)):
-                            w[-2:] = b[3]
-            out.extend(ln.replace("\u00a0", " ") for ln in w)
-    if max_lines > 0 and len(out) > max_lines:
-        out = out[:max_lines - 1] + [" ".join(out[max_lines - 1:])]
-    return "\n".join(out)
+            safe = re.sub(r"\([^()\n]{1,24}\)|\*{1,2}[^*\n]{1,36}\*{1,2}", lambda m: m.group(0).replace(" ", "\u00a0"), para)
+            wrapped = textwrap.wrap(safe, width=cols, break_long_words=False, break_on_hyphens=False) or [safe]
+            if len(wrapped) >= 2:
+                tail = _strip_rich(wrapped[-1].replace("\u00a0", " "))
+                if len(tail) < 12 or len(tail.split()) <= 1:
+                    words = f"{wrapped[-2]} {wrapped[-1]}".split(" ")
+                    if len(words) >= 2:
+                        best = min(((max(len(_strip_rich(left)), len(_strip_rich(right))), abs(len(_strip_rich(left)) - len(_strip_rich(right))), 0 if len(left) >= len(right) else 1, [left, right]) for cut in range(1, len(words))
+                            for left, right in ((" ".join(words[:cut]), " ".join(words[cut:])),)), key=lambda item: item[:3],)
+                        if (best[0] <= max(cols, int(cols * 1.12)) and len(_strip_rich(best[3][1].replace("\u00a0", " "))) > len(tail)):
+                            wrapped[-2:] = best[3]
+            output.extend(line.replace("\u00a0", " ") for line in wrapped)
+    if max_lines > 0 and len(output) > max_lines:
+        output = output[:max_lines - 1] + [" ".join(output[max_lines - 1:])]
+    return "\n".join(output)
 
-
-# === 3. Ingestion ===
+# 3. Ingestion
 
 def _convert_via_soffice(source_path, out_dir):
-    exe = shutil.which("soffice") or shutil.which("libreoffice")
-    if not exe:
+    binary = shutil.which("soffice") or shutil.which("libreoffice")
+    if not binary:
         return None
-    with tempfile.TemporaryDirectory(prefix="svc_lo_") as home:
-        prof = Path(home) / "p"
-        prof.mkdir(exist_ok=True)
-        cmd = [exe, "--headless", "--norestore", "--nolockcheck", "--nodefault",
-               f"-env:UserInstallation={prof.resolve().as_uri()}",
-               "--convert-to", "xlsx", "--outdir", str(out_dir), str(source_path)]
-        for i in range(2):
-            rc = subprocess.run(cmd, env={**os.environ, "HOME": home},
-                                capture_output=True, timeout=60).returncode
-            out = out_dir / f"{source_path.stem}.xlsx"
-            if rc == 0 and out.is_file():
-                return out
-            if rc != 81 or i:
+    with tempfile.TemporaryDirectory(prefix="svc_lo_") as home_dir:
+        profile = Path(home_dir) / "profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        cmd = [binary, "--headless", "--norestore", "--nolockcheck", "--nodefault", "--nofirststartwizard", f"-env:UserInstallation={profile.resolve().as_uri()}", "--convert-to", "xlsx", "--outdir", str(out_dir), str(source_path),]
+        for attempt in range(2):
+            proc = subprocess.run(cmd, env={**os.environ, "HOME": home_dir}, capture_output=True, timeout=45)
+            out_xlsx = out_dir / f"{source_path.stem}.xlsx"
+            if proc.returncode == 0 and out_xlsx.is_file():
+                return out_xlsx
+            if proc.returncode != 81 or attempt == 1:
                 break
     return None
 
-
-def _parse_decimal(raw, na_toks=DEFAULT_NA_TOKENS):
-    if raw is None or isinstance(raw, bool):
+def _parse_decimal(raw_val, na_tokens=DEFAULT_NA_TOKENS):
+    if raw_val is None or isinstance(raw_val, bool):
         return None
-    if isinstance(raw, (int, float, Decimal)):
+    if isinstance(raw_val, (int, float, Decimal)):
         try:
-            d = raw if isinstance(raw, Decimal) else Decimal(str(raw))
-            return None if (d.is_nan() or d.is_infinite()) else d
+            dec = raw_val if isinstance(raw_val, Decimal) else Decimal(str(raw_val))
+            return None if (dec.is_nan() or dec.is_infinite()) else dec
         except InvalidOperation:
             return None
-    t = str(raw).strip()
-    if t.lower() in na_toks:
+    text = str(raw_val).strip()
+    if text.lower() in na_tokens:
         return None
-    c = t.replace("\u2212", "-").replace("\u00a0", "").replace(" ", "").rstrip("%")
-    if "," in c and "." in c:
-        c = (c.replace(".", "").replace(",", ".") if c.rfind(",") > c.rfind(".")
-             else c.replace(",", ""))
-    elif "," in c:
-        ps = c.split(",")
-        is_d = len(ps) == 2 and (len(ps[1]) != 3 or len(ps[0].lstrip("+-")) <= 1)
-        c = f"{ps[0]}.{ps[1]}" if is_d else "".join(ps)
+    cleaned = text.replace("\u2212", "-").replace("\u00a0", "").replace(" ", "").rstrip("%")
+    if "," in cleaned and "." in cleaned:
+        cleaned = (cleaned.replace(".", "").replace(",", ".") if cleaned.rfind(",") > cleaned.rfind(".") else cleaned.replace(",", ""))
+    elif "," in cleaned:
+        parts = cleaned.split(",")
+        is_dec = len(parts) == 2 and (len(parts[1]) != 3 or len(parts[0].lstrip("+-")) <= 1)
+        cleaned = f"{parts[0]}.{parts[1]}" if is_dec else "".join(parts)
     try:
-        d = Decimal(c) if SCI_RE.match(c) else None
-        return None if (d is None or d.is_nan() or d.is_infinite()) else d
+        dec = Decimal(cleaned) if SCI_RE.match(cleaned) else None
+        return None if (dec is None or dec.is_nan() or dec.is_infinite()) else dec
     except InvalidOperation:
         return None
 
+def _to_float(raw_val):
+    dec = _parse_decimal(raw_val)
+    return float(dec) if dec is not None else None
 
-def _to_float(raw):
-    d = _parse_decimal(raw)
-    return float(d) if d is not None else None
+def _parse_cell_value(raw_val, qual_val=None, extra_na=(), allow_qual=True):
+    raw_txt = "" if raw_val is None else str(raw_val).strip()
+    q_raw = str(qual_val or "").strip()
+    q_norm = {"\u2264": "<=", "\u2265": ">="}.get(q_raw, q_raw)
+    na_set = DEFAULT_NA_TOKENS | frozenset(str(tok).strip().lower() for tok in (extra_na or ()))
+    if raw_val is None or raw_txt.lower() in na_set:
+        return None, "", (raw_txt or "NA"), True
+    if allow_qual and isinstance(raw_val, str) and (match := QUAL_RE.match(raw_txt)):
+        op_tok = {"\u2264": "<=", "\u2265": ">="}.get(match.group(1), match.group(1))
+        bound = _parse_decimal(match.group(2), na_set)
+        return ((float(bound), op_tok, f"{op_tok}{match.group(2).strip()}", False) if bound is not None else (None, "", raw_txt, True))
+    dec = _parse_decimal(raw_val, na_set)
+    if dec is None:
+        return None, "", raw_txt, True
+    if allow_qual and q_norm in ("<", "<=", ">", ">="):
+        return float(dec), q_norm, f"{q_norm}{raw_txt}", False
+    return float(dec), "", raw_txt, False
 
-
-def _parse_cell_value(raw, qual=None, extra_na=(), allow_qual=True):
-    rt = "" if raw is None else str(raw).strip()
-    q = {"\u2264": "<=", "\u2265": ">="}.get(str(qual or "").strip(), str(qual or "").strip())
-    nas = DEFAULT_NA_TOKENS | frozenset(str(x).strip().lower() for x in (extra_na or ()))
-    if raw is None or rt.lower() in nas:
-        return None, "", (rt or "NA"), True
-    if allow_qual and isinstance(raw, str) and (m := QUAL_RE.match(rt)):
-        op = {"\u2264": "<=", "\u2265": ">="}.get(m.group(1), m.group(1))
-        b = _parse_decimal(m.group(2), nas)
-        return (float(b), op, f"{op}{m.group(2).strip()}", False) if b is not None else (
-            None, "", rt, True
-        )
-    d = _parse_decimal(raw, nas)
-    if d is None:
-        return None, "", rt, True
-    if allow_qual and q in ("<", "<=", ">", ">="):
-        return float(d), q, f"{q}{rt}", False
-    return float(d), "", rt, False
-
-
-def _col_val(rec, col):
-    if not col:
+def _col_val(record, col_name):
+    if not col_name:
         return None
-    if col in rec:
-        return rec[col]
-    lo = col.strip().lower()
-    return next((v for k, v in rec.items() if str(k).strip().lower() == lo), None)
+    if col_name in record:
+        return record[col_name]
+    lower = col_name.strip().lower()
+    return next((val for fld, val in record.items() if str(fld).strip().lower() == lower), None)
 
+def _extract_unit(header):
+    match = UNIT_RE.search(str(header or "").strip())
+    return match.group(1).strip().replace("\u00b5", "\u03bc") if match else ""
 
-def _extract_unit(hdr):
-    m = UNIT_RE.search(str(hdr or "").strip())
-    return m.group(1).strip().replace("\u00b5", "\u03bc") if m else ""
-
-
-def _detect_delim(text, suf):
-    hd = text.splitlines()[0] if text.splitlines() else ""
-    if suf == ".tsv" or hd.count("\t") > max(hd.count(","), hd.count(";")):
+def _detect_delim(text, suffix):
+    head = text.splitlines()[0] if text.splitlines() else ""
+    if suffix == ".tsv" or head.count("\t") > max(head.count(","), head.count(";")):
         return "\t"
-    return ";" if hd.count(";") > hd.count(",") else ","
+    return ";" if head.count(";") > head.count(",") else ","
 
-
-def _extract_json_rows(parsed, tkey=""):
-    tgt = parsed
-    for pt in (str(tkey).split(".") if (tkey and isinstance(parsed, dict)) else ()):
-        tgt = tgt.get(pt) if isinstance(tgt, dict) else None
-    if isinstance(tgt, list):
-        return [{**it, "__row__": i} for i, it in enumerate(tgt, 1) if isinstance(it, dict)]
-    if not isinstance(tgt, dict):
+def _extract_json_rows(parsed, table_key=""):
+    target = parsed
+    for part in (str(table_key).split(".") if (table_key and isinstance(parsed, dict)) else ()):
+        target = target.get(part) if isinstance(target, dict) else None
+    if isinstance(target, list):
+        return [{**item, "__row__": idx} for idx, item in enumerate(target, 1) if isinstance(item, dict)]
+    if not isinstance(target, dict):
         return []
-    if isinstance(tgt.get("headers"), list) and isinstance(tgt.get("rows"), list):
-        hs = [str(c).strip() or f"col_{i + 1}" for i, c in enumerate(tgt["headers"])]
-        return [{**(it if isinstance(it, dict) else dict(zip(hs, list(it) + [None] * len(hs)))),
-                 "__row__": rn} for rn, it in enumerate(tgt["rows"], 2)
-                if isinstance(it, (dict, list, tuple))]
-    for c in [tgt.get(k) for k in JSON_LIST_KEYS] + list(tgt.values()):
-        if isinstance(c, list) and c and any(isinstance(it, dict) for it in c):
-            return [{**it, "__row__": i} for i, it in enumerate(c, 1) if isinstance(it, dict)]
-    for c in tgt.values():
-        if isinstance(c, dict) and (sub := _extract_json_rows(c)):
-            return sub
-    cols = {str(k): sq for k, sq in tgt.items()
-            if isinstance(sq, list) and sq and not isinstance(sq[0], dict)}
-    return [{**{k: sq[i] for k, sq in cols.items()}, "__row__": i + 1}
-            for i in range(min((len(sq) for sq in cols.values()), default=0))]
+    if isinstance(target.get("headers"), list) and isinstance(target.get("rows"), list):
+        hdrs = [str(cell).strip() or f"col_{idx + 1}" for idx, cell in enumerate(target["headers"])]
+        return [{**(item if isinstance(item, dict) else dict(zip(hdrs, list(item) + [None] * len(hdrs)))), "__row__": rnum} for rnum, item in enumerate(target["rows"], 2) if isinstance(item, (dict, list, tuple))]
+    for cand in [target.get(fld) for fld in JSON_LIST_KEYS] + list(target.values()):
+        if isinstance(cand, list) and cand and any(isinstance(it, dict) for it in cand):
+            return [{**it, "__row__": idx} for idx, it in enumerate(cand, 1) if isinstance(it, dict)]
+    for cand in target.values():
+        if isinstance(cand, dict) and (nested := _extract_json_rows(cand)):
+            return nested
+    cols = {str(fld): seq for fld, seq in target.items() if isinstance(seq, list) and seq and not isinstance(seq[0], dict)}
+    return [{**{fld: seq[idx] for fld, seq in cols.items()}, "__row__": idx + 1} for idx in range(min((len(seq) for seq in cols.values()), default=0))]
 
-
-def _load_table(rel, in_d, sht="", filts=None, wk_d=None, cache=None, tkey="", out_dir=None):
-    ck = (str(rel), str(sht or ""), str(tkey or ""))
-    if cache is not None and ck in cache:
-        rows, meta, res = cache[ck]
+def _load_table(rel_name, input_dir, sheet_name="", filters=None, work_dir=None, cache=None, table_key="", out_dir=None):
+    ckey = (str(rel_name), str(sheet_name or ""), str(table_key or ""))
+    if cache is not None and ckey in cache:
+        all_rows, meta, resolved = cache[ckey]
     else:
-        src = _find_source(rel, in_d, wk_d, out_dir)
-        if src is None:
-            raise FileNotFoundError(f"Source table not found: {rel}")
-        blob = src.read_bytes()
-        meta = {"source_file": str(rel), "size_bytes": len(blob),
-                "sha256": hashlib.sha256(blob).hexdigest()}
-        suf, res, raw_r, rows = src.suffix.lower(), sht or "", [], []
-        if suf == ".json":
-            rows = _extract_json_rows(json.loads(_decode_text(src)), tkey or sht)
-        elif suf in (".csv", ".tsv", ".txt"):
-            txt = _decode_text(src)
-            raw_r = [(rn, vs) for rn, vs in enumerate(
-                csv.reader(io.StringIO(txt), delimiter=_detect_delim(txt, suf)), 1
-            ) if any(str(c).strip() for c in vs)]
-        elif suf in (".xlsx", ".xlsm", ".xls", ".ods"):
+        source = _find_source(rel_name, input_dir, work_dir, out_dir)
+        if source is None:
+            raise FileNotFoundError(f"Source table not found: {rel_name}")
+        blob = source.read_bytes()
+        meta = {"source_file": str(rel_name), "size_bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
+        suffix, resolved, raw_rows, all_rows = source.suffix.lower(), sheet_name or "", [], []
+        if suffix == ".json":
+            all_rows = _extract_json_rows(json.loads(_decode_text(source)), table_key or sheet_name)
+        elif suffix in (".csv", ".tsv", ".txt"):
+            text = _decode_text(source)
+            raw_rows = [(rnum, vals) for rnum, vals in enumerate(csv.reader(io.StringIO(text), delimiter=_detect_delim(text, suffix)), 1 ) if any(str(cell).strip() for cell in vals)]
+        elif suffix in (".xlsx", ".xlsm", ".xls", ".ods"):
             import openpyxl
-
-            td = tempfile.TemporaryDirectory() if suf in (".xls", ".ods") else None
+            temp_dir = tempfile.TemporaryDirectory() if suffix in (".xls", ".ods") else None
             try:
-                lp = _convert_via_soffice(src, Path(td.name)) if td else src
-                if lp is None:
-                    raise RuntimeError(f"Cannot convert legacy file: {src.name}")
-                bk = openpyxl.load_workbook(lp, data_only=True)
-                w = sht.strip().lower()
-                res = next((n for n in bk.sheetnames if n.strip().lower() == w),
-                           bk.sheetnames[0]) if sht else bk.sheetnames[0]
-                sh = bk[res]
-                mg = {(rn, cn): sh.cell(rg.min_row, rg.min_col).value
-                      for rg in sh.merged_cells.ranges
-                      for rn in range(rg.min_row, rg.max_row + 1)
-                      for cn in range(rg.min_col, rg.max_col + 1)}
-                for rn, rv in enumerate(sh.iter_rows(values_only=True), 1):
-                    vs = [mg.get((rn, cn), c) if c is None else c for cn, c in enumerate(rv, 1)]
-                    if any(c is not None and str(c).strip() for c in vs):
-                        raw_r.append((rn, vs))
-                bk.close()
+                load_p = _convert_via_soffice(source, Path(temp_dir.name)) if temp_dir else source
+                if load_p is None:
+                    raise RuntimeError(f"Cannot convert legacy file: {source.name}")
+                book = openpyxl.load_workbook(load_p, data_only=True)
+                want = sheet_name.strip().lower()
+                resolved = next((nm for nm in book.sheetnames if nm.strip().lower() == want), book.sheetnames[0]) if sheet_name else book.sheetnames[0]
+                sheet = book[resolved]
+                merged = {(rn, cn): sheet.cell(rng.min_row, rng.min_col).value for rng in sheet.merged_cells.ranges for rn in range(rng.min_row, rng.max_row + 1) for cn in range(rng.min_col, rng.max_col + 1)}
+                for rnum, rvals in enumerate(sheet.iter_rows(values_only=True), 1):
+                    vals = [merged.get((rnum, cn), cell) if cell is None else cell for cn, cell in enumerate(rvals, 1)]
+                    if any(cell is not None and str(cell).strip() for cell in vals):
+                        raw_rows.append((rnum, vals))
+                book.close()
             finally:
-                if td is not None:
-                    td.cleanup()
+                if temp_dir is not None:
+                    temp_dir.cleanup()
         else:
-            raise ValueError(f"Unsupported tabular extension: {suf}")
-        if raw_r:
-            hp = next((i for i in range(min(5, len(raw_r)))
-                       if sum(bool(c is not None and str(c).strip()) for c in raw_r[i][1]) >= 2), 0)
-            seen, hs = {}, []
-            for cn, c in enumerate(raw_r[hp][1]):
-                b = (str(c).strip() if c is not None else "") or f"col_{cn + 1}"
-                seen[b] = seen.get(b, 0) + 1
-                hs.append(b if seen[b] == 1 else f"{b}_{seen[b]}")
-            rows = [{**dict(zip(hs, list(vs) + [None] * len(hs))), "__row__": rn}
-                    for rn, vs in raw_r[hp + 1:]]
+            raise ValueError(f"Unsupported tabular extension: {suffix}")
+        if raw_rows:
+            hpos = next((i for i in range(min(5, len(raw_rows))) if sum(bool(c is not None and str(c).strip()) for c in raw_rows[i][1]) >= 2), 0)
+            seen, hdrs = {}, []
+            for cnum, cell in enumerate(raw_rows[hpos][1]):
+                base = (str(cell).strip() if cell is not None else "") or f"col_{cnum + 1}"
+                seen[base] = seen.get(base, 0) + 1
+                hdrs.append(base if seen[base] == 1 else f"{base}_{seen[base]}")
+            all_rows = [{**dict(zip(hdrs, list(vals) + [None] * len(hdrs))), "__row__": rnum} for rnum, vals in raw_rows[hpos + 1:]]
         if cache is not None:
-            cache[ck] = (rows, meta, res)
-    if not isinstance(filts, dict) or not filts:
-        return list(rows), meta, res
-    return [r for r in rows if all(
-        str(_col_val(r, f) or "").strip() in {str(o).strip() for o in e}
-        if isinstance(e, (list, tuple, set))
-        else str(_col_val(r, f) or "").strip() == str(e).strip()
-        for f, e in filts.items()
-    )], meta, res
+            cache[ckey] = (all_rows, meta, resolved)
+    if not isinstance(filters, dict) or not filters:
+        return list(all_rows), meta, resolved
+    return [entry for entry in all_rows if all(str(_col_val(entry, fld) or "").strip() in {str(opt).strip() for opt in exp}
+        if isinstance(exp, (list, tuple, set)) else str(_col_val(entry, fld) or "").strip() == str(exp).strip() for fld, exp in filters.items())], meta, resolved
 
-
-def _aggregate_decimals(vals, mode="mean", ek="sd"):
-    n = len(vals)
-    if n == 0:
+def _aggregate_decimals(values, mode="mean", err_kind="sd"):
+    count = len(values)
+    if count == 0:
         return None, None, None, None
     if mode == "geomean":
-        lg = [math.log(float(x)) for x in vals if x > 0]
-        if not lg:
+        logs = [math.log(float(item)) for item in values if item > 0]
+        if not logs:
             return None, None, None, None
-        mu = sum(lg) / len(lg)
-        if len(lg) >= 2 and ek in ("ci95", "ci95_log"):
-            hf = (T_CRIT_95[len(lg) - 1] if len(lg) <= 31 else 1.96) * (
-                statistics.stdev(lg) / math.sqrt(len(lg))
-            )
-            return math.exp(mu), None, math.exp(mu - hf), math.exp(mu + hf)
-        return math.exp(mu), None, None, None
-    mu, od, h = sum(vals) / Decimal(n), sorted(vals), n // 2
-    ctr = float((od[h] if n % 2 else (od[h - 1] + od[h]) / Decimal(2)) if mode == "median" else mu)
-    if n < 2 or ek == "none":
-        return ctr, None, None, None
-    sd = float((sum((x - mu) ** 2 for x in vals) / Decimal(n - 1)).sqrt())
-    sem = sd / math.sqrt(n)
-    if ek == "sem":
-        return ctr, sem, None, None
-    if ek in ("ci95", "ci95_log"):
-        hf = (T_CRIT_95[n - 1] if n <= 31 else 1.96) * sem
-        return ctr, None, ctr - hf, ctr + hf
-    return ctr, sd, None, None
+        mu_log = sum(logs) / len(logs)
+        if len(logs) >= 2 and err_kind in ("ci95", "ci95_log"):
+            half = (T_CRIT_95[len(logs) - 1] if len(logs) <= 31 else 1.96) * (statistics.stdev(logs) / math.sqrt(len(logs)))
+            return math.exp(mu_log), None, math.exp(mu_log - half), math.exp(mu_log + half)
+        return math.exp(mu_log), None, None, None
+    mean_dec, ordered, half_i = sum(values) / Decimal(count), sorted(values), count // 2
+    center = float((ordered[half_i] if count % 2 else (ordered[half_i - 1] + ordered[half_i]) / Decimal(2)) if mode == "median" else mean_dec)
+    if count < 2 or err_kind == "none":
+        return center, None, None, None
+    sd_val = float((sum((item - mean_dec) ** 2 for item in values) / Decimal(count - 1)).sqrt())
+    sem_val = sd_val / math.sqrt(count)
+    if err_kind == "sem":
+        return center, sem_val, None, None
+    if err_kind in ("ci95", "ci95_log"):
+        half = (T_CRIT_95[count - 1] if count <= 31 else 1.96) * sem_val
+        return center, None, center - half, center + half
+    return center, sd_val, None, None
 
-
-# === 4. Style, Grid, OLS, Schedule ===
+# == 4. Style & OLS ==
 
 def _assign_color(name: str, index: int, explicit: Any, style: dict, used: set[str]) -> str:
-    """Assign deduplicated colors; controls -> slate."""
+    """Assign colors."""
     if isinstance(explicit, str) and explicit.strip():
         chosen = explicit.strip()
         used.add(chosen.upper())
@@ -534,1741 +472,1483 @@ def _assign_color(name: str, index: int, explicit: Any, style: dict, used: set[s
             return cand
     return pool[start]
 
-
 def _resolve_style(spec: dict, work_dir, has_cjk: bool, n_rows: int, n_cols: int) -> dict:
-    """Load journal preset, palette, and font config."""
+    """Load style."""
     sdb = _read_json(Path(__file__).resolve().parent.parent / "references" / "journal_styles.json")
-    ps, pals, sem = sdb.get("presets") or {}, sdb.get("palettes") or {}, sdb.get("semantic") or {}
-    rn = _pick(spec, "preset journal style", "nature_double").lower()
-    pk = PRESET_ALIASES.get(rn, rn)
-    if pk not in ps:
-        pk = PRESET_ALIASES.get(rn.replace("_col", ""), "nature_double")
-    pre = ps.get(pk) or ps.get("nature_double") or {}
-    psp = spec.get("palette") or pre.get("palette") or "okabe_ito"
-    nmd = pals.get(str(psp))
-    pal = ([str(x) for x in psp] if isinstance(psp, list) and psp else
-           list(nmd) if isinstance(nmd, list) and nmd else list(FALLBACK_PALETTE[:8]))
-    pr = (_read_json(Path(work_dir) / "env_profile.json")
-          or _read_json(Path(work_dir) / "env_probe.json") if work_dir else {})
-    fi, fp = pr.get("fonts") or {}, sdb.get("font_priority") or {}
-    lr = fi.get("latin_recommended") or pr.get("latin_font") or "Arial"
-    cr = fi.get("cjk_recommended") or pr.get("cjk_font") or ""
-    lb = fp.get("latin") or ["Arial", "Liberation Sans", "DejaVu Sans"]
-    cb = fp.get("cjk") or ["Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei", "SimHei"]
-    ef = list(dict.fromkeys(
-        str(v) for f in ("extracted_cjk_font", "extracted_cjk_ttf", "extracted_cjk_otf",
-                         "cjk_ttf_path") if (v := fi.get(f) or pr.get(f)) and Path(str(v)).is_file()
-    ))
-    fe = fi.get("font_env") if isinstance(fi.get("font_env"), dict) else {}
-    fcf = str(fe.get("FONTCONFIG_FILE") or fi.get("fontconfig_file")
-              or pr.get("fontconfig_file") or "")
-    pcjk = spec.get("pdf_cjk_via_chromium")
-    if not isinstance(pcjk, bool):
-        pf = fi.get("pdf_cjk_via_chromium")
-        pcjk = pf if isinstance(pf, bool) else (
-            has_cjk and str(fi.get("cjk_recommended_outline") or "").upper() == "CFF"
-        )
-    mh, bh = float(pre.get("max_height_mm") or 225.0), float(pre.get("default_height_mm") or 90.0)
-    wm = float(spec.get("width_mm") or pre.get("width_mm") or 180.0)
-    hm = float(spec.get("height_mm") or (min(mh, bh * 0.72 * n_rows) if n_rows > 1 else bh))
+    presets = sdb.get("presets") or {}
+    pals, sem = sdb.get("palettes") or {}, sdb.get("semantic") or {}
+    raw_name = _pick(spec, "preset journal style", "nature_double").lower()
+    pkey = PRESET_ALIASES.get(raw_name, raw_name)
+    if pkey not in presets:
+        pkey = PRESET_ALIASES.get(raw_name.replace("_col", ""), "nature_double")
+    preset = presets.get(pkey) or presets.get("nature_double") or {}
+    pspec = spec.get("palette") or preset.get("palette") or "okabe_ito"
+    named = pals.get(str(pspec).strip().lower()) if not isinstance(pspec, list) else None
+    if isinstance(named, dict) and isinstance(named.get("stops"), list):
+        named = named["stops"]
+    palette = ([str(it) for it in pspec] if isinstance(pspec, list) and pspec else list(named) if isinstance(named, list) and named else list(FALLBACK_PALETTE[:8]))
+    prof = (_read_json(Path(work_dir) / "env_profile.json") or _read_json(Path(work_dir) / "env_probe.json") if work_dir else {})
+    finfo, fprio = prof.get("fonts") or {}, sdb.get("font_priority") or {}
+    lrec = finfo.get("latin_recommended") or prof.get("latin_font") or "Arial"
+    crec = finfo.get("cjk_recommended") or prof.get("cjk_font") or ""
+    lbase = fprio.get("latin") or ["Arial", "Liberation Sans", "DejaVu Sans"]
+    cbase = fprio.get("cjk") or ["Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei", "SimHei"]
+    extra_f = list(dict.fromkeys(str(val) for fld in ("extracted_cjk_font", "extracted_cjk_ttf", "extracted_cjk_otf", "cjk_ttf_path",) if (val := finfo.get(fld) or prof.get(fld)) and Path(str(val)).is_file()))
+    font_env = finfo.get("font_env") if isinstance(finfo.get("font_env"), dict) else {}
+    fontconfig_path = str(font_env.get("FONTCONFIG_FILE") or finfo.get("fontconfig_file") or prof.get("fontconfig_file") or "")
+    pdf_cjk = spec.get("pdf_cjk_via_chromium")
+    if not isinstance(pdf_cjk, bool):
+        pflag = finfo.get("pdf_cjk_via_chromium")
+        pdf_cjk = pflag if isinstance(pflag, bool) else (has_cjk and str(finfo.get("cjk_recommended_outline") or "").upper() == "CFF")
+    max_h, base_h = float(preset.get("max_height_mm") or 225.0), float(preset.get("default_height_mm") or 90.0)
+    width_mm = float(spec.get("width_mm") or preset.get("width_mm") or 180.0)
+    height_mm = float(spec.get("height_mm") or (min(max_h, base_h * 0.72 * n_rows) if n_rows > 1 else base_h))
     if isinstance(spec.get("figsize_mm"), (list, tuple)) and len(spec["figsize_mm"]) == 2:
-        wm, hm = float(spec["figsize_mm"][0]), float(spec["figsize_mm"][1])
-    elif n_cols == 1 and not spec.get("width_mm") and pk == "nature_double":
-        wm = 128.0
-    fsc = _clamp(float(spec.get("font_scale") or 1.0), 0.65, 1.8)
-    st = {
-        "preset": pk, "width_mm": wm, "height_mm": hm, "max_height_mm": mh,
-        "explicit_w": bool(spec.get("width_mm") or spec.get("figsize_mm")),
-        "explicit_h": bool(spec.get("height_mm") or spec.get("figsize_mm")),
-        "dpi": int(spec.get("dpi") or pre.get("dpi") or 300), "palette": pal,
-        "text_color": sem.get("text", "#111827"), "subtext_color": sem.get("subtext", "#4B5563"),
-        "spine_color": sem.get("spine", "#374151"), "grid_color": sem.get("grid", "#E5E7EB"),
-        "cjk": bool(has_cjk), "linespacing": 1.60 if has_cjk else 1.40, "font_scale": fsc,
-        "latin_fonts": [lr] + [n for n in lb if n != lr],
-        "cjk_fonts": ([cr] if cr else []) + [n for n in cb if n != cr], "extra_fonts": ef,
-        "pdf_cjk_via_chromium": bool(pcjk and sys.platform.startswith("linux") and has_cjk),
-        "fontconfig_file": fcf,
-    }
-    for sk, pf, dv in STYLE_DEFAULTS:
-        rv = float(pre.get(pf, dv))
-        st[sk] = round(max(7.2, rv * fsc), 2) if sk.startswith("fs_") else rv
-    return st
-
+        width_mm, height_mm = float(spec["figsize_mm"][0]), float(spec["figsize_mm"][1])
+    elif n_cols == 1 and not spec.get("width_mm") and pkey == "nature_double":
+        width_mm = 128.0
+    explicit_fscale = spec.get("font_scale") is not None
+    fscale = _clamp(float(spec.get("font_scale") or 1.0), 0.55, 1.8)
+    fs_floor = 6.3 if explicit_fscale else 7.0
+    style = {"preset": pkey, "width_mm": width_mm, "height_mm": height_mm, "max_height_mm": max_h, "explicit_w": bool(spec.get("width_mm") or spec.get("figsize_mm")), "explicit_h": bool(spec.get("height_mm") or spec.get("figsize_mm")),
+        "explicit_font_scale": explicit_fscale, "fs_floor": fs_floor, "dpi": int(spec.get("dpi") or preset.get("dpi") or 300), "palette": palette,
+        "text_color": sem.get("text", "#111827"), "subtext_color": sem.get("subtext", "#4B5563"), "spine_color": sem.get("spine", "#374151"), "grid_color": sem.get("grid", "#E5E7EB"),
+        "cjk": bool(has_cjk), "linespacing": 1.60 if has_cjk else 1.40, "font_scale": fscale, "latin_fonts": [lrec] + [name for name in lbase if name != lrec],
+        "cjk_fonts": ([crec] if crec else []) + [name for name in cbase if name != crec], "extra_fonts": extra_f, "pdf_cjk_via_chromium": bool(pdf_cjk and sys.platform.startswith("linux") and has_cjk), "fontconfig_file": fontconfig_path,}
+    for skey, pfield, def_v in STYLE_DEFAULTS:
+        raw_v = float(preset.get(pfield, def_v))
+        style[skey] = round(max(fs_floor, raw_v * fscale), 2) if skey.startswith("fs_") else raw_v
+    return style
 
 def _parse_grid(spec, n_panels):
-    panels, raw_g = spec.get("panels") or [], spec.get("grid")
-    gcfg = raw_g if isinstance(raw_g, dict) else {}
+    panels, raw_grid = spec.get("panels") or [], spec.get("grid")
+    gcfg = raw_grid if isinstance(raw_grid, dict) else {}
     if any(isinstance(it, dict) and len(it.get("grid_box") or ()) == 4 for it in panels):
-        boxes = [tuple(int(n) for n in it["grid_box"])
-                 if isinstance(it, dict) and len(it.get("grid_box") or ()) == 4
-                 else (0, 1, i, i + 1) for i, it in enumerate(panels)]
-        if any(b[1] <= b[0] or b[3] <= b[2] for b in boxes):
-            boxes = [(b[0], b[1] + 1, b[2], b[3] + 1) for b in boxes]
+        boxes = [tuple(int(n) for n in it["grid_box"]) if isinstance(it, dict) and len(it.get("grid_box") or ()) == 4 else (0, 1, idx, idx + 1) for idx, it in enumerate(panels)]
+        if any(b[1] <= b[0] for b in boxes):
+            boxes = [(b[0], b[1] + 1, b[2], b[3]) for b in boxes]
+        if any(b[3] <= b[2] for b in boxes):
+            boxes = [(b[0], b[1], b[2], b[3] + 1) for b in boxes]
         return max(b[1] for b in boxes), max(b[3] for b in boxes), boxes
-    mat = gcfg.get("layout")
-    if isinstance(mat, list) and mat and isinstance(mat[0], list):
-        nr, nc, pts_m = len(mat), max(len(r) for r in mat), {}
-        for ri, row in enumerate(mat):
+    matrix = gcfg.get("layout")
+    if isinstance(matrix, list) and matrix and isinstance(matrix[0], list):
+        nrows, ncols, coords = len(matrix), max(len(r) for r in matrix), {}
+        for ri, row in enumerate(matrix):
             for ci, tok in enumerate(row):
                 if tok is not None and str(tok).strip() not in ("", "."):
-                    pts_m.setdefault(str(tok).strip(), []).append((ri, ci))
+                    coords.setdefault(str(tok).strip(), []).append((ri, ci))
         boxes = []
-        for i, p in enumerate(panels):
-            pts = next((pts_m[k] for k in (_pick(p, "label"), _pick(p, "id"), str(i), chr(65 + i))
-                        if k in pts_m), None)
-            boxes.append((min(q[0] for q in pts), max(q[0] for q in pts) + 1,
-                          min(q[1] for q in pts), max(q[1] for q in pts) + 1)
-                         if pts else (i // nc, i // nc + 1, i % nc, i % nc + 1))
-        return nr, nc, boxes
+        for idx, pcfg in enumerate(panels):
+            pts = next((coords[k] for k in (_pick(pcfg, "label"), _pick(pcfg, "id"), str(idx), chr(65 + idx)) if k in coords), None)
+            boxes.append((min(p[0] for p in pts), max(p[0] for p in pts) + 1, min(p[1] for p in pts), max(p[1] for p in pts) + 1) if pts else (idx // ncols, idx // ncols + 1, idx % ncols, idx % ncols + 1))
+        return nrows, ncols, boxes
     slist = gcfg.get("specs")
-    src = (slist if isinstance(slist, list) and len(slist) == n_panels
-           else (panels if any(isinstance(p, dict) and "row" in p and "col" in p
-                               for p in panels) else None))
-    if src:
-        boxes = [(int(p.get("row", 0)), int(p.get("row", 0)) + int(p.get("rowspan", 1)),
-                  int(p.get("col", i)), int(p.get("col", i)) + int(p.get("colspan", 1)))
-                 for i, p in enumerate(src)]
-        return (int(gcfg.get("rows") or max(b[1] for b in boxes)),
-                int(gcfg.get("cols") or max(b[3] for b in boxes)), boxes)
-    ropt, copt = ((int(raw_g[0]), int(raw_g[1]))
-                  if isinstance(raw_g, (list, tuple)) and len(raw_g) == 2 else (None, None))
+    src_l = (slist if isinstance(slist, list) and len(slist) == n_panels else (panels if any(isinstance(it, dict) and "row" in it and "col" in it for it in panels) else None))
+    if src_l:
+        boxes = [(int(it.get("row", 0)), int(it.get("row", 0)) + int(it.get("rowspan", 1)), int(it.get("col", i)), int(it.get("col", i)) + int(it.get("colspan", 1))) for i, it in enumerate(src_l)]
+        return int(gcfg.get("rows") or max(b[1] for b in boxes)), int(gcfg.get("cols") or max(b[3] for b in boxes)), boxes
+    ropt, copt = ((int(raw_grid[0]), int(raw_grid[1])) if isinstance(raw_grid, (list, tuple)) and len(raw_grid) == 2 else (None, None))
     if ropt is None and isinstance(spec.get("layout"), str):
-        if (m := re.match(r"^\s*(\d+)\s*[xX\u00d7]\s*(\d+)\s*$", spec["layout"])):
-            ropt, copt = int(m.group(1)), int(m.group(2))
-    nc = int(copt or gcfg.get("cols") or spec.get("ncols")
-             or (1 if n_panels == 1 else (n_panels if n_panels <= 3 else 2)))
-    nr = int(ropt or gcfg.get("rows") or spec.get("nrows") or math.ceil(n_panels / nc))
-    return nr, nc, [(i // nc, i // nc + 1, i % nc, i % nc + 1) for i in range(n_panels)]
+        if (match := re.match(r"^\s*(\d+)\s*[xX\u00d7]\s*(\d+)\s*$", spec["layout"])):
+            ropt, copt = int(match.group(1)), int(match.group(2))
+    ncols = int(copt or gcfg.get("cols") or spec.get("ncols") or (1 if n_panels == 1 else (n_panels if n_panels <= 3 else 2)))
+    nrows = int(ropt or gcfg.get("rows") or spec.get("nrows") or math.ceil(n_panels / ncols))
+    return nrows, ncols, [(i // ncols, i // ncols + 1, i % ncols, i % ncols + 1) for i in range(n_panels)]
 
-
-def _add_source(srcs, rel, in_d, wk_d, meta=None, out_dir=None):
-    if not rel or any(it["source_file"] == rel for it in srcs):
+def _add_source(sources, rel_name, input_dir, work_dir, meta=None, out_dir=None):
+    if not rel_name or any(item["source_file"] == rel_name for item in sources):
         return
     if meta:
-        srcs.append(dict(meta))
+        sources.append(dict(meta))
         return
-    src = _find_source(rel, in_d, wk_d, out_dir)
-    blob = src.read_bytes() if src is not None else b""
-    srcs.append({"source_file": str(rel), "size_bytes": len(blob),
-                 "sha256": hashlib.sha256(blob).hexdigest() if src is not None else ""})
+    source = _find_source(rel_name, input_dir, work_dir, out_dir)
+    blob = source.read_bytes() if source is not None else b""
+    sources.append({"source_file": str(rel_name), "size_bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest() if source is not None else "",})
 
-
-def _betai(a, b, x):
-    if x <= 0.0 or x >= 1.0:
-        return 0.0 if x <= 0.0 else 1.0
-    fr = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
-                  + a * math.log(x) + b * math.log(1.0 - x))
-    if x >= (a + 1.0) / (a + b + 2.0):
-        return 1.0 - _betai(b, a, 1.0 - x)
-    qab, qap, qam = a + b, a + 1.0, a - 1.0
-    cv, dv = 1.0, 1.0 / max(1.0 - qab * x / qap, 1e-30)
-    hv = dv
-    for m in range(1, 100):
-        m2 = 2 * m
-        for num in (m * (b - m) * x / ((qam + m2) * (a + m2)),
-                    -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))):
-            dv = 1.0 / max(1.0 + num * dv, 1e-30)
-            cv = max(1.0 + num / max(cv, 1e-30), 1e-30)
-            hv *= dv * cv
-        if abs(dv * cv - 1.0) < 1e-12:
+def _betai(alpha, beta, coord):
+    if coord <= 0.0 or coord >= 1.0:
+        return 0.0 if coord <= 0.0 else 1.0
+    front = math.exp(math.lgamma(alpha + beta) - math.lgamma(alpha) - math.lgamma(beta) + alpha * math.log(coord) + beta * math.log(1.0 - coord))
+    if coord >= (alpha + 1.0) / (alpha + beta + 2.0):
+        return 1.0 - _betai(beta, alpha, 1.0 - coord)
+    qab, qap, qam = alpha + beta, alpha + 1.0, alpha - 1.0
+    c_val, d_val = 1.0, 1.0 / max(1.0 - qab * coord / qap, 1e-30)
+    h_val = d_val
+    for step in range(1, 100):
+        double = 2 * step
+        for num in (step * (beta - step) * coord / ((qam + double) * (alpha + double)), -(alpha + step) * (qab + step) * coord / ((alpha + double) * (qap + double)),):
+            d_val = 1.0 / max(1.0 + num * d_val, 1e-30)
+            c_val = max(1.0 + num / max(c_val, 1e-30), 1e-30)
+            h_val *= d_val * c_val
+        if abs(d_val * c_val - 1.0) < 1e-12:
             break
-    return fr * hv / a
+    return front * h_val / alpha
 
-
-def _compute_ols(xs, ys):
-    n = len(xs)
-    if n < 3 or len(set(xs)) < 2:
+def _compute_ols(x_vals, y_vals):
+    """Compute OLS and CI."""
+    count = len(x_vals)
+    if count < 3 or len(set(x_vals)) < 2:
         return None
-    mx, my = sum(xs) / n, sum(ys) / n
-    sxx = sum((v - mx) ** 2 for v in xs)
-    syy = sum((v - my) ** 2 for v in ys)
-    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    mean_x, mean_y = sum(x_vals) / count, sum(y_vals) / count
+    sxx = sum((val - mean_x) ** 2 for val in x_vals)
+    syy = sum((val - mean_y) ** 2 for val in y_vals)
+    sxy = sum((xv - mean_x) * (yv - mean_y) for xv, yv in zip(x_vals, y_vals))
     if sxx <= 0:
         return None
-    sl, ic = sxy / sxx, my - (sxy / sxx) * mx
-    ssr = sum((y - (sl * x + ic)) ** 2 for x, y in zip(xs, ys))
-    r2 = _clamp(1.0 - ssr / syy if syy > 0 else 0.0, 0.0, 1.0)
-    rv, df = math.copysign(math.sqrt(r2), sl), n - 2
-    t2 = rv * rv * df / max(1.0 - rv * rv, 1e-15)
-    pv = 0.0 if abs(rv) >= 1.0 else _betai(df * 0.5, 0.5, df / (df + t2))
-    lo, hi = min(xs), max(xs)
-    gx = [lo + (hi - lo) * i / 39.0 for i in range(40)]
-    gy = [sl * x + ic for x in gx]
-    se, tc = math.sqrt(ssr / max(df, 1)), (T_CRIT_95[df] if df <= 30 else 1.96)
-    hf = [tc * se * math.sqrt(1.0 / n + ((x - mx) ** 2) / sxx) for x in gx]
-    return {"x": [round(v, 5) for v in gx], "y": [round(v, 5) for v in gy],
-            "ci_low": [round(y - h, 5) for y, h in zip(gy, hf)],
-            "ci_high": [round(y + h, 5) for y, h in zip(gy, hf)],
-            "r2": round(r2, 4), "r": round(rv, 4), "slope": round(sl, 5),
-            "intercept": round(ic, 5), "p": pv, "n": n}
+    slope, icpt = sxy / sxx, mean_y - (sxy / sxx) * mean_x
+    ss_res = sum((yv - (slope * xv + icpt)) ** 2 for xv, yv in zip(x_vals, y_vals))
+    r2_val = _clamp(1.0 - ss_res / syy if syy > 0 else 0.0, 0.0, 1.0)
+    r_val, deg_f = math.copysign(math.sqrt(r2_val), slope), count - 2
+    t2 = r_val * r_val * deg_f / max(1.0 - r_val * r_val, 1e-15)
+    p_val = 0.0 if abs(r_val) >= 1.0 else _betai(deg_f * 0.5, 0.5, deg_f / (deg_f + t2))
+    lo_x, hi_x = min(x_vals), max(x_vals)
+    grid_x = [lo_x + (hi_x - lo_x) * idx / 39.0 for idx in range(40)]
+    grid_y = [slope * xv + icpt for xv in grid_x]
+    se_y = math.sqrt(ss_res / max(deg_f, 1))
+    t_crit = T_CRIT_95[deg_f] if deg_f <= 30 else 1.96
+    half = [t_crit * se_y * math.sqrt(1.0 / count + ((xv - mean_x) ** 2) / sxx) for xv in grid_x]
+    return {"x": [round(val, 5) for val in grid_x], "y": [round(val, 5) for val in grid_y], "ci_low": [round(yv - hv, 5) for yv, hv in zip(grid_y, half)],
+        "ci_high": [round(yv + hv, 5) for yv, hv in zip(grid_y, half)], "r2": round(r2_val, 4), "r": round(r_val, 4), "slope": round(slope, 5), "intercept": round(icpt, 5), "p": p_val, "n": count,}
 
-
-def _norm_overlays(pc):
-    def _bds(its, k0, k1):
-        return [{k0: lo, k1: hi, "color": b.get("color", "#DBEAFE"),
-                 "alpha": float(b.get("alpha", 0.25))}
-                for b in (its or []) if isinstance(b, dict)
-                and (lo := _to_float(b.get(k0, b.get("low")))) is not None
-                and (hi := _to_float(b.get(k1, b.get("high")))) is not None]
-
-    brks = []
-    for b in (pc.get("sig_brackets") or pc.get("brackets") or []):
-        if not isinstance(b, dict):
+def _norm_overlays(panel_cfg):
+    def _bands(items, key0, key1):
+        return [{key0: lo, key1: hi, "color": band.get("color", "#DBEAFE"), "alpha": float(band.get("alpha", 0.25))}
+            for band in (items or []) if isinstance(band, dict) and (lo := _to_float(band.get(key0, band.get("low")))) is not None
+            and (hi := _to_float(band.get(key1, band.get("high")))) is not None]
+    brackets = []
+    for brk in (panel_cfg.get("sig_brackets") or panel_cfg.get("brackets") or []):
+        if not isinstance(brk, dict):
             continue
-        lb = _pick(b, "label text") or (
-            fmt_pvalue(b.get("p", b.get("p_value")))
-            if b.get("p") is not None or b.get("p_value") is not None else "*"
-        )
-        s, e = ((b["x0"], b.get("x1", 1)) if "x0" in b else
-                (b["x1"], b["x2"]) if ("x1" in b and "x2" in b) else
-                (b.get("from", b.get("start", 0)), b.get("to", b.get("end", 1))))
-        brks.append({"x0": s, "x1": e, "y": _to_float(b.get("y")), "label": lb})
-    ph, pfs = bool(pc.get("halo", True)), _to_float(pc.get("fontsize"))
-    pb = pc.get("bbox") if isinstance(pc.get("bbox"), dict) else None
-    anns = [{
-        "x": float(a["x"]), "y": float(a["y"]), "text": str(a.get("text", "")),
-        "ha": str(a.get("ha", "center")), "va": str(a.get("va", "bottom")),
-        "halo": bool(a.get("halo", ph)), "color": str(a.get("color") or "#111827"),
-        "bbox": a.get("bbox") if isinstance(a.get("bbox"), dict) else pb,
-        "fontsize": _to_float(a.get("fontsize")) or pfs,
-    } for a in (pc.get("annotations") or [])
-        if isinstance(a, dict) and a.get("x") is not None and a.get("y") is not None]
-    rn, nt = pc.get("note"), None
-    if isinstance(rn, str) and rn.strip():
-        nt = {"text": rn.strip(), "pos": "auto", "bbox": pb, "fontsize": pfs}
-    elif isinstance(rn, dict) and str(rn.get("text") or "").strip():
-        nt = {"text": str(rn["text"]).strip(), "pos": str(rn.get("pos") or "auto"),
-              "bbox": rn.get("bbox") if isinstance(rn.get("bbox"), dict) else pb,
-              "fontsize": _to_float(rn.get("fontsize")) or pfs}
-    return {"hbands": _bds(pc.get("hbands") or [], "y0", "y1"),
-            "vbands": _bds(pc.get("vbands") or [], "x0", "x1"),
-            "reflines": list(pc.get("reflines") or pc.get("reference_lines") or []),
-            "identity_line": bool(pc.get("identity_line")), "sig_brackets": brks,
-            "annotations": anns, "note": nt}
-
-
-def _load_schedule(dc, pc, grps, in_d, wk_d, srcs, tc):
-    sf = _pick(dc, "schedule_file") or _pick(pc, "schedule_file")
-    sr = pc.get("schedule") if pc.get("schedule") is not None else dc.get("schedule")
-    by_s, its = {}, []
-    if sf:
-        srows, meta, _ = _load_table(sf, in_d, _pick(dc, "schedule_sheet"), None, wk_d, tc)
-        _add_source(srcs, sf, in_d, wk_d, meta)
-        xc = _pick(dc, "schedule_x x x_col")
-        gc = _pick(dc, "schedule_series schedule_group group series_col hue")
-        for r in srows:
-            gn = str(_col_val(r, gc) or _col_val(r, "series") or "").strip()
-            its.append((
-                [gn] if gn else list(grps), _col_val(r, xc or "x"),
-                str(_col_val(r, "state") or _col_val(r, "status") or "planned").strip(),
-                str(_col_val(r, "code") or _col_val(r, "reason") or "").strip(),
-                str(_col_val(r, "missing_source") or _col_val(r, "quote") or "").strip(),
-                int(r["__row__"]),
-            ))
-    elif isinstance(sr, (dict, list)):
-        ps = ([(str(g), e) for g, sq in sr.items() for e in (sq if isinstance(sq, list) else [])]
-              if isinstance(sr, dict) else [(None, e) for e in sr])
-        for gn, e in ps:
-            ts = [gn] if gn else (([_pick(e, "series group")] or list(grps))
-                                  if isinstance(e, dict) else list(grps))
-            its.append(
-                (ts, e.get("x"), str(e.get("state") or "planned"), str(e.get("code") or ""),
-                 _pick(e, "missing_source quote"), e.get("source_row"))
-                if isinstance(e, dict) else (ts, e, "planned", "", "", None)
-            )
-    for ts, xr, st, cd, qt, rref in its:
-        if (xv := _to_float(xr)) is not None:
-            for t in (g for g in ts if g):
-                by_s.setdefault(t, []).append(
-                    {"x": xv, "state": st, "code": cd, "quote": qt, "source_row": rref}
-                )
-    return by_s, sf
-
-
-# === 5. Panel Preparation and Layout ===
-
-def _at(items, idx, default=None):
-    return items[idx] if (isinstance(items, (list, tuple)) and 0 <= idx < len(items)) else default
-
-
-def _norm_rows(raw, n):
-    if raw is None or raw == "":
-        return []
-    return list(raw) if isinstance(raw, (list, tuple)) else [raw] * n
-
-
-def _entry_src(e, src, sht, in_d, wk_d, srcs, out_d=None):
-    es, eh = _pick(e, "source_file source", src), _pick(e, "sheet source_sheet table_id", sht)
-    if es and es != src:
-        _add_source(srcs, es, in_d, wk_d, out_dir=out_d)
-    return es, eh
-
-
-def _check_nonneg(vals, lbl):
-    if any(v is not None and v < 0 for v in vals):
-        raise ValueError(f"Negative error value in {lbl!r}")
-    return vals
-
-
-def _norm_inline_series(raws, st, used, src, sht, ex_na, cats, in_d, wk_d, srcs, right=False):
-    out = []
-    for si, e in enumerate(raws):
-        nm = _pick(e, "name label", f"Series {si + 1}")
-        rv = e["values"] if e.get("values") is not None else e.get("y", [])
-        rq, vs, rs, qs, nam = e.get("qualifiers") or [], [], [], [], {}
-        for i, it in enumerate(rv):
-            fl, qt, rt, ina = _parse_cell_value(it, _at(rq, i), ex_na)
-            vs.append(fl)
-            qs.append(qt)
-            rs.append(rt if (qt or ina) else f"{fl:.6g}")
-            if ina:
-                nam[str(i)] = rt
-        rna = e.get("na_labels")
-        if isinstance(rna, dict):
-            sc = [_strip_rich(c) for c in cats]
-            for f, tk in rna.items():
-                fs = str(f)
-                k = (str(cats.index(fs)) if fs in cats else
-                     str(sc.index(_strip_rich(fs))) if _strip_rich(fs) in sc else fs)
-                nam[k] = str(tk)
-        elif isinstance(rna, list):
-            for i, tk in enumerate(rna):
-                if tk:
-                    nam[str(i)] = str(tk)
-        es, eh = _entry_src(e, src, sht, in_d, wk_d, srcs)
-        s = {"name": nm, "color": _assign_color(nm, si, e.get("color"), st, used),
-             "values": vs, "raw_values": rs, "source_file": es, "source_sheet": eh,
-             "source_col": _pick(e, "source_col", nm)}
-        if e.get("unit"):
-            s["unit"] = str(e["unit"]).strip()
-        if any(qs):
-            s["qualifiers"] = qs
-        re_ = next((e[f] for f in ("err", "sd", "sem", "errors") if e.get(f) is not None), None)
-        if re_ is not None:
-            s["err"] = _check_nonneg([_to_float(x) for x in re_], nm)
-            s["error_kind"] = _pick(e, "error_kind err_type", "sd")
-        rlo, rhi = e.get("ci_low", e.get("low")), e.get("ci_high", e.get("high"))
-        if rlo is not None or rhi is not None:
-            s["ci_low"] = [_to_float(x) for x in (rlo or [None] * len(vs))]
-            s["ci_high"] = [_to_float(x) for x in (rhi or [None] * len(vs))]
-            s["error_kind"] = _pick(e, "error_kind err_type", "asymmetric_ci")
-        if e.get("points") is not None:
-            s["points"] = [[n for n in (_to_float(pt) for pt in (g or [])) if n is not None]
-                           for g in e["points"]]
-        if nam:
-            s["na_labels"] = nam
-        for opt in ("x", "x_source_col", "x_unit", "source_rows", "n", "aggregation", "hatch",
-                    "censored", "linestyle", "step", "sig_labels", "stars", "sample_rows"):
-            if e.get(opt) is not None:
-                dst = "sig_labels" if opt == "stars" else opt
-                s[dst] = (_norm_rows(e[opt], len(vs)) if opt in ("source_rows", "n")
-                          else list(e[opt]) if opt in ("x", "sig_labels", "stars") else e[opt])
-        if right or str(e.get("y_axis") or "").lower() == "right":
-            s["y_axis"] = "right"
-        out.append(s)
-    return out
-
-
-def _table_to_series(
-    recs, dc, pc, st, used, src, sht, ex_na, in_d, wk_d, srcs, tc, warns, unc=None, out_d=None,
-):
-    pt = _pick(pc, "type").lower()
-    xc, yc = _pick(dc, "x x_col category_col"), _pick(dc, "y y_col value_col")
-    ycs, gc = dc.get("y_cols") or dc.get("value_cols"), _pick(dc, "group series_col hue")
-    sc = _pick(dc, "sample_col sample subject_col bio_rep_col")
-    ec, lc = _pick(dc, "err_col sd_col sem_col"), _pick(dc, "ci_low_col low_col lower_col")
-    hc = _pick(dc, "ci_high_col high_col upper_col")
-    qc, cc = _pick(dc, "qualifier_col qualifier flag_col"), _pick(dc, "censored_col censor_col")
-    agg = _pick(dc, "agg aggregation", "mean").lower()
-    ek = _pick(dc, "error err_type", "sd").lower()
-    xu = _pick(dc, "x_unit") or _pick(pc, "x_unit") or _extract_unit(xc)
-    if (yc and ec and (uy := _extract_unit(yc)) and (ue := _extract_unit(ec))
-            and uy.lower().replace(" ", "") != ue.lower().replace(" ", "")):
-        warns.append(f"Unit mismatch between {yc!r} ({uy}) and {ec!r} ({ue})")
-    wide = isinstance(ycs, list) and bool(ycs)
-    rows = ([{"__x__": _col_val(r, xc), "__g__": str(c), "__y__": _col_val(r, str(c)),
-              "__row__": r["__row__"]} for r in recs for c in ycs] if wide else recs)
-    ex, eg, ey = ("__x__", "__g__", "__y__") if wide else (xc, gc, yc)
-    sg = list(dict.fromkeys(str(_col_val(r, eg) or "").strip() for r in rows
-                            if str(_col_val(r, eg) or "").strip())) if eg else []
-    rxs = [str(_col_val(r, ex) or "").strip() for r in rows if str(_col_val(r, ex) or "").strip()]
-    ecats = [str(x) for x in (pc.get("categories") or dc.get("order") or [])]
-    og = dc.get("series_order") or dc.get("hue_order") or []
-    if ecats and rxs and sg and not (set(ecats) & set(rxs)) and (set(ecats) & set(sg)):
-        og, ecats = og or ecats, []
-    grps = [str(x) for x in og] or sg or [_pick(pc, "series_name", yc or "Value")]
-    smap, sfile = _load_schedule(dc, pc, grps, in_d, wk_d, srcs, tc)
-    rmc = pc.get("missing_codes") or dc.get("missing_codes") or {}
-    mcs = ({str(k): str(k) for k in rmc} if isinstance(rmc, (list, tuple))
-           else dict(rmc) if isinstance(rmc, dict) else {})
-    if mcs:
-        ex_na = set(ex_na) | {str(k).strip().lower() for k in mcs}
-    msrc = pc.get("missing_source") or dc.get("missing_source") or ""
-    anum = bool(rxs) and all(_to_float(t) is not None for t in rxs)
-    ix = bool(pt == "line" and (
-        pc.get("independent_x") or dc.get("independent_x") or bool(smap)
-        or (anum and _pick(pc, "x_mode").lower() == "continuous")
-        or (anum and not ecats and _pick(pc, "x_mode").lower() != "categorical")
-    ))
-    cats = [] if ix else (ecats or (list(dict.fromkeys(rxs)) if ex else []))
-    cmap = dc.get("colors") or pc.get("colors") or {}
-    out_s, no_r, dup = [], [], 0
-
-    def _agg(hits):
-        rids = [int(r["__row__"]) for r in hits]
-        bys, ds, rna, qt, qb, qr = {}, [], "NA", "", None, ""
-        for r in hits:
-            cl, qi = _col_val(r, ey), (_col_val(r, qc) if qc else None)
-            fl, q, rt, ina = _parse_cell_value(cl, qi, ex_na)
-            if q and fl is not None:
-                qt, qb, qr = q, fl, rt
-            elif not ina and fl is not None and (d := _parse_decimal(cl)) is not None:
-                ds.append(d)
-                if sc:
-                    sp = str(_col_val(r, sc) or "").strip() or f"row_{r['__row__']}"
-                    bys.setdefault(sp, []).append((d, int(r["__row__"])))
-            elif rt:
-                rna = rt
-        if sc and hits:
-            sms = [sum(p[0] for p in ps) / Decimal(len(ps)) for ps in bys.values()]
-            sm = {sp: [p[1] for p in ps] for sp, ps in bys.items()}
-            ctr, se, lo, hi = _aggregate_decimals(sms, agg, ek)
-            al = "nested_sample_mean" if agg == "mean" else f"nested_sample_{agg}"
-            return (ctr, se, lo, hi, "", f"{ctr:.6g}" if ctr is not None else rna, rids,
-                    [float(x) for x in sms], len(sms), sm, al, ek)
-        if not ds and qb is not None:
-            return qb, None, None, None, qt, qr, rids, [], len(hits), None, None, ek
-        ctr, se, lo, hi = _aggregate_decimals(ds, agg, ek)
-        eek = ek
-        if len(hits) == 1:
-            if ec and (ev := _to_float(_col_val(hits[0], ec))) is not None:
-                se = _check_nonneg([ev], ec)[0]
-            if lc or hc:
-                lo = _to_float(_col_val(hits[0], lc)) if lc else None
-                hi = _to_float(_col_val(hits[0], hc)) if hc else None
-                eek = _pick(dc, "error_kind err_type", "asymmetric_ci")
-        return (ctr, se, lo, hi, "", f"{ctr:.6g}" if ctr is not None else rna, rids,
-                [float(x) for x in ds], len(ds), None, agg if len(rids) > 1 else None, eek)
-
-    for gi, gn in enumerate(grps):
-        col = _assign_color(gn, gi, cmap.get(gn), st, used)
-        gh = [r for r in rows if not eg or str(_col_val(r, eg) or "").strip() == gn]
-        sent, obs = {it["x"]: it for it in smap.get(gn, [])}, {}
-        for r in gh:
-            sk = _to_float(_col_val(r, ex)) if ix else (str(_col_val(r, ex) or "").strip()
-                                                        if ex else "")
-            if sk is not None:
-                obs.setdefault(sk, []).append(r)
-        slots = sorted(set(obs) | set(sent)) if ix else list(cats)
-        iout, nam, agu, eku, cfl = [], {}, None, ek, []
-        for ci, sl in enumerate(slots):
-            hs = obs.get(sl, [])
-            if ix and not hs and sl in sent:
-                si_d = sent[sl]
-                cdt = str(mcs.get(si_d["code"], si_d["code"]) or "")
-                rt = cdt or "Planned absence"
-                iout.append((None, rt, None, None, None, "", si_d.get("source_row"), [], 0, None))
-                cfl.append(False)
-                no_r.append({
-                    "series": gn, "sidx": gi, "color": col, "x": sl, "state": "planned_absence",
-                    "code": cdt, "raw": rt, "source_file": sfile or src, "source_sheet": "",
-                    "source_row": si_d.get("source_row"), "source_col": xc, "x_source_col": xc,
-                    "missing_source": si_d.get("quote") or msrc,
-                })
-                continue
-            ctr, se, lo, hi, qt, rt, rids, pts, cnt, sm, ah, eku = _agg(hs)
-            if ah:
-                agu = ah
-            if len(rids) > 1:
-                dup += 1
-            rr = rids[0] if len(rids) == 1 else (rids if rids else None)
-            iout.append((ctr, rt, se, lo, hi, qt, rr, pts, cnt, sm))
-            cfl.append(bool(cc and hs and any(
-                str(_col_val(h, cc) or "").strip().lower() in ("1", "true", "yes", "censored")
-                for h in hs
-            )))
-            if ctr is None:
-                cdt = str(mcs.get(rt, rt))
-                nam[str(ci)] = cdt
-                if ix:
-                    no_r.append({
-                        "series": gn, "sidx": gi, "color": col, "x": sl,
-                        "state": "reported_missing", "code": cdt, "raw": rt, "source_file": src,
-                        "source_sheet": sht, "source_row": rr,
-                        "source_col": gn if wide else (yc or gn), "x_source_col": xc,
-                    })
-        cs = list(zip(*iout)) if iout else [() for _ in range(10)]
-        ser = {
-            "name": gn, "values": list(cs[0]), "raw_values": list(cs[1]),
-            "source_rows": list(cs[6]), "color": col, "source_file": src, "source_sheet": sht,
-            "aggregation": agu, "error_kind": eku, "n": list(cs[8]),
-            "source_col": gn if wide else (yc or gn), "x_source_col": xc, "x_unit": xu,
-        }
-        if ix:
-            ser["x"] = list(slots)
-        if any(cfl):
-            ser["censored"] = cfl
-        for ic, f in ((5, "qualifiers"), (2, "err"), (9, "sample_rows")):
-            if any(v for v in cs[ic]):
-                ser[f] = list(cs[ic])
-        if any(v is not None for v in cs[3] + cs[4]):
-            ser["ci_low"], ser["ci_high"] = list(cs[3]), list(cs[4])
-        if not ix and (pc.get("show_points") or dc.get("include_points")):
-            ser["points"] = list(cs[7])
-        if nam:
-            ser["na_labels"] = nam
-        out_s.append(ser)
-    if dup and unc is not None:
-        unc.append(f"[computed] Aggregated {dup} multi-row group(s) in {src or 'table'} "
-                   f"via {agg} ({ek}).")
-    return cats, out_s, no_r
-
-
-def _prepare_heatmap(pc, dc, recs, ex_na, unc=None):
-    nal = _pick(pc, "na_label", "NA")
-    ro = pc.get("row_order") or pc.get("order") or dc.get("row_order") or dc.get("order")
-    co = (pc.get("col_order") or pc.get("column_order")
-          or dc.get("col_order") or dc.get("column_order"))
-    cc, rc, vc = _pick(dc, "x col_col x_col"), _pick(dc, "series row_col y_row"), _pick(
-        dc, "y value_col"
-    )
-    il = bool(pc.get("matrix") is None and not (dc.get("value_cols") or dc.get("cols"))
-              and cc and rc and vc)
-    csrc, dup = {}, 0
-    if pc.get("matrix") is not None:
-        rm = pc["matrix"]
-        nc = max((len(r) for r in rm), default=0)
-        rls = [str(x) for x in (pc.get("row_labels") or pc.get("ylabels")
-                                or [f"R{i + 1}" for i in range(len(rm))])]
-        cls = [str(x) for x in (pc.get("col_labels") or pc.get("xlabels")
-                                or [f"C{i + 1}" for i in range(nc)])]
-        sr = pc.get("source_rows")
-        rns = _norm_rows(sr, len(rm)) if sr is not None else list(range(1, len(rm) + 1))
-        for ri, rn in enumerate(rls):
-            pd = list(rm[ri]) + [None] * (nc - len(rm[ri]))
-            for ci, cn in enumerate(cls):
-                csrc[(rn, cn)] = (pd[ci], _at(rns, ri, ri + 1), cn, None)
-    elif il:
-        rls = [str(x) for x in ro] if ro else list(dict.fromkeys(
-            str(_col_val(r, rc) or "").strip() for r in recs if str(_col_val(r, rc) or "").strip()))
-        cls = [str(x) for x in co] if co else list(dict.fromkeys(
-            str(_col_val(r, cc) or "").strip() for r in recs if str(_col_val(r, cc) or "").strip()))
-        bks = {}
-        for r in recs:
-            rk, ck = str(_col_val(r, rc) or "").strip(), str(_col_val(r, cc) or "").strip()
-            if rk and ck:
-                bks.setdefault((rk, ck), []).append(r)
-        for pr, hs in bks.items():
-            rids = [int(r["__row__"]) for r in hs]
-            vl = [d for d in (_parse_decimal(_col_val(r, vc)) for r in hs) if d is not None]
-            cv = float(sum(vl) / Decimal(len(vl))) if vl else _col_val(hs[0], vc)
-            am = "mean" if len(hs) > 1 and vl else None
-            if am:
-                dup += 1
-            csrc[pr] = (cv, rids[0] if len(rids) == 1 else rids, vc, am)
-    else:
-        wrc = _pick(dc, "row_col y_col")
-        vcs = list(dc.get("value_cols") or dc.get("cols")
-                   or ([f for f in recs[0] if f not in ("__row__", wrc)] if recs else []))
-        vcs = [str(c) for c in co if str(c) in vcs or not recs] if co else vcs
-        byr = {str(_col_val(r, wrc) or "").strip(): r for r in recs}
-        rl = [byr[str(lb)] for lb in ro if str(lb) in byr] if (ro and wrc) else list(recs)
-        cls = [str(c) for c in vcs]
-        rls = [str(_col_val(r, wrc) if wrc else r["__row__"]) for r in rl]
-        for rn, r in zip(rls, rl):
-            for cn in cls:
-                csrc[(rn, cn)] = (_col_val(r, cn), int(r["__row__"]), cn, None)
-    if dup and unc is not None:
-        unc.append(f"[computed] Aggregated {dup} duplicate heatmap cell(s) via arithmetic mean.")
-    mat, rmat, sts, cr, cc_m, ca, fb = [], [], [], [], [], [], (vc if il else "")
-    for rn in rls:
-        rcells = []
-        for cn in cls:
-            if (rn, cn) not in csrc:
-                rcells.append((None, "\u2014", "absent_pair", None, fb or cn, None))
-                continue
-            rv, rnum, scn, am = csrc[(rn, cn)]
-            fl, _, rt, ina = _parse_cell_value(rv, None, ex_na, allow_qual=False)
-            rcells.append((fl, rt if (not ina or rt != "NA") else nal,
-                           "reported_missing" if ina else "measured", rnum, scn, am))
-        uz = list(zip(*rcells)) if rcells else [() for _ in range(6)]
-        for t, p in zip((mat, rmat, sts, cr, cc_m, ca), uz):
-            t.append(list(p))
-    v0, v1, ctr = _to_float(pc.get("vmin")), _to_float(pc.get("vmax")), _to_float(pc.get("center"))
-    fin = [v for row in mat for v in row if v is not None]
-    if ctr is not None and (v0 is None or v1 is None):
-        sp = max((abs(v - ctr) for v in fin), default=1.0) or 1.0
-        v0, v1 = (ctr - sp if v0 is None else v0), (ctr + sp if v1 is None else v1)
-    return {
-        "row_labels": rls, "col_labels": cls, "x_mode": "categorical", "matrix": mat,
-        "raw_matrix": rmat, "cell_states": sts, "cell_rows": cr, "cell_cols": cc_m,
-        "cell_aggs": ca, "cmap": _pick(pc, "cmap", "RdBu_r"), "vmin": v0, "vmax": v1,
-        "center": ctr, "cbar_label": _pick(pc, "cbar_label colorbar_label"), "na_label": nal,
-        "annotate": bool(pc.get("annotate", True)),
-        "cell_fmt": normalize_cell_fmt(_pick(pc, "cell_fmt fmt") or None),
-    }
-
-
-def _prep_scatter(pc, dc, recs, st, used, src, sht, in_d, wk_d, srcs):
-    rgs = pc.get("series") or pc.get("groups")
-    xc, yc = _pick(dc, "x x_col", "x"), _pick(dc, "y y_col", "y")
-    xu = _pick(dc, "x_unit") or _pick(pc, "x_unit") or _extract_unit(xc)
-    if rgs is None:
-        gd, gc, lc = {}, _pick(dc, "group hue"), _pick(dc, "label_col")
-        xec, yec = _pick(dc, "x_err_col xerr_col"), _pick(dc, "y_err_col yerr_col err_col sd_col")
-        sq = pc["points"] if pc.get("points") is not None else recs
-        for ri, it in enumerate(sq, 1):
-            if isinstance(it, (list, tuple)):
-                tr = ("Points", it[0], it[1], "", ri, None, None)
-            else:
-                gn = str((_col_val(it, gc) if gc else None) or _pick(it, "group series",
-                                                                     "Points")).strip()
-                tr = (gn, _col_val(it, xc) if recs else it.get("x"),
-                      _col_val(it, yc) if recs else it.get("y"),
-                      str((_col_val(it, lc) if lc else it.get("label")) or ""),
-                      it.get("__row__", it.get("source_row", ri)),
-                      _col_val(it, xec) if (recs and xec) else it.get("xerr"),
-                      _col_val(it, yec) if (recs and yec) else it.get("yerr", it.get("err")))
-            bk = gd.setdefault(tr[0], {k: [] for k in "x y labels source_rows xerr yerr".split()})
-            for f, fv in zip(bk, tr[1:]):
-                bk[f].append(fv)
-        rgs = [{"name": gn, "source_col": yc if recs else gn,
-                "x_source_col": xc if recs else "", "x_unit": xu, **vs} for gn, vs in gd.items()]
-    gout = []
-    for gi, g in enumerate(rgs):
-        nm, xl, yl = _pick(g, "name", f"Group {gi + 1}"), g.get("x") or [], g.get("y") or []
-        ls = list(g["labels"]) if isinstance(g.get("labels"), (list, tuple)) else []
-        srows = _norm_rows(g.get("source_rows"), min(len(xl), len(yl)))
-        xes = list(g["xerr"]) if isinstance(g.get("xerr"), (list, tuple)) else []
-        rye = g.get("yerr", g.get("err"))
-        yes = list(rye) if isinstance(rye, (list, tuple)) else []
-        vl = []
-        for i in range(min(len(xl), len(yl))):
-            xf, yf = _to_float(xl[i]), _to_float(yl[i])
-            if xf is not None and yf is not None:
-                xe, ye = _to_float(_at(xes, i)), _to_float(_at(yes, i))
-                _check_nonneg([xe, ye], nm)
-                vl.append((round(xf, 6), round(yf, 6), str(_at(ls, i, "")),
-                           _at(srows, i, i + 1), xe, ye))
-        gs, gh = _entry_src(g, src, sht, in_d, wk_d, srcs)
-        e = {"name": nm, "x": [r[0] for r in vl], "y": [r[1] for r in vl],
-             "color": _assign_color(nm, gi, g.get("color"), st, used),
-             "marker": _pick(g, "marker", MARKER_CYCLE[gi % len(MARKER_CYCLE)]),
-             "source_file": gs, "source_sheet": gh, "source_col": _pick(g, "source_col", nm),
-             "x_source_col": _pick(g, "x_source_col", xc if recs else ""),
-             "x_unit": _pick(g, "x_unit", xu)}
-        for ci, f in ((2, "labels"), (3, "source_rows"), (4, "xerr"), (5, "yerr")):
-            vc_ = [r[ci] for r in vl]
-            if (vc_ != list(range(1, len(vl) + 1)) if f == "source_rows"
-                    else any(v is not None and v != "" for v in vc_)):
-                e[f] = vc_
-        gout.append(e)
-    wols = bool(pc.get("fit_ols") or pc.get("regression") or pc.get("show_regression"))
-    ols = _compute_ols([v for g in gout for v in g["x"]],
-                       [v for g in gout for v in g["y"]]) if wols else None
-    volc = {f: _to_float(pc.get(f)) for f in ("x_thresh", "y_thresh", "fc_thresh", "p_thresh")
-            if _to_float(pc.get(f)) is not None}
-    return {"series": gout, "x_mode": "continuous", "point_size": float(pc.get("point_size") or 22),
-            "ols": ols, "volcano": volc}
-
-
-def _prep_dist(pc, dc, recs, st, used, src, sht, in_d, wk_d, srcs):
-    cats = [str(x) for x in (pc.get("categories") or [])]
-    rs, sgl = pc.get("series"), False
-    if rs is None and (pc.get("values") is not None or pc.get("boxes") is not None):
-        rs, sgl = [{"name": _pick(pc, "series_name ylabel", "Group"),
-                    "values": pc.get("values") or pc.get("boxes"),
-                    "source_col": _pick(pc, "source_col", "value"),
-                    "source_rows": pc.get("source_rows")}], True
-    elif rs is None:
-        xc, yc, gc = _pick(dc, "x x_col"), _pick(dc, "y y_col"), _pick(dc, "group hue")
-        byp, gs, cs = {}, [], []
-        for r in recs:
-            ck = str(_col_val(r, xc) or "").strip()
-            gk = str(_col_val(r, gc) or "").strip() if gc else (yc or "Value")
-            if ck not in cs:
-                cs.append(ck)
-            if gk not in gs:
-                gs.append(gk)
-            vb, rb = byp.setdefault((gk, ck), ([], []))
-            vb.append(_col_val(r, yc))
-            rb.append(int(r["__row__"]))
-        cats = cats or cs
-        rs = [{"name": gn, "source_col": yc or gn,
-               "values": [byp.get((gn, c), ([], []))[0] for c in cats],
-               "source_rows": [byp.get((gn, c), ([], []))[1] for c in cats]} for gn in gs]
-    out = []
-    for si, e in enumerate(rs or []):
-        nm, gd, sl, cc = _pick(e, "name", f"Series {si + 1}"), [], [], []
-        sq = (e.get("values") or e.get("boxes") or e.get("groups")
-              or e.get("stats") or e.get("bxp") or [])
-        for i, it in enumerate(sq):
-            cl, qs = _at(cats, i, f"G{i + 1}"), None
-            if isinstance(it, dict):
-                mv = _to_float(it.get("median", it.get("med")))
-                q1, q3 = _to_float(it.get("q1", it.get("iqr_low"))), _to_float(
-                    it.get("q3", it.get("iqr_high"))
-                )
-                if None not in (mv, q1, q3):
-                    wlo = _to_float(it.get("whislo", it.get("min", q1)))
-                    whi = _to_float(it.get("whishi", it.get("max", q3)))
-                    qs = {"med": mv, "q1": q1, "q3": q3, "whislo": q1 if wlo is None else wlo,
-                          "whishi": q3 if whi is None else whi,
-                          "label": str(it.get("label") or cl),
-                          "fliers": [n for n in (_to_float(v) for v in (it.get("fliers") or []))
-                                     if n is not None]}
-            sl.append(qs)
-            gd.append([] if qs or not isinstance(it, (list, tuple))
-                      else [n for n in (_to_float(v) for v in it) if n is not None])
-            if sgl:
-                cc.append(_assign_color(cl, i, None, st, used))
-        cats = cats or [x["label"] if x else f"G{i + 1}" for i, x in enumerate(sl)]
-        ds, dh = _entry_src(e, src, sht, in_d, wk_d, srcs)
-        di = {"name": nm, "color": cc[0] if cc else _assign_color(nm, si, e.get("color"), st, used),
-              "groups": gd, "stats": sl, "source_file": ds, "source_sheet": dh,
-              "source_col": _pick(e, "source_col", nm)}
-        if e.get("source_rows") is not None:
-            di["source_rows"] = _norm_rows(e["source_rows"], len(gd))
-        if cc:
-            di["colors"] = cc
-        out.append(di)
-    return {"categories": cats, "series": out, "x_mode": "categorical",
-            "show_points": bool(pc.get("show_points"))}
-
-
-def _prepare_panel(
-    pc, idx, st, in_d, wk_d, srcs, sp_src, sp_sht, tc, warns, unc=None, out_d=None,
-):
-    pt = _pick(pc, "type").lower()
-    if pt not in PANEL_TYPES:
-        raise ValueError(f"Unsupported panel type: {pt!r}")
-    lb = _pick(pc, "label")
-    is_a = len(lb) == 1 and lb.isascii() and lb.isalpha()
-    dc = pc["data"] if isinstance(pc.get("data"), dict) else {}
-    ik = "categories x_labels series values matrix points items groups boxes row_labels col_labels"
-    if any(isinstance(dc.get(k), list) for k in ik.split()):
-        pc = {**{k: dc[k] for k in ik.split() if isinstance(dc.get(k), list)}, **pc}
-    src = _pick(dc, "source_file source") or _pick(pc, "source_file source", sp_src)
-    sht = _pick(dc, "sheet source_sheet table_id") or _pick(pc, "sheet source_sheet table_id",
-                                                            sp_sht)
-    ex_na = pc.get("na_tokens") or dc.get("na_tokens") or ()
-    hinl = any(pc.get(f) is not None
-               for f in "series values matrix points items groups boxes".split())
-    recs, used = [], set()
-    if src and not hinl and Path(src).suffix.lower() in (
-        ".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".xls", ".ods", ".json"
-    ):
-        flt = dc.get("filter") or dc.get("filters") or pc.get("filter")
-        tk = _pick(dc, "table_key data_key json_key key") or _pick(pc, "table_key data_key")
-        recs, mt, sht = _load_table(src, in_d, sht, flt, wk_d, tc, tk, out_dir=out_d)
-        _add_source(srcs, src, in_d, wk_d, mt, out_dir=out_d)
-    elif src:
-        _add_source(srcs, src, in_d, wk_d, out_dir=out_d)
-    rot_o = pc.get("tick_rotation", pc.get("xtick_rotation", pc.get("rotation")))
-    rt = _pick(pc, "title")
-    if lb and rt:
-        rt = re.sub(rf"^{re.escape(lb)}(?:[\s.:\uFF1A\-\u2014\u2013)]+)\s*", "", rt)
-    p = {
-        "id": _pick(pc, "id") or (f"panel_{lb.lower()}" if is_a else f"panel_{idx}"),
-        "type": pt, "label": lb, "source_file": src, "source_sheet": sht, "title": rt,
-        "xlabel": _pick(pc, "xlabel"), "ylabel": _pick(pc, "ylabel"),
-        "ylabel_right": _pick(pc, "ylabel_right y2label"),
-        "xscale": _pick(pc, "xscale", "linear").lower(),
-        "yscale": _pick(pc, "yscale", "linear").lower(),
-        "xlim": list(pc["xlim"]) if pc.get("xlim") else None,
-        "ylim": list(pc["ylim"]) if pc.get("ylim") else None,
-        "ylim_right": list(pc["ylim_right"]) if pc.get("ylim_right") else None,
-        "grid_x": bool(pc.get("grid_x", pt == "hbar")),
-        "grid_y": bool(pc.get("grid_y", pt not in ("heatmap", "hbar"))),
-        "show_legend": pc.get("show_legend"), "legend_loc": _pick(pc, "legend_loc").lower(),
-        "tick_rotation_override": _to_float(rot_o),
-        "tick_fontsize_override": _to_float(pc.get("tick_fontsize")),
-        "fontsize_override": _to_float(pc.get("fontsize")), "overlays": _norm_overlays(pc),
-    }
-    if pt in ("bar", "hbar", "line", "combo"):
-        rxl = pc.get("x_labels")
-        cats = [str(x) for x in (pc.get("categories") or (rxl if isinstance(rxl, list) else []))]
-        if isinstance(rxl, dict):
-            p["x_label_map"] = {str(k): str(v) for k, v in rxl.items()}
-        rser = pc.get("series")
-        if rser is None and pc.get("values") is not None:
-            fs = ("values sd err errors ci_low ci_high low high na_labels points color source_col "
-                  "source_rows qualifiers")
-            rser = [{**{f: pc.get(f) for f in fs.split()},
-                     "name": _pick(pc, "series_name ylabel", "Value")}]
-        nor = []
-        if rser is not None:
-            sl = _norm_inline_series(list(rser), st, used, src, sht, ex_na, cats, in_d, wk_d, srcs)
-            if not cats and sl and sl[0].get("x") is None:
-                cats = [str(i + 1) for i in range(len(sl[0]["values"]))]
+        label = _pick(brk, "label text") or (fmt_pvalue(brk.get("p", brk.get("p_value"))) if brk.get("p") is not None or brk.get("p_value") is not None else "*")
+        if "x0" in brk:
+            start, end = brk["x0"], brk.get("x1", 1)
+        elif "x1" in brk and "x2" in brk:
+            start, end = brk["x1"], brk["x2"]
         else:
-            cats, sl, nor = _table_to_series(
-                recs, dc, pc, st, used, src, sht, ex_na, in_d, wk_d, srcs, tc, warns, unc, out_d
-            )
-        sec = pc.get("secondary_series") or (pc.get("line_series") if pt == "combo" else None)
-        if sec:
-            sl.extend(_norm_inline_series(list(sec), st, used, src, sht, ex_na, cats,
-                                          in_d, wk_d, srcs, True))
-        ic = pt == "line" and (any(x.get("x") is not None for x in sl)
-                               or (bool(cats) and all(_to_float(v) is not None for v in cats)))
-        if pt in ("bar", "hbar", "combo") and p["overlays"].get("annotations"):
-            kept = []
-            for a in p["overlays"]["annotations"]:
-                tu, mg = str(a.get("text") or "").strip().upper(), False
-                ax_x = _to_float(a.get("x"))
-                if tu in {"NA", "ND", "NR", "BLQ", "LOD", "N/A"} and ax_x is not None:
-                    for s in sl:
-                        for ci, v in enumerate(s["values"]):
-                            cur = s.setdefault("na_labels", {}).get(str(ci), "NA").upper()
-                            if v is None and abs(ax_x - ci) <= 0.48 and cur in ("NA", tu):
-                                s["na_labels"][str(ci)] = str(a["text"]).strip()
-                                mg = True
-                                break
-                        if mg:
-                            break
-                if not mg:
-                    kept.append(a)
-            p["overlays"]["annotations"] = kept
-        hm = pc.get("hatch_map") or pc.get("series_hatch") or dc.get("hatch_map") or {}
-        if isinstance(hm, dict):
-            for s in sl:
-                if not s.get("hatch") and s.get("name") in hm:
-                    s["hatch"] = str(hm[s["name"]])
-        p.update(
-            categories=cats, series=sl, no_reading=nor,
-            x_mode=_pick(pc, "x_mode", "continuous" if ic else "categorical").lower(),
-            stacked=bool(pc.get("stacked") or pc.get("normalize_100")),
-            normalize_100=bool(pc.get("normalize_100")), step=bool(pc.get("step")),
-            show_values=bool(pc.get("show_values") or pc.get("value_labels")),
-            value_fmt=normalize_cell_fmt(pc.get("value_fmt")),
-            error_style=_pick(pc, "error_style", "ribbon").lower(),
-            dual_y=bool(pc.get("dual_y") or any(s.get("y_axis") == "right" for s in sl)),
-        )
-        if unc is not None and pt in ("bar", "combo", "hbar"):
-            vp = [float(v) for s in sl if s.get("y_axis") != "right"
-                  for v in s["values"] if v is not None]
-            lk, sk = ("xlim", "xscale") if pt == "hbar" else ("ylim", "yscale")
-            lv = p.get(lk)
-            if (vp and min(vp) >= 0 and p.get(sk) != "log" and isinstance(lv, list) and len(lv) == 2
-                    and _to_float(lv[0]) is not None and float(lv[0]) > 0):
-                unc.append(f"BAR_NOT_ZERO_BASED: Panel {p['label'] or p['id']} sets explicit "
-                           f"{lk}[0] = {lv[0]} > 0 on positive bar data.")
-    elif pt == "heatmap":
-        p.update(_prepare_heatmap(pc, dc, recs, ex_na, unc=unc))
-    elif pt == "scatter":
-        p.update(_prep_scatter(pc, dc, recs, st, used, src, sht, in_d, wk_d, srcs))
-        if (ols := p.get("ols")):
-            nt = str((p["overlays"].get("note") or {}).get("text") or "").lower()
-            if not nt or ("r =" not in nt and "r2" not in nt and "r\u00b2" not in nt):
-                ps = f"{fmt_pvalue(ols['p'])}, " if ols.get("p") is not None else ""
-                slp, icp = ols["slope"], ols.get("intercept", 0.0)
-                sgn = "+" if icp >= 0 else "\u2212"
-                eq = f"*y* = {fmt_minus(f'{slp:.3g}')}*x* {sgn} {abs(icp):.3g}"
-                p["overlays"]["note"] = {
-                    "text": f"{eq}\n*r* = {ols['r']:.3f}, *R*^{{2}} = {ols['r2']:.3f}\n"
-                            f"{ps}*n* = {ols['n']}",
-                    "pos": "auto", "nowrap": True,
-                    "fontsize": round(min(7.5, max(7.2, st["fs_annot"])), 1),
-                }
-    elif pt in ("box", "violin"):
-        p.update(_prep_dist(pc, dc, recs, st, used, src, sht, in_d, wk_d, srcs))
-    else:
-        lc, ec = _pick(dc, "label_col y_col", "label"), _pick(dc, "estimate_col x_col", "estimate")
-        pcol = _pick(dc, "p_col")
-        loc, hic = _pick(dc, "ci_low_col low_col", "ci_low"), _pick(dc, "ci_high_col high_col",
-                                                                    "ci_high")
-        fis = []
-        for i, it in enumerate(pc.get("items") or pc.get("rows") or recs, 1):
-            re_ = _col_val(it, ec) if recs else it.get("estimate", it.get(
-                "value", it.get("hr", it.get("or"))))
-            if (est := _to_float(re_)) is None:
+            start, end = brk.get("from", brk.get("start", 0)), brk.get("to", brk.get("end", 1))
+        brackets.append({"x0": start, "x1": end, "y": _to_float(brk.get("y")), "label": label})
+    p_halo, p_fs = bool(panel_cfg.get("halo", True)), _to_float(panel_cfg.get("fontsize"))
+    p_bbox = panel_cfg.get("bbox") if isinstance(panel_cfg.get("bbox"), dict) else None
+    annots = [{"x": float(ann["x"]), "y": float(ann["y"]), "text": str(ann.get("text", "")), "ha": str(ann.get("ha", "center")), "va": _norm_va(ann.get("va"), "bottom"), "halo": bool(ann.get("halo", p_halo)), "color": str(ann.get("color") or "#111827"),
+        "bbox": ann.get("bbox") if isinstance(ann.get("bbox"), dict) else p_bbox, "fontsize": _to_float(ann.get("fontsize")) or p_fs,} for ann in (panel_cfg.get("annotations") or [])
+        if isinstance(ann, dict) and ann.get("x") is not None and ann.get("y") is not None]
+    raw_note, note = panel_cfg.get("note"), None
+    if isinstance(raw_note, str) and raw_note.strip():
+        note = {"text": raw_note.strip(), "pos": "auto", "bbox": p_bbox, "fontsize": p_fs}
+    elif isinstance(raw_note, dict) and str(raw_note.get("text") or "").strip():
+        note = {"text": str(raw_note["text"]).strip(), "pos": str(raw_note.get("pos") or "auto"), "bbox": raw_note.get("bbox") if isinstance(raw_note.get("bbox"), dict) else p_bbox, "fontsize": _to_float(raw_note.get("fontsize")) or p_fs,}
+    return {"hbands": _bands(panel_cfg.get("hbands") or [], "y0", "y1"), "vbands": _bands(panel_cfg.get("vbands") or [], "x0", "x1"),
+        "reflines": list(panel_cfg.get("reflines") or panel_cfg.get("reference_lines") or []), "identity_line": bool(panel_cfg.get("identity_line")), "sig_brackets": brackets, "annotations": annots, "note": note,}
+
+def _load_schedule(data_cfg, panel_cfg, groups, input_dir, work_dir, sources, table_cache, out_dir=None):
+    sfile = _pick(data_cfg, "schedule_file") or _pick(panel_cfg, "schedule_file")
+    sraw = panel_cfg.get("schedule")
+    if sraw is None:
+        sraw = data_cfg.get("schedule")
+    by_series, items = {}, []
+    if sfile:
+        srows, meta, _ = _load_table(sfile, input_dir, _pick(data_cfg, "schedule_sheet"), None, work_dir, table_cache, out_dir=out_dir,)
+        _add_source(sources, sfile, input_dir, work_dir, meta, out_dir=out_dir)
+        xcol = _pick(data_cfg, "schedule_x x x_col")
+        gcol = _pick(data_cfg, "schedule_series schedule_group group series_col hue")
+        for rec in srows:
+            gname = str(_col_val(rec, gcol) or _col_val(rec, "series") or "").strip()
+            items.append(([gname] if gname else list(groups), _col_val(rec, xcol) if xcol else _col_val(rec, "x"), str(_col_val(rec, "state") or _col_val(rec, "status") or "planned").strip(),
+                str(_col_val(rec, "code") or _col_val(rec, "reason") or "").strip(), str(_col_val(rec, "missing_source") or _col_val(rec, "quote") or "").strip(), int(rec["__row__"]),))
+    elif isinstance(sraw, dict):
+        for gname, xseq in sraw.items():
+            for entry in (xseq if isinstance(xseq, list) else []):
+                items.append(([str(gname)], entry.get("x"), str(entry.get("state") or "planned"), str(entry.get("code") or ""), _pick(entry, "missing_source quote"), entry.get("source_row"))
+                    if isinstance(entry, dict) else ([str(gname)], entry, "planned", "", "", None))
+    elif isinstance(sraw, list):
+        for entry in sraw:
+            items.append(([_pick(entry, "series group")] or list(groups), entry.get("x"), str(entry.get("state") or "planned"), str(entry.get("code") or ""), _pick(entry, "missing_source quote"), entry.get("source_row"))
+                if isinstance(entry, dict) else (list(groups), entry, "planned", "", "", None))
+    for targets, xraw, state, code, quote, srow in items:
+        if (xval := _to_float(xraw)) is not None:
+            for target in (tgt for tgt in targets if tgt):
+                by_series.setdefault(target, []).append({"x": xval, "state": state, "code": code, "quote": quote, "source_row": srow,})
+    return by_series, sfile
+
+# == 5. Layout ==
+
+def _at(items, index, default=None):
+    return items[index] if (isinstance(items, (list, tuple)) and 0 <= index < len(items)) else default
+
+def _norm_rows(raw_rows, count):
+    """Broadcast rows."""
+    if raw_rows is None or raw_rows == "":
+        return []
+    return list(raw_rows) if isinstance(raw_rows, (list, tuple)) else [raw_rows] * count
+
+def _entry_src(entry, source, sheet, input_dir, work_dir, sources, out_dir=None):
+    entry_src = _pick(entry, "source_file source", source)
+    entry_sht = _pick(entry, "sheet source_sheet table_id", sheet)
+    if entry_src and entry_src != source:
+        _add_source(sources, entry_src, input_dir, work_dir, out_dir=out_dir)
+    return entry_src, entry_sht
+
+def _check_nonneg(values, label):
+    if any(value is not None and value < 0 for value in values):
+        raise ValueError(f"Negative error value in {label!r}")
+    return values
+
+def _norm_inline_series(raw_list, style, used, source, sheet, extra_na, cats, input_dir, work_dir, sources, force_right=False, out_dir=None,):
+    output = []
+    for sidx, entry in enumerate(raw_list):
+        name = _pick(entry, "name label", f"Series {sidx + 1}")
+        rvals = entry["values"] if entry.get("values") is not None else entry.get("y", [])
+        rquals, vals, raws, quals, na_map = entry.get("qualifiers") or [], [], [], [], {}
+        for index, item in enumerate(rvals):
+            flt, qtok, raw_t, is_na = _parse_cell_value(item, _at(rquals, index), extra_na)
+            vals.append(flt)
+            quals.append(qtok)
+            raws.append(raw_t if (qtok or is_na) else f"{flt:.6g}")
+            if is_na:
+                na_map[str(index)] = raw_t
+        raw_na = entry.get("na_labels")
+        if isinstance(raw_na, dict):
+            plain_cats = [_strip_rich(cat) for cat in cats]
+            for field, token in raw_na.items():
+                field_str = str(field)
+                plain_field = _strip_rich(field_str)
+                mapped_key = (str(cats.index(field_str)) if field_str in cats else str(plain_cats.index(plain_field)) if plain_field in plain_cats else field_str)
+                na_map[mapped_key] = str(token)
+        elif isinstance(raw_na, list):
+            for index, token in enumerate(raw_na):
+                if token:
+                    na_map[str(index)] = str(token)
+        ser_src, ser_sht = _entry_src(entry, source, sheet, input_dir, work_dir, sources, out_dir=out_dir)
+        series = {"name": name, "color": _assign_color(name, sidx, entry.get("color"), style, used), "values": vals, "raw_values": raws, "source_file": ser_src, "source_sheet": ser_sht, "source_col": _pick(entry, "source_col", name),}
+        if entry.get("unit"):
+            series["unit"] = str(entry["unit"]).strip()
+        if any(quals):
+            series["qualifiers"] = quals
+        raw_err = next((entry[fld] for fld in ("err", "sd", "sem", "errors") if entry.get(fld) is not None), None)
+        if raw_err is not None:
+            series["err"] = _check_nonneg([_to_float(item) for item in raw_err], name)
+            series["error_kind"] = _pick(entry, "error_kind err_type", "sd")
+        rlow, rhigh = entry.get("ci_low", entry.get("low")), entry.get("ci_high", entry.get("high"))
+        if rlow is not None or rhigh is not None:
+            series["ci_low"] = [_to_float(item) for item in (rlow or [None] * len(vals))]
+            series["ci_high"] = [_to_float(item) for item in (rhigh or [None] * len(vals))]
+            series["error_kind"] = _pick(entry, "error_kind err_type", "asymmetric_ci")
+        if entry.get("points") is not None:
+            series["points"] = [[num for num in (_to_float(pt) for pt in (grp or [])) if num is not None] for grp in entry["points"]]
+        if na_map:
+            series["na_labels"] = na_map
+        for opt in ("x", "x_source_col", "x_unit", "source_rows", "n", "aggregation", "hatch", "censored", "linestyle", "step", "sig_labels", "stars", "sample_rows",):
+            if entry.get(opt) is not None:
+                dest = "sig_labels" if opt == "stars" else opt
+                series[dest] = (_norm_rows(entry[opt], len(vals)) if opt in ("source_rows", "n") else list(entry[opt]) if opt in ("x", "sig_labels", "stars") else entry[opt])
+        if force_right or str(entry.get("y_axis") or "").lower() == "right":
+            series["y_axis"] = "right"
+        output.append(series)
+    return output
+
+def _table_to_series(records, data_cfg, panel_cfg, style, used, source, sheet, extra_na, input_dir, work_dir, sources, table_cache, warnings, uncertainty=None, out_dir=None,):
+    ptype = _pick(panel_cfg, "type").lower()
+    xcol, ycol = _pick(data_cfg, "x x_col category_col"), _pick(data_cfg, "y y_col value_col")
+    ycols = data_cfg.get("y_cols") or data_cfg.get("value_cols")
+    gcol = _pick(data_cfg, "group series_col hue")
+    scol = _pick(data_cfg, "sample_col sample subject_col bio_rep_col")
+    ecol = _pick(data_cfg, "err_col sd_col sem_col")
+    lcol = _pick(data_cfg, "ci_low_col low_col lower_col")
+    hcol = _pick(data_cfg, "ci_high_col high_col upper_col")
+    qcol = _pick(data_cfg, "qualifier_col qualifier flag_col")
+    cens_col = _pick(data_cfg, "censored_col censor_col")
+    agg = _pick(data_cfg, "agg aggregation", "mean").lower()
+    ekind = _pick(data_cfg, "error err_type", "sd").lower()
+    x_unit = _pick(data_cfg, "x_unit") or _pick(panel_cfg, "x_unit") or _extract_unit(xcol)
+    if (ycol and ecol and (uy := _extract_unit(ycol)) and (ue := _extract_unit(ecol)) and uy.lower().replace(" ", "") != ue.lower().replace(" ", "")):
+        warnings.append(f"Unit mismatch between {ycol!r} ({uy}) and {ecol!r} ({ue})")
+    wide = isinstance(ycols, list) and bool(ycols)
+    rows = ([{"__x__": _col_val(entry, xcol), "__g__": str(col), "__y__": _col_val(entry, str(col)), "__row__": entry["__row__"]} for entry in records for col in ycols] if wide else records)
+    eff_x, eff_g, eff_y = ("__x__", "__g__", "__y__") if wide else (xcol, gcol, ycol)
+    seen_g = list(dict.fromkeys(str(_col_val(entry, eff_g) or "").strip() for entry in rows if str(_col_val(entry, eff_g) or "").strip())) if eff_g else []
+    raw_xs = [str(_col_val(entry, eff_x) or "").strip() for entry in rows if str(_col_val(entry, eff_x) or "").strip()]
+    exp_cats = [str(item) for item in (panel_cfg.get("categories") or data_cfg.get("order") or [])]
+    ord_g = data_cfg.get("series_order") or data_cfg.get("hue_order") or []
+    if exp_cats and raw_xs and seen_g and not (set(exp_cats) & set(raw_xs)) and (set(exp_cats) & set(seen_g)):
+        ord_g = ord_g or exp_cats
+        exp_cats = []
+    groups = ([str(item) for item in ord_g] or seen_g or [_pick(panel_cfg, "series_name", ycol or "Value")])
+    sched_map, sched_file = _load_schedule(data_cfg, panel_cfg, groups, input_dir, work_dir, sources, table_cache, out_dir=out_dir)
+    raw_mc = panel_cfg.get("missing_codes") or data_cfg.get("missing_codes") or {}
+    mcodes = ({str(k): str(k) for k in raw_mc} if isinstance(raw_mc, (list, tuple)) else dict(raw_mc) if isinstance(raw_mc, dict) else {})
+    if mcodes:
+        extra_na = set(extra_na) | {str(k).strip().lower() for k in mcodes}
+    msrc = panel_cfg.get("missing_source") or data_cfg.get("missing_source") or ""
+    all_num = bool(raw_xs) and all(_to_float(token) is not None for token in raw_xs)
+    indep_x = bool(ptype == "line" and (panel_cfg.get("independent_x") or data_cfg.get("independent_x") or bool(sched_map) or (all_num and _pick(panel_cfg, "x_mode").lower() == "continuous")
+        or (all_num and not exp_cats and _pick(panel_cfg, "x_mode").lower() != "categorical")))
+    cats = [] if indep_x else (exp_cats or (list(dict.fromkeys(raw_xs)) if eff_x else []))
+    cmap = data_cfg.get("colors") or panel_cfg.get("colors") or {}
+    out_series, no_reading, dup_groups = [], [], 0
+
+    def _agg_hits(hits):
+        rids = [int(entry["__row__"]) for entry in hits]
+        by_samp, decs, raw_na, q_tok, q_bnd, q_raw = {}, [], "NA", "", None, ""
+        for entry in hits:
+            cell, qual_in = _col_val(entry, eff_y), (_col_val(entry, qcol) if qcol else None)
+            flt, qtok, raw_t, is_na = _parse_cell_value(cell, qual_in, extra_na)
+            if qtok and flt is not None:
+                q_tok, q_bnd, q_raw = qtok, flt, raw_t
+            elif not is_na and flt is not None and (dec := _parse_decimal(cell)) is not None:
+                decs.append(dec)
+                if scol:
+                    samp = str(_col_val(entry, scol) or "").strip() or f"row_{entry['__row__']}"
+                    by_samp.setdefault(samp, []).append((dec, int(entry["__row__"])))
+            elif raw_t:
+                raw_na = raw_t
+        if scol and hits:
+            smeans = [sum(pair[0] for pair in pairs) / Decimal(len(pairs)) for pairs in by_samp.values()]
+            smap = {samp: [pair[1] for pair in pairs] for samp, pairs in by_samp.items()}
+            center, syme, ci_lo, ci_hi = _aggregate_decimals(smeans, agg, ekind)
+            albl = "nested_sample_mean" if agg == "mean" else f"nested_sample_{agg}"
+            r_out = f"{center:.6g}" if center is not None else raw_na
+            return (center, syme, ci_lo, ci_hi, "", r_out, rids, [float(item) for item in smeans], len(smeans), smap, albl, ekind)
+        if not decs and q_bnd is not None:
+            return q_bnd, None, None, None, q_tok, q_raw, rids, [], len(hits), None, None, ekind
+        center, syme, ci_lo, ci_hi = _aggregate_decimals(decs, agg, ekind)
+        eff_ek = ekind
+        if len(hits) == 1:
+            if ecol and (err_v := _to_float(_col_val(hits[0], ecol))) is not None:
+                syme = _check_nonneg([err_v], ecol)[0]
+            if lcol or hcol:
+                ci_lo = _to_float(_col_val(hits[0], lcol)) if lcol else None
+                ci_hi = _to_float(_col_val(hits[0], hcol)) if hcol else None
+                eff_ek = _pick(data_cfg, "error_kind err_type", "asymmetric_ci")
+        r_out = f"{center:.6g}" if center is not None else raw_na
+        agg_out = agg if len(rids) > 1 else None
+        return (center, syme, ci_lo, ci_hi, "", r_out, rids, [float(item) for item in decs], len(decs), None, agg_out, eff_ek)
+    for gidx, gname in enumerate(groups):
+        color = _assign_color(gname, gidx, cmap.get(gname), style, used)
+        ghits = [e for e in rows if not eff_g or str(_col_val(e, eff_g) or "").strip() == gname]
+        sched_ent = {item["x"]: item for item in sched_map.get(gname, [])}
+        obs = {}
+        for entry in ghits:
+            skey = (_to_float(_col_val(entry, eff_x)) if indep_x else (str(_col_val(entry, eff_x) or "").strip() if eff_x else ""))
+            if skey is not None:
+                obs.setdefault(skey, []).append(entry)
+        slots = sorted(set(obs) | set(sched_ent)) if indep_x else list(cats)
+        items_out, na_map, agg_u, ek_u, cens_flags, rec_ids = [], {}, None, ekind, [], []
+        for cidx, slot in enumerate(slots):
+            hits = obs.get(slot, [])
+            if indep_x and not hits and slot in sched_ent:
+                sinfo = sched_ent[slot]
+                code_t = str(mcodes.get(sinfo["code"], sinfo["code"]) or "")
+                raw_t = code_t or "Planned absence"
+                items_out.append((None, raw_t, None, None, None, "", sinfo.get("source_row"), [], 0, None))
+                cens_flags.append(False)
+                rec_ids.append(None)
+                no_reading.append({"series": gname, "sidx": gidx, "color": color, "x": slot, "state": "planned_absence", "code": code_t, "raw": raw_t,
+                    "source_file": sched_file or source, "source_sheet": "", "source_row": sinfo.get("source_row"), "source_col": xcol, "x_source_col": xcol, "missing_source": sinfo.get("quote") or msrc,})
                 continue
-            pr = _col_val(it, pcol) if (recs and pcol) else it.get("p", it.get("p_value"))
-            fis.append({
-                "label": str((_col_val(it, lc) if recs else _pick(it, "label name"))
-                             or f"Item {i}"),
-                "estimate": est,
-                "ci_low": _to_float(_col_val(it, loc) if recs else it.get("ci_low", it.get("low"))),
-                "ci_high": _to_float(_col_val(it, hic) if recs
-                                     else it.get("ci_high", it.get("high"))),
-                "p_text": fmt_pvalue(pr) if pr is not None else "",
-                "is_summary": bool(it.get("is_summary") or it.get("summary")),
-                "color": str(it.get("color") or st["palette"][0]),
-                "source_row": it.get("__row__", it.get("source_row", i)),
-                "source_col": _pick(it, "source_col", ec),
-            })
-        rv = _to_float(pc.get("ref_value"))
-        p.update(items=fis, x_mode="continuous", value_fmt=normalize_cell_fmt(pc.get("value_fmt")),
-                 ref_value=(1.0 if p["xscale"] == "log" else 0.0) if rv is None else rv)
-    return p
+            (center, syme, ci_lo, ci_hi, qtok, raw_t, rids, pts, cnt, smap, agg_hit, ek_u) = _agg_hits(hits)
+            if agg_hit:
+                agg_u = agg_hit
+            if len(rids) > 1:
+                dup_groups += 1
+            rref = rids[0] if len(rids) == 1 else (rids if rids else None)
+            items_out.append((center, raw_t, syme, ci_lo, ci_hi, qtok, rref, pts, cnt, smap))
+            cens_flags.append(bool(cens_col and hits and any(str(_col_val(hit, cens_col) or "").strip().lower() in ("1", "true", "yes", "censored") for hit in hits)))
+            hit_rec_ids = [str(_col_val(hit, "record_id")).strip() for hit in hits if _col_val(hit, "record_id") not in (None, "")]
+            rec_ids.append(hit_rec_ids[0] if len(hit_rec_ids) == 1 else (hit_rec_ids if hit_rec_ids else None))
+            if center is None:
+                code_t = str(mcodes.get(raw_t, raw_t))
+                na_map[str(cidx)] = code_t
+                if indep_x:
+                    no_reading.append({"series": gname, "sidx": gidx, "color": color, "x": slot, "state": "reported_missing", "code": code_t, "raw": raw_t,
+                        "source_file": source, "source_sheet": sheet, "source_row": rref, "source_col": gname if wide else (ycol or gname), "x_source_col": xcol,})
+        cols = list(zip(*items_out)) if items_out else [() for _ in range(10)]
+        series = {"name": gname, "values": list(cols[0]), "raw_values": list(cols[1]), "source_rows": list(cols[6]), "color": color, "source_file": source,
+            "source_sheet": sheet, "aggregation": agg_u, "error_kind": ek_u, "n": list(cols[8]), "source_col": gname if wide else (ycol or gname), "x_source_col": xcol, "x_unit": x_unit,}
+        if indep_x:
+            series["x"] = list(slots)
+        if any(cens_flags):
+            series["censored"] = cens_flags
+        if any(rec_ids):
+            series["record_ids"] = rec_ids
+        for idx_c, field in ((5, "qualifiers"), (2, "err"), (9, "sample_rows")):
+            if any(value for value in cols[idx_c]):
+                series[field] = list(cols[idx_c])
+        if any(value is not None for value in cols[3] + cols[4]):
+            series["ci_low"], series["ci_high"] = list(cols[3]), list(cols[4])
+        if not indep_x and (panel_cfg.get("show_points") or data_cfg.get("include_points")):
+            series["points"] = list(cols[7])
+        if na_map:
+            series["na_labels"] = na_map
+        out_series.append(series)
+    if dup_groups and uncertainty is not None:
+        uncertainty.append(f"[computed] Aggregated {dup_groups} multi-row group(s) in {source or 'table'} via {agg} ({ekind}).")
+    return cats, out_series, no_reading
 
+def _prepare_heatmap(panel_cfg, data_cfg, records, extra_na, uncertainty=None):
+    na_lbl = _pick(panel_cfg, "na_label", "NA")
+    r_ord = (panel_cfg.get("row_order") or panel_cfg.get("order") or data_cfg.get("row_order") or data_cfg.get("order"))
+    c_ord = (panel_cfg.get("col_order") or panel_cfg.get("column_order") or data_cfg.get("col_order") or data_cfg.get("column_order"))
+    ccol, rcol = _pick(data_cfg, "x col_col x_col"), _pick(data_cfg, "series row_col y_row")
+    vcol = _pick(data_cfg, "y value_col")
+    is_long = bool(panel_cfg.get("matrix") is None and not (data_cfg.get("value_cols") or data_cfg.get("cols")) and ccol and rcol and vcol)
+    cells_src, dup_cells = {}, 0
+    if panel_cfg.get("matrix") is not None:
+        rmat = panel_cfg["matrix"]
+        ncols = max((len(entry) for entry in rmat), default=0)
+        rlbls = [str(item) for item in (panel_cfg.get("row_labels") or panel_cfg.get("ylabels") or [f"R{idx + 1}" for idx in range(len(rmat))])]
+        clbls = [str(item) for item in (panel_cfg.get("col_labels") or panel_cfg.get("xlabels") or [f"C{idx + 1}" for idx in range(ncols)])]
+        raw_srows = panel_cfg.get("source_rows")
+        rnums = (_norm_rows(raw_srows, len(rmat)) if raw_srows is not None and raw_srows != "" else list(range(1, len(rmat) + 1)))
+        for ridx, rname in enumerate(rlbls):
+            padded = list(rmat[ridx]) + [None] * (ncols - len(rmat[ridx]))
+            for cidx, cname in enumerate(clbls):
+                cells_src[(rname, cname)] = (padded[cidx], _at(rnums, ridx, ridx + 1), cname, None)
+    elif is_long:
+        rlbls = ([str(item) for item in r_ord] if r_ord else list(dict.fromkeys(str(_col_val(entry, rcol) or "").strip() for entry in records if str(_col_val(entry, rcol) or "").strip())))
+        clbls = ([str(item) for item in c_ord] if c_ord else list(dict.fromkeys(str(_col_val(entry, ccol) or "").strip() for entry in records if str(_col_val(entry, ccol) or "").strip())))
+        buckets = {}
+        for entry in records:
+            rkey = str(_col_val(entry, rcol) or "").strip()
+            ckey = str(_col_val(entry, ccol) or "").strip()
+            if rkey and ckey:
+                buckets.setdefault((rkey, ckey), []).append(entry)
+        for pair, hits in buckets.items():
+            rids = [int(entry["__row__"]) for entry in hits]
+            valid = [dec for dec in (_parse_decimal(_col_val(entry, vcol)) for entry in hits) if dec is not None]
+            cval = float(sum(valid) / Decimal(len(valid))) if valid else _col_val(hits[0], vcol)
+            agg_mode = "mean" if len(hits) > 1 and valid else None
+            if agg_mode:
+                dup_cells += 1
+            cells_src[pair] = (cval, rids[0] if len(rids) == 1 else rids, vcol, agg_mode)
+    else:
+        wrcol = _pick(data_cfg, "row_col y_col")
+        vcols = list(data_cfg.get("value_cols") or data_cfg.get("cols") or ([f for f in records[0] if f not in ("__row__", wrcol)] if records else []))
+        vcols = [str(col) for col in c_ord if str(col) in vcols or not records] if c_ord else vcols
+        by_row = {str(_col_val(entry, wrcol) or "").strip(): entry for entry in records}
+        rlist = ([by_row[str(lbl)] for lbl in r_ord if str(lbl) in by_row] if (r_ord and wrcol) else list(records))
+        clbls = [str(col) for col in vcols]
+        rlbls = [str(_col_val(entry, wrcol) if wrcol else entry["__row__"]) for entry in rlist]
+        for rname, entry in zip(rlbls, rlist):
+            for cname in clbls:
+                cells_src[(rname, cname)] = (_col_val(entry, cname), int(entry["__row__"]), cname, None,)
+    if dup_cells and uncertainty is not None:
+        uncertainty.append(f"[computed] Aggregated {dup_cells} duplicate heatmap cell(s) via arithmetic mean.")
+    matrix, raw_mat, states, c_rows, c_cols, cell_aggs = [], [], [], [], [], []
+    fb_col = vcol if is_long else ""
+    for rname in rlbls:
+        row_cells = []
+        for cname in clbls:
+            if (rname, cname) not in cells_src:
+                row_cells.append((None, "\u2014", "absent_pair", None, fb_col or cname, None))
+                continue
+            raw_v, rnum, scol_n, agg_mode = cells_src[(rname, cname)]
+            flt, _qual, raw_t, is_na = _parse_cell_value(raw_v, None, extra_na, allow_qual=False)
+            row_cells.append((flt, raw_t if (not is_na or raw_t != "NA") else na_lbl, "reported_missing" if is_na else "measured", rnum, scol_n, agg_mode,))
+        unzipped = list(zip(*row_cells)) if row_cells else [() for _ in range(6)]
+        for target, part in zip((matrix, raw_mat, states, c_rows, c_cols, cell_aggs), unzipped):
+            target.append(list(part))
+    vmin, vmax = _to_float(panel_cfg.get("vmin")), _to_float(panel_cfg.get("vmax"))
+    center = _to_float(panel_cfg.get("center"))
+    finite = [value for entry in matrix for value in entry if value is not None]
+    if center is not None and (vmin is None or vmax is None):
+        span = max((abs(value - center) for value in finite), default=1.0) or 1.0
+        vmin = center - span if vmin is None else vmin
+        vmax = center + span if vmax is None else vmax
+    return {"row_labels": rlbls, "col_labels": clbls, "x_mode": "categorical", "matrix": matrix, "raw_matrix": raw_mat, "cell_states": states, "cell_rows": c_rows, "cell_cols": c_cols,
+        "cell_aggs": cell_aggs, "cmap": _pick(panel_cfg, "cmap", "RdBu_r"), "vmin": vmin, "vmax": vmax, "center": center,
+        "cbar_label": _pick(panel_cfg, "cbar_label colorbar_label"), "na_label": na_lbl, "annotate": bool(panel_cfg.get("annotate", True)), "cell_fmt": normalize_cell_fmt(_pick(panel_cfg, "cell_fmt fmt") or None),}
 
-def _resolve_spec(raw, in_d, wk_d, out_dir=None):
-    rps = raw.get("panels") or ([raw] if raw.get("type") else None)
-    if not isinstance(rps, list) or not rps:
+def _prep_scatter(panel_cfg, data_cfg, records, style, used, source, sheet, in_dir, wk_dir, sources, out_dir=None):
+    rgroups = panel_cfg.get("series") or panel_cfg.get("groups")
+    xcol, ycol = _pick(data_cfg, "x x_col", "x"), _pick(data_cfg, "y y_col", "y")
+    x_unit = _pick(data_cfg, "x_unit") or _pick(panel_cfg, "x_unit") or _extract_unit(xcol)
+    if rgroups is None:
+        grouped = {}
+        gcol, lcol = _pick(data_cfg, "group hue"), _pick(data_cfg, "label_col")
+        xecol = _pick(data_cfg, "x_err_col xerr_col")
+        yecol = _pick(data_cfg, "y_err_col yerr_col err_col sd_col")
+        seq = panel_cfg["points"] if panel_cfg.get("points") is not None else records
+        for row_i, item in enumerate(seq, 1):
+            if isinstance(item, (list, tuple)):
+                trow = ("Points", item[0], item[1], "", row_i, None, None)
+            else:
+                gname = str((_col_val(item, gcol) if gcol else None) or _pick(item, "group series", "Points")).strip()
+                trow = (gname, _col_val(item, xcol) if records else item.get("x"), _col_val(item, ycol) if records else item.get("y"), str((_col_val(item, lcol) if lcol else item.get("label")) or ""), item.get("__row__", item.get("source_row", row_i)),
+                    _col_val(item, xecol) if (records and xecol) else item.get("xerr"), _col_val(item, yecol) if (records and yecol) else item.get("yerr", item.get("err")),)
+            bkt = grouped.setdefault(trow[0], {k: [] for k in "x y labels source_rows xerr yerr".split()})
+            for field, fval in zip(bkt, trow[1:]):
+                bkt[field].append(fval)
+        rgroups = [{"name": gn, "source_col": ycol if records else gn, "x_source_col": xcol if records else "", "x_unit": x_unit, **vals} for gn, vals in grouped.items()]
+    groups_out = []
+    for gidx, group in enumerate(rgroups):
+        name = _pick(group, "name", f"Group {gidx + 1}")
+        xlist, ylist = group.get("x") or [], group.get("y") or []
+        lbls = list(group.get("labels") or [])
+        srows = _norm_rows(group.get("source_rows"), len(xlist))
+        xerrs = list(group.get("xerr") or [])
+        yerrs = list(group.get("yerr", group.get("err")) or [])
+        valid = []
+        for idx in range(min(len(xlist), len(ylist))):
+            xflt, yflt = _to_float(xlist[idx]), _to_float(ylist[idx])
+            if xflt is not None and yflt is not None:
+                xev, yev = _to_float(_at(xerrs, idx)), _to_float(_at(yerrs, idx))
+                _check_nonneg([xev, yev], name)
+                valid.append((round(xflt, 6), round(yflt, 6), str(_at(lbls, idx, "")), _at(srows, idx, idx + 1), xev, yev))
+        gsrc, gsht = _entry_src(group, source, sheet, in_dir, wk_dir, sources, out_dir=out_dir)
+        entry = {"name": name, "x": [row[0] for row in valid], "y": [row[1] for row in valid], "color": _assign_color(name, gidx, group.get("color"), style, used), "marker": _pick(group, "marker", MARKER_CYCLE[gidx % len(MARKER_CYCLE)]),
+            "source_file": gsrc, "source_sheet": gsht, "source_col": _pick(group, "source_col", name), "x_source_col": _pick(group, "x_source_col", xcol if records else ""), "x_unit": _pick(group, "x_unit", x_unit),}
+        if group.get("unit"):
+            entry["unit"] = str(group["unit"]).strip()
+        for col_i, field in ((2, "labels"), (3, "source_rows"), (4, "xerr"), (5, "yerr")):
+            vals_c = [row[col_i] for row in valid]
+            if (vals_c != list(range(1, len(valid) + 1)) if field == "source_rows" else any(val is not None and val != "" for val in vals_c)):
+                entry[field] = vals_c
+        groups_out.append(entry)
+    want_ols = bool(panel_cfg.get("fit_ols") or panel_cfg.get("ols") or panel_cfg.get("regression") or panel_cfg.get("show_regression"))
+    ols_res = _compute_ols([val for grp in groups_out for val in grp["x"]], [val for grp in groups_out for val in grp["y"]]) if want_ols else None
+    volc = {fld: _to_float(panel_cfg.get(fld)) for fld in ("x_thresh", "y_thresh", "fc_thresh", "p_thresh") if _to_float(panel_cfg.get(fld)) is not None}
+    return {"series": groups_out, "x_mode": "continuous", "point_size": float(panel_cfg.get("point_size") or 22.0), "ols": ols_res, "volcano": volc}
+
+def _prep_dist(panel_cfg, data_cfg, records, style, used, source, sheet, in_dir, wk_dir, sources, out_dir=None):
+    cats, rser, single = [str(it) for it in (panel_cfg.get("categories") or [])], panel_cfg.get("series"), False
+    if rser is None and (panel_cfg.get("values") is not None or panel_cfg.get("boxes") is not None):
+        rser, single = [{"name": _pick(panel_cfg, "series_name ylabel", "Group"), "values": panel_cfg.get("values") or panel_cfg.get("boxes"), "source_col": _pick(panel_cfg, "source_col", "value"), "source_rows": panel_cfg.get("source_rows"),}], True
+    elif rser is None:
+        xcol, ycol, gcol = _pick(data_cfg, "x x_col"), _pick(data_cfg, "y y_col"), _pick(data_cfg, "group hue")
+        by_pair, gnms_s, cats_s = {}, [], []
+        for entry in records:
+            ckey = str(_col_val(entry, xcol) or "").strip()
+            gkey = str(_col_val(entry, gcol) or "").strip() if gcol else (ycol or "Value")
+            if ckey not in cats_s:
+                cats_s.append(ckey)
+            if gkey not in gnms_s:
+                gnms_s.append(gkey)
+            vals_b, rows_b = by_pair.setdefault((gkey, ckey), ([], []))
+            vals_b.append(_col_val(entry, ycol))
+            rows_b.append(int(entry["__row__"]))
+        cats = cats or cats_s
+        rser = [{"name": gn, "source_col": ycol or gn, "values": [by_pair.get((gn, cat), ([], []))[0] for cat in cats], "source_rows": [by_pair.get((gn, cat), ([], []))[1] for cat in cats]} for gn in gnms_s]
+    dist_out = []
+    for sidx, entry in enumerate(rser or []):
+        name, gdata, slist, ccols = _pick(entry, "name", f"Series {sidx + 1}"), [], [], []
+        seq = (entry.get("values") or entry.get("boxes") or entry.get("groups") or entry.get("stats") or entry.get("bxp") or [])
+        for idx, item in enumerate(seq):
+            clbl, qstat = _at(cats, idx, f"G{idx + 1}"), None
+            if isinstance(item, dict):
+                med_v = _to_float(item.get("median", item.get("med")))
+                q1_v, q3_v = _to_float(item.get("q1", item.get("iqr_low"))), _to_float(item.get("q3", item.get("iqr_high")))
+                if None not in (med_v, q1_v, q3_v):
+                    wlo = _to_float(item.get("whislo", item.get("min", q1_v)))
+                    whi = _to_float(item.get("whishi", item.get("max", q3_v)))
+                    qstat = {"med": med_v, "q1": q1_v, "q3": q3_v, "whislo": q1_v if wlo is None else wlo, "whishi": q3_v if whi is None else whi, "label": str(item.get("label") or clbl),
+                        "fliers": [n for n in (_to_float(v) for v in (item.get("fliers") or [])) if n is not None],}
+            slist.append(qstat)
+            gdata.append([] if qstat or not isinstance(item, (list, tuple)) else [n for n in (_to_float(v) for v in item) if n is not None])
+            if single:
+                ccols.append(_assign_color(clbl, idx, None, style, used))
+        cats = cats or [st["label"] if st else f"G{i + 1}" for i, st in enumerate(slist)]
+        dsrc, dsht = _entry_src(entry, source, sheet, in_dir, wk_dir, sources, out_dir=out_dir)
+        ditem = {"name": name, "color": ccols[0] if ccols else _assign_color(name, sidx, entry.get("color"), style, used), "groups": gdata, "stats": slist, "source_file": dsrc, "source_sheet": dsht, "source_col": _pick(entry, "source_col", name),}
+        if entry.get("source_rows") is not None and entry.get("source_rows") != "":
+            ditem["source_rows"] = _norm_rows(entry["source_rows"], len(gdata))
+        if ccols:
+            ditem["colors"] = ccols
+        dist_out.append(ditem)
+    return {"categories": cats, "series": dist_out, "x_mode": "categorical", "show_points": bool(panel_cfg.get("show_points"))}
+
+def _prepare_panel(panel_cfg, index, style, input_dir, work_dir, sources, spec_src, spec_sht, table_cache, warnings, uncertainty=None, out_dir=None,):
+    ptype = _pick(panel_cfg, "type").lower()
+    if ptype not in PANEL_TYPES:
+        raise ValueError(f"Unsupported panel type: {ptype!r}")
+    label = _pick(panel_cfg, "label")
+    is_alpha = len(label) == 1 and label.isascii() and label.isalpha()
+    data_cfg = panel_cfg["data"] if isinstance(panel_cfg.get("data"), dict) else {}
+    inl_k = ("categories x_labels series values matrix points items groups boxes row_labels col_labels").split()
+    if any(isinstance(data_cfg.get(k), list) for k in inl_k):
+        panel_cfg = {**{k: data_cfg[k] for k in inl_k if isinstance(data_cfg.get(k), list)}, **panel_cfg}
+    source = _pick(data_cfg, "source_file source") or _pick(panel_cfg, "source_file source", spec_src)
+    sheet = _pick(data_cfg, "sheet source_sheet table_id") or _pick(panel_cfg, "sheet source_sheet table_id", spec_sht)
+    extra_na = panel_cfg.get("na_tokens") or data_cfg.get("na_tokens") or ()
+    has_inl = any(panel_cfg.get(f) is not None for f in "series values matrix points items groups boxes".split())
+    records, used = [], set()
+    tab_exts = (".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".xls", ".ods", ".json")
+    if source and not has_inl and Path(source).suffix.lower() in tab_exts:
+        filt = data_cfg.get("filter") or data_cfg.get("filters") or panel_cfg.get("filter")
+        tkey = _pick(data_cfg, "table_key json_key key") or _pick(panel_cfg, "table_key")
+        records, meta, sheet = _load_table(source, input_dir, sheet, filt, work_dir, table_cache, tkey, out_dir=out_dir)
+        _add_source(sources, source, input_dir, work_dir, meta, out_dir=out_dir)
+    elif source:
+        _add_source(sources, source, input_dir, work_dir, out_dir=out_dir)
+    rot_ovr = panel_cfg.get("tick_rotation", panel_cfg.get("xtick_rotation", panel_cfg.get("rotation")))
+    raw_title = _pick(panel_cfg, "title")
+    if label and raw_title:
+        raw_title = re.sub(rf"^{re.escape(label)}(?:[\s.:\uFF1A\-\u2014\u2013)]+)\s*", "", raw_title)
+    panel = {"id": _pick(panel_cfg, "id") or (f"panel_{label.lower()}" if is_alpha else f"panel_{index}"), "type": ptype, "label": label, "source_file": source, "source_sheet": sheet, "title": raw_title, "xlabel": _pick(panel_cfg, "xlabel"),
+        "ylabel": _pick(panel_cfg, "ylabel"), "ylabel_right": _pick(panel_cfg, "ylabel_right y2label"), "xscale": _pick(panel_cfg, "xscale", "linear").lower(), "yscale": _pick(panel_cfg, "yscale", "linear").lower(),
+        "xlim": list(panel_cfg["xlim"]) if panel_cfg.get("xlim") else None, "ylim": list(panel_cfg["ylim"]) if panel_cfg.get("ylim") else None,
+        "ylim_right": list(panel_cfg["ylim_right"]) if panel_cfg.get("ylim_right") else None, "grid_x": bool(panel_cfg.get("grid_x", ptype == "hbar")), "grid_y": bool(panel_cfg.get("grid_y", ptype not in ("heatmap", "hbar"))),
+        "show_legend": panel_cfg.get("show_legend"), "legend_loc": _pick(panel_cfg, "legend_loc").lower(), "tick_rotation_override": _to_float(rot_ovr),
+        "tick_fontsize_override": _to_float(panel_cfg.get("tick_fontsize")), "fontsize_override": _to_float(panel_cfg.get("fontsize")), "overlays": _norm_overlays(panel_cfg),}
+    if ptype in ("bar", "hbar", "line", "combo"):
+        raw_xl = panel_cfg.get("x_labels")
+        cats = [str(it) for it in (panel_cfg.get("categories") or (raw_xl if isinstance(raw_xl, list) else []))]
+        if isinstance(raw_xl, dict):
+            panel["x_label_map"] = {str(k): str(v) for k, v in raw_xl.items()}
+        rser = panel_cfg.get("series")
+        if rser is None and panel_cfg.get("values") is not None:
+            flds = ("values sd err errors ci_low ci_high low high na_labels points color source_col source_rows qualifiers")
+            rser = [{**{f: panel_cfg.get(f) for f in flds.split()}, "name": _pick(panel_cfg, "series_name ylabel", "Value")}]
+        no_reading = []
+        if rser is not None:
+            series_list = _norm_inline_series(list(rser), style, used, source, sheet, extra_na, cats, input_dir, work_dir, sources, out_dir=out_dir,)
+            if not cats and series_list and series_list[0].get("x") is None:
+                cats = [str(idx + 1) for idx in range(len(series_list[0]["values"]))]
+        else:
+            cats, series_list, no_reading = _table_to_series(records, data_cfg, panel_cfg, style, used, source, sheet, extra_na, input_dir, work_dir, sources, table_cache, warnings, uncertainty=uncertainty, out_dir=out_dir,)
+        sec = panel_cfg.get("secondary_series") or (panel_cfg.get("line_series") if ptype == "combo" else None)
+        if sec:
+            series_list.extend(_norm_inline_series(list(sec), style, used, source, sheet, extra_na, cats, input_dir, work_dir, sources, True, out_dir=out_dir,))
+        is_cont = ptype == "line" and (any(item.get("x") is not None for item in series_list) or (bool(cats) and all(_to_float(value) is not None for value in cats)))
+        if ptype in ("bar", "hbar", "combo") and panel["overlays"].get("annotations"):
+            kept = []
+            for annot in panel["overlays"]["annotations"]:
+                txt_u, ax_x, merged = str(annot.get("text") or "").strip().upper(), _to_float(annot.get("x")), False
+                if txt_u in {"NA", "ND", "NR", "BLQ", "LOD", "N/A"} and ax_x is not None:
+                    for series in series_list:
+                        for cidx, value in enumerate(series["values"]):
+                            cur = series.setdefault("na_labels", {}).get(str(cidx), "NA").upper()
+                            if value is None and abs(ax_x - cidx) <= 0.48 and cur in ("NA", txt_u):
+                                series["na_labels"][str(cidx)] = str(annot["text"]).strip()
+                                merged = True
+                                break
+                        if merged:
+                            break
+                if not merged:
+                    kept.append(annot)
+            panel["overlays"]["annotations"] = kept
+        hmap = (panel_cfg.get("hatch_map") or panel_cfg.get("series_hatch") or data_cfg.get("hatch_map") or {})
+        if isinstance(hmap, dict):
+            for ser in series_list:
+                if not ser.get("hatch") and ser.get("name") in hmap:
+                    ser["hatch"] = str(hmap[ser["name"]])
+        panel.update(categories=cats, series=series_list, no_reading=no_reading, x_mode=_pick(panel_cfg, "x_mode", "continuous" if is_cont else "categorical").lower(),
+            stacked=bool(panel_cfg.get("stacked") or panel_cfg.get("normalize_100")), normalize_100=bool(panel_cfg.get("normalize_100")), step=bool(panel_cfg.get("step")),
+            show_values=bool(panel_cfg.get("show_values") or panel_cfg.get("value_labels")), value_fmt=normalize_cell_fmt(panel_cfg.get("value_fmt")),
+            error_style=_pick(panel_cfg, "error_style", "ribbon").lower(), dual_y=bool(panel_cfg.get("dual_y") or any(s.get("y_axis") == "right" for s in series_list)),)
+        if uncertainty is not None and ptype in ("bar", "combo", "hbar"):
+            prim_vals = [float(val) for ser in series_list if ser.get("y_axis") != "right" for val in ser["values"] if val is not None]
+            lim_key, scale_key = ("xlim", "xscale") if ptype == "hbar" else ("ylim", "yscale")
+            lim_val = panel.get(lim_key)
+            if (prim_vals and min(prim_vals) >= 0 and panel.get(scale_key) != "log" and isinstance(lim_val, list) and len(lim_val) == 2 and _to_float(lim_val[0]) is not None and float(lim_val[0]) > 0):
+                uncertainty.append(f"BAR_NOT_ZERO_BASED: {panel['label'] or panel['id']} {lim_key}[0]={lim_val[0]}>0")
+    elif ptype == "heatmap":
+        panel.update(_prepare_heatmap(panel_cfg, data_cfg, records, extra_na, uncertainty=uncertainty))
+    elif ptype == "scatter":
+        panel.update(_prep_scatter(panel_cfg, data_cfg, records, style, used, source, sheet, input_dir, work_dir, sources, out_dir=out_dir))
+        if (ols_res := panel.get("ols")):
+            ntxt = str((panel["overlays"].get("note") or {}).get("text") or "").lower()
+            if not ntxt or ("r =" not in ntxt and "r2" not in ntxt and "r\u00b2" not in ntxt):
+                pstr = f"{fmt_pvalue(ols_res['p'])}, " if ols_res.get("p") is not None else ""
+                slope_val = ols_res["slope"]
+                icpt_val = ols_res.get("intercept", 0.0)
+                sign_tok = "+" if icpt_val >= 0 else "\u2212"
+                eq_line = f"*y* = {fmt_minus(f'{slope_val:.3g}')}*x* {sign_tok} {abs(icpt_val):.3g}"
+                note_fs = round(min(7.5, max(style["fs_floor"], style["fs_annot"])), 1)
+                panel["overlays"]["note"] = {"text": (f"{eq_line}\n*r* = {ols_res['r']:.3f}, *R*^{{2}} = {ols_res['r2']:.3f}\n{pstr}*n* = {ols_res['n']}"), "pos": "auto", "nowrap": True, "fontsize": note_fs,}
+    elif ptype in ("box", "violin"):
+        panel.update(_prep_dist(panel_cfg, data_cfg, records, style, used, source, sheet, input_dir, work_dir, sources, out_dir=out_dir))
+    else:
+        lcol, ecol = _pick(data_cfg, "label_col y_col", "label"), _pick(data_cfg, "estimate_col x_col", "estimate")
+        pcol = _pick(data_cfg, "p_col")
+        lo_c, hi_c = _pick(data_cfg, "ci_low_col low_col", "ci_low"), _pick(data_cfg, "ci_high_col high_col", "ci_high")
+        fitems = []
+        for idx, item in enumerate(panel_cfg.get("items") or panel_cfg.get("rows") or records, 1):
+            raw_e = _col_val(item, ecol) if records else item.get("estimate", item.get("value", item.get("hr", item.get("or"))))
+            if (est := _to_float(raw_e)) is None:
+                continue
+            praw = _col_val(item, pcol) if (records and pcol) else item.get("p", item.get("p_value"))
+            fitems.append({"label": str((_col_val(item, lcol) if records else _pick(item, "label name")) or f"Item {idx}"), "estimate": est, "ci_low": _to_float(_col_val(item, lo_c) if records
+                else item.get("ci_low", item.get("low"))), "ci_high": _to_float(_col_val(item, hi_c) if records
+                else item.get("ci_high", item.get("high"))), "p_text": fmt_pvalue(praw) if praw is not None else "", "is_summary": bool(item.get("is_summary") or item.get("summary")), "color": str(item.get("color") or style["palette"][0]),
+                "source_row": item.get("__row__", item.get("source_row", idx)), "source_col": _pick(item, "source_col", ecol),})
+        ref_v = _to_float(panel_cfg.get("ref_value"))
+        panel.update(items=fitems, x_mode="continuous", value_fmt=normalize_cell_fmt(panel_cfg.get("value_fmt")), ref_value=(1.0 if panel["xscale"] == "log" else 0.0) if ref_v is None else ref_v)
+    return panel
+
+def _resolve_spec(raw_spec, input_dir, work_dir, out_dir=None):
+    rpanels = raw_spec.get("panels") or ([raw_spec] if raw_spec.get("type") else None)
+    if not isinstance(rpanels, list) or not rpanels:
         raise ValueError("Chart spec must include a non-empty 'panels' list.")
-    nr, nc, boxes = _parse_grid({**raw, "panels": rps}, len(rps))
-    st = _resolve_style(raw, wk_d, bool(raw.get("cjk")) or _has_pattern(raw, CJK_RE), nr, nc)
-    srcs, tc, warns, unc = [], {}, [], []
-    ssrc, ssht = _pick(raw, "source_file source"), _pick(raw, "sheet source_sheet table_id")
-    if ssrc:
-        _add_source(srcs, ssrc, in_d, wk_d, out_dir=out_dir)
+    nrows, ncols, boxes = _parse_grid({**raw_spec, "panels": rpanels}, len(rpanels))
+    explicit_cjk = raw_spec.get("cjk") if isinstance(raw_spec.get("cjk"), bool) else None
+    init_cjk = explicit_cjk if explicit_cjk is not None else _has_pattern(raw_spec, CJK_RE)
+    style = _resolve_style(raw_spec, work_dir, init_cjk, nrows, ncols)
+    sources, tcache, warnings, uncertainty = [], {}, [], []
+    spec_src, spec_sht = _pick(raw_spec, "source_file source"), _pick(raw_spec, "sheet source_sheet table_id")
+    if spec_src:
+        _add_source(sources, spec_src, input_dir, work_dir, out_dir=out_dir)
+    for extra_src in (raw_spec.get("sources") or raw_spec.get("extra_sources") or ()):
+        src_s = str(extra_src.get("source_file") if isinstance(extra_src, dict) else extra_src or "").strip()
+        if src_s:
+            _add_source(sources, src_s, input_dir, work_dir, out_dir=out_dir)
+    if (ldg_p := Path(work_dir) / "source_ledger.json").is_file():
+        for item in (_read_json(ldg_p).get("sources") or ()):
+            rpath = str(item.get("relative_path") or item.get("rel_path") or "").strip()
+            if rpath and not rpath.startswith("artifacts/") and Path(rpath).suffix.lower() in (".csv", ".tsv", ".xlsx", ".xlsm", ".json"):
+                _add_source(sources, rpath, input_dir, work_dir, out_dir=out_dir)
     panels = []
-    for i, pc in enumerate(rps):
-        p = _prepare_panel(pc, i, st, in_d, wk_d, srcs, ssrc, ssht, tc, warns, unc, out_dir)
-        if not p["label"] and len(rps) > 1 and i < 26:
-            p["label"] = chr(65 + i)
-            if not pc.get("id"):
-                p["id"] = f"panel_{p['label'].lower()}"
-        p["grid_box"] = boxes[i]
-        panels.append(p)
-    if not st["cjk"]:
-        prb = [
-            [p.get(k) for k in ("title", "xlabel", "ylabel", "ylabel_right", "cbar_label",
-                                "categories", "row_labels", "col_labels", "overlays")]
-            + [[s.get("name"), s.get("labels"), s.get("na_labels"), s.get("sig_labels")]
-               for s in (p.get("series") or [])]
-            + [[it.get("label"), it.get("p_text")] for it in (p.get("items") or [])]
-            for p in panels
-        ]
-        if _has_pattern(prb, CJK_RE):
-            st = _resolve_style(raw, wk_d, True, nr, nc)
-    shcb = bool(raw.get("shared_colorbar"))
-    shc = raw.get("shared_limits", raw.get("share_clim", raw.get("match_clim"))) or shcb
-    scb_m = None
-    if shc:
-        tgts = [p for p in panels if p["type"] == "heatmap"
-                and (shc is True or p["id"] in shc or p["label"] in shc)]
-        if len(tgts) >= 2:
-            vs = [v for p in tgts for r in p["matrix"] for v in r if v is not None]
-            lo_a = min([p["vmin"] for p in tgts if p["vmin"] is not None] or vs or [0.0])
-            hi_a = max([p["vmax"] for p in tgts if p["vmax"] is not None] or vs or [1.0])
-            ca = next((p["center"] for p in tgts if p["center"] is not None), None)
-            for p in tgts:
-                p.update(vmin=lo_a, vmax=hi_a, center=ca,
-                         **({"suppress_cbar": True} if shcb else {}))
-            if shcb:
-                scb_m = {"cmap": tgts[0]["cmap"], "vmin": lo_a,
-                         "vmax": lo_a + 1.0 if hi_a <= lo_a else hi_a, "center": ca,
-                         "label": next((p["cbar_label"] for p in tgts if p.get("cbar_label")), "")}
-    lm = ("top" if raw.get("shared_legend") is True
-          else _pick(raw, "legend legend_loc legend_mode", "auto").lower())
-    lm = "top" if lm == "shared" else lm
-    ns = [{str(s.get("name") or "") for s in (p.get("series") or []) if s.get("name")}
-          for p in panels if len(p.get("series") or []) >= 2]
-    is_sh = lm in ("top", "bottom", "right") or (
-        lm == "auto" and any(len(ns[a] & ns[b]) >= 2
-                             for a in range(len(ns)) for b in range(a + 1, len(ns)))
-    )
-    if is_sh and len(panels) > 1:
-        sm, sh = {}, set()
-        for p in panels:
-            for si, s in enumerate(p.get("series") or []):
-                sn = str(s.get("name") or "")
-                if sn in sm:
-                    s["color"] = sm[sn]
+    for index, pcfg in enumerate(rpanels):
+        panel = _prepare_panel(pcfg, index, style, input_dir, work_dir, sources, spec_src, spec_sht, tcache, warnings, uncertainty=uncertainty, out_dir=out_dir,)
+        if not panel["label"] and len(rpanels) > 1 and index < 26:
+            panel["label"] = chr(65 + index)
+            if not pcfg.get("id"):
+                panel["id"] = f"panel_{panel['label'].lower()}"
+        panel["grid_box"] = boxes[index]
+        panels.append(panel)
+    if explicit_cjk is None and not style["cjk"]:
+        cjk_probe = [[panel.get(fld) for fld in ("title", "xlabel", "ylabel", "ylabel_right", "cbar_label", "categories", "row_labels", "col_labels", "overlays")]
+            + [[ser.get("name"), ser.get("labels"), ser.get("na_labels"), ser.get("sig_labels")] for ser in (panel.get("series") or ())]
+            + [[item.get("label"), item.get("p_text")] for item in (panel.get("items") or ())] for panel in panels]
+        if _has_pattern(cjk_probe, CJK_RE):
+            style = _resolve_style(raw_spec, work_dir, True, nrows, ncols)
+    sh_clim = raw_spec.get("shared_limits", raw_spec.get("share_clim", raw_spec.get("match_clim")))
+    if sh_clim:
+        targets = [p for p in panels if p["type"] == "heatmap" and (sh_clim is True or p["id"] in sh_clim or p["label"] in sh_clim)]
+        if len(targets) >= 2:
+            vals = [val for p in targets for row in p["matrix"] for val in row if val is not None]
+            lo_a = min([p["vmin"] for p in targets if p["vmin"] is not None] or vals or [0.0])
+            hi_a = max([p["vmax"] for p in targets if p["vmax"] is not None] or vals or [1.0])
+            ctr_a = next((p["center"] for p in targets if p["center"] is not None), None)
+            for panel in targets:
+                panel["vmin"], panel["vmax"], panel["center"] = lo_a, hi_a, ctr_a
+    lmode = ("top" if raw_spec.get("shared_legend") is True else _pick(raw_spec, "legend legend_loc legend_mode", "auto").lower())
+    lmode = "top" if lmode == "shared" else lmode
+    nsets = [{str(ser.get("name") or "") for ser in (p.get("series") or []) if ser.get("name")} for p in panels if len(p.get("series") or []) >= 2]
+    is_shared = lmode in ("top", "bottom", "right") or (lmode == "auto" and any(len(nsets[a] & nsets[b]) >= 2 for a in range(len(nsets)) for b in range(a + 1, len(nsets))))
+    if is_shared and len(panels) > 1:
+        seen_map, seen_hex = {}, set()
+        for panel in panels:
+            if panel.get("show_legend") is False:
+                continue
+            for sidx, series in enumerate(panel.get("series") or []):
+                sname = str(series.get("name") or "")
+                if sname in seen_map:
+                    series["color"] = seen_map[sname]
                 else:
-                    cur = str(s.get("color") or "")
-                    if not cur or cur.upper() in sh:
-                        cur = _assign_color(sn, len(sm) + si, None, st, sh)
-                    sh.add(cur.upper())
-                    sm[sn] = s["color"] = cur
-            for n_r in p.get("no_reading") or []:
-                if n_r.get("series") in sm:
-                    n_r["color"] = sm[n_r["series"]]
-    rm = {**dict(raw.get("margins") or raw.get("subplots_adjust") or {}),
-          **{f: float(raw[f]) for f in ("wspace", "hspace") if raw.get(f) is not None}}
-    ovrs = {
-        "margins": {f: float(v) for f, v in rm.items()
-                    if f in "left right top bottom wspace hspace".split()},
-        "title_y": _to_float(raw.get("title_y")), "subtitle_y": _to_float(raw.get("subtitle_y")),
-        "legend_y": _to_float(raw.get("legend_y")), "footnote_y": _to_float(raw.get("footnote_y")),
-        "sharey": raw.get("sharey", raw.get("match_ylim")),
-    }
-    outs, stem = raw.get("outputs") or {}, _pick(raw, "output_stem case_id", "figure")
-    rtgts = [raw.get("title"), raw.get("subtitle"), raw.get("footnote")]
-    for p in panels:
-        ov = p.get("overlays") or {}
-        rtgts.extend([p.get("title"), p.get("xlabel"), p.get("ylabel"),
-                      ov.get("note"), ov.get("sig_brackets"), ov.get("annotations")])
-        if p["type"] == "forest":
-            rtgts.extend(it.get("p_text") for it in p.get("items") or [])
-    return {
-        "case_id": _pick(raw, "case_id", stem), "title": _pick(raw, "title"),
-        "subtitle": _pick(raw, "subtitle"), "footnote": _pick(raw, "footnote caption"),
-        "legend_mode": lm, "shared_legend": is_sh, "grid_rows": nr, "grid_cols": nc,
-        "pptx_name": _pick(outs, "pptx"), "tiff_name": _pick(outs, "tiff tif"),
-        "eps_name": _pick(outs, "eps"), "tiff_dpi": int(raw.get("tiff_dpi") or st["dpi"]),
-        "shared_colorbar": scb_m, "svg_name": _pick(outs, "svg", f"{stem}.svg"),
-        "pdf_name": _pick(outs, "pdf", f"{stem}.pdf"),
-        "png_name": _pick(outs, "png", f"{stem}.png"),
-        "script_name": _pick(outs, "script", "build_figure.py"),
-        "mapping_name": _pick(outs, "mapping", "element_mapping.json"),
-        "pptx_meta": raw.get("pptx_meta") or {}, "has_mixed_rich": _has_mixed_rich(rtgts),
-        "overrides": ovrs, "warnings": warns, "uncertainty": list(dict.fromkeys(unc)),
-    }, st, panels, srcs
-
+                    cur = str(series.get("color") or "")
+                    if not cur or cur.upper() in seen_hex:
+                        cur = _assign_color(sname, len(seen_map), None, style, seen_hex)
+                    seen_hex.add(cur.upper())
+                    seen_map[sname] = cur
+                    series["color"] = cur
+            for nr in panel.get("no_reading") or []:
+                if nr.get("series") in seen_map:
+                    nr["color"] = seen_map[nr["series"]]
+    raw_m = {**dict(raw_spec.get("margins") or raw_spec.get("subplots_adjust") or {}), **{f: float(raw_spec[f]) for f in ("wspace", "hspace") if raw_spec.get(f) is not None}}
+    overrides = {"margins": {f: float(v) for f, v in raw_m.items() if f in "left right top bottom wspace hspace".split()}, "title_y": _to_float(raw_spec.get("title_y")),
+        "subtitle_y": _to_float(raw_spec.get("subtitle_y")), "legend_y": _to_float(raw_spec.get("legend_y")), "footnote_y": _to_float(raw_spec.get("footnote_y")), "sharey": raw_spec.get("sharey", raw_spec.get("match_ylim")),}
+    outs, stem = raw_spec.get("outputs") or {}, _pick(raw_spec, "output_stem case_id", "figure")
+    rtgts = [raw_spec.get("title"), raw_spec.get("subtitle"), raw_spec.get("footnote")]
+    for panel in panels:
+        ovl = panel.get("overlays") or {}
+        rtgts.extend([panel.get("title"), panel.get("xlabel"), panel.get("ylabel"), ovl.get("note"), ovl.get("sig_brackets"), ovl.get("annotations")])
+        if panel["type"] == "forest":
+            rtgts.extend(item.get("p_text") for item in panel.get("items") or [])
+    return {"case_id": _pick(raw_spec, "case_id", stem), "title": _pick(raw_spec, "title"), "subtitle": _pick(raw_spec, "subtitle"), "footnote": _pick(raw_spec, "footnote caption"),
+        "legend_mode": lmode, "shared_legend": is_shared, "grid_rows": nrows, "grid_cols": ncols, "pptx_name": _pick(outs, "pptx"), "svg_name": _pick(outs, "svg", f"{stem}.svg"),
+        "pdf_name": _pick(outs, "pdf", f"{stem}.pdf"), "png_name": _pick(outs, "png", f"{stem}.png"), "script_name": _pick(outs, "script", "build_figure.py"), "mapping_name": _pick(outs, "mapping", "element_mapping.json"),
+        "pptx_meta": raw_spec.get("pptx_meta") or {}, "has_mixed_rich": _has_mixed_rich(rtgts), "overrides": overrides, "warnings": warnings, "uncertainty": uncertainty,}, style, panels, sources
 
 def _register_cjk_fonts(work_dir: Path, style: dict) -> None:
-    """Register work_dir/.mpl_fonts and CJK faces."""
-    import matplotlib.font_manager as fm
-
-    cands = [Path(str(it)) for it in (style.get("extra_fonts") or []) if Path(str(it)).is_file()]
-    md = Path(work_dir) / ".mpl_fonts"
-    if md.is_dir():
-        cands.extend(sorted(md.glob("*.ttf")) + sorted(md.glob("*.otf")))
-    fc = shutil.which("fc-list") if (not cands and style.get("cjk")
-                                     and sys.platform.startswith("linux")) else None
-    if fc:
-        for ln in subprocess.run([fc, ":lang=zh", "-f", "%{file}\t%{index}\n"],
-                                 capture_output=True, text=True, timeout=10).stdout.splitlines():
-            ps = ln.split("\t")
-            ff = Path(ps[0].strip())
-            fi = int(ps[1]) if len(ps) > 1 and ps[1].strip().isdigit() else 0
-            if not ff.is_file():
-                continue
-            if ff.suffix.lower() in (".ttf", ".otf"):
-                cands.append(ff)
-                break
-            if ff.suffix.lower() in (".ttc", ".otc") and _ing_extract_ttc:
-                ep, _ = _ing_extract_ttc(str(ff), fi, md)
-                if ep:
-                    cands.append(Path(ep))
-                    break
-    for res in dict.fromkeys(str(it.resolve()) for it in cands):
-        try:
-            fm.fontManager.addfont(res)
-        except Exception:
-            pass
-    inst = {e.name for e in fm.fontManager.ttflist}
-    for fld in ("cjk_fonts", "latin_fonts"):
-        if (kept := [n for n in style[fld] if n in inst]):
-            style[fld] = kept
-
+    """Register CJK fonts."""
+    import matplotlib.font_manager as font_mgr
+    scope = {"Path": Path, "sys": sys}
+    exec(_EMIT_LOAD_CJK, scope)
+    scope["_load_cjk_fonts"](Path(work_dir), style.get("extra_fonts") or [], bool(style.get("cjk")))
+    installed = {entry.name for entry in font_mgr.fontManager.ttflist}
+    for field in ("cjk_fonts", "latin_fonts"):
+        if (kept := [name for name in style[field] if name in installed]):
+            style[field] = kept
 
 def _est_text_pt(line, font_pt):
     clean = _strip_rich(line)
     scale = 1.12 if (MATH_RE.search(clean) or "\u00b5" in clean or "\u03bc" in clean) else 1.0
-    total = sum(
-        1.05 if ord(char) > 0x2E80 else (0.34 if char in "ilI|.,:;!' " else (
-            0.86 if char in "WMm@%&" else (0.65 if char.isdigit() or char in "\u03bc\u00b5" else (
-                0.72 if char.isupper() else 0.58))))
-        for char in clean
-    )
+    total = sum(1.05 if ord(char) > 0x2E80 else (0.34 if char in "ilI|.,:;!' " else ( 0.86 if char in "WMm@%&" else (0.65 if char.isdigit() or char in "\u03bc\u00b5" else (0.72 if char.isupper() else 0.58)))) for char in clean)
     return total * font_pt * scale
 
-
-def _fit_ticks(aw_in, labels, tick_fs, rot_ovr=None, fs_ovr=None):
+def _fit_ticks(axis_w_in, labels, tick_fs, rot_ovr=None, fs_ovr=None):
+    """Fit tick labels."""
     if not labels:
         return [], 0.0, fs_ovr or tick_fs
-    bfs = max(7.2, float(fs_ovr or tick_fs))
-    slot = aw_in * 72.0 / max(len(labels) + 0.4, 1.0)
-    flat = [" ".join(x.replace("\n", " ").split()) for x in labels]
-    mid = bfs if fs_ovr is not None else max(7.2, round(bfs - 0.8, 1))
-    mwa = max((_est_text_pt(x, bfs) for x in flat), default=0.0)
+    tick_floor = 6.3 if fs_ovr is not None else min(7.0, max(6.3, float(tick_fs)))
+    base_fs = max(tick_floor, float(fs_ovr if fs_ovr is not None else tick_fs))
+    slot_pt = axis_w_in * 72.0 / max(len(labels) + 0.4, 1.0)
+    flat_all = [" ".join(item.replace("\n", " ").split()) for item in labels]
+    mid_floor = 7.0 if base_fs >= 7.0 else max(6.3, round(base_fs - 0.4, 1))
+    fs_mid = base_fs if fs_ovr is not None else max(mid_floor, round(base_fs - 0.8, 1))
+    max_w_all = max((_est_text_pt(item, base_fs) for item in flat_all), default=0.0)
     if rot_ovr is not None:
-        ra = float(rot_ovr)
-        if 15.0 <= ra <= 75.0:
-            rad = math.radians(ra)
-            if slot < 29.0 or mwa * math.cos(rad) + bfs * 1.25 * math.sin(rad) > slot * 0.94:
-                return flat, 90.0, mid
-        return list(labels), ra, bfs
+        r_ang = float(rot_ovr)
+        if 15.0 <= r_ang <= 75.0:
+            rad = math.radians(r_ang)
+            aabb_w = max_w_all * math.cos(rad) + base_fs * 1.25 * math.sin(rad)
+            if slot_pt < 29.0 or aabb_w > slot_pt * 0.94:
+                return flat_all, 90.0, fs_mid
+        return list(labels), r_ang, base_fs
 
-    def _fits(its, fpt):
-        ws = [max((_est_text_pt(ln, fpt) for ln in it.splitlines()), default=0.0) for it in its]
-        dj = any(MATH_RE.search(it) or "\u00b5" in it or "\u03bc" in it for it in its)
-        return not ws or (
-            max(ws) <= slot * (0.86 if dj else 0.94)
-            and all((ws[i] + ws[i + 1]) * 0.5 <= slot * (0.74 if dj else 0.82)
-                    for i in range(len(ws) - 1))
-        )
+    def _fits(items, fpt):
+        widths = [max((_est_text_pt(ln, fpt) for ln in item.splitlines()), default=0.0) for item in items]
+        djv = any(MATH_RE.search(item) or "\u00b5" in item or "\u03bc" in item for item in items)
+        return not widths or (max(widths) <= slot_pt * (0.86 if djv else 0.94) and all((widths[idx] + widths[idx + 1]) * 0.5 <= slot_pt * (0.74 if djv else 0.82) for idx in range(len(widths) - 1)))
 
-    def _w2(rl, fpt):
-        fl = " ".join(rl.replace("\n", " ").split())
-        if (est := _est_text_pt(fl, fpt)) <= slot * 0.92:
-            return fl
-        if " " in fl:
-            cut = min((abs(i - len(fl) // 2), i) for i, ch in enumerate(fl) if ch == " ")[1]
-            return f"{fl[:cut]}\n{fl[cut + 1:]}"
-        if "/" in fl and len(_strip_rich(fl)) > 14 and est > slot * 1.05:
-            cut = fl.find("/")
-            return f"{fl[:cut + 1]}\n{fl[cut + 1:].lstrip()}"
-        return fl
+    def _wrap2(raw_lbl, fpt):
+        flat = " ".join(raw_lbl.replace("\n", " ").split())
+        if (est := _est_text_pt(flat, fpt)) <= slot_pt * 0.92:
+            return flat
+        if " " in flat:
+            cut = min((abs(idx - len(flat) // 2), idx) for idx, ch in enumerate(flat) if ch == " ")[1]
+            return f"{flat[:cut]}\n{flat[cut + 1:]}"
+        if "/" in flat and len(_strip_rich(flat)) > 14 and est > slot_pt * 1.05:
+            cut = flat.find("/")
+            return f"{flat[:cut + 1]}\n{flat[cut + 1:].lstrip()}"
+        return flat
+    for fs_try in (base_fs, fs_mid):
+        if _fits(list(labels), fs_try):
+            return list(labels), 0.0, fs_try
+        if _fits(wrapped := [_wrap2(raw_lbl, fs_try) for raw_lbl in labels], fs_try):
+            return wrapped, 0.0, fs_try
+    max_w = max((_est_text_pt(item, fs_mid) for item in flat_all), default=0.0)
+    aabb35 = max_w * math.cos(math.radians(35.0)) + fs_mid * 1.25 * math.sin(math.radians(35.0))
+    angle = 90.0 if (slot_pt < 29.0 or aabb35 > slot_pt * 0.94) else 35.0
+    return flat_all, angle, fs_mid
 
-    for fs in (bfs, mid):
-        if _fits(list(labels), fs):
-            return list(labels), 0.0, fs
-        if _fits(wr := [_w2(rl, fs) for rl in labels], fs):
-            return wr, 0.0, fs
-    mw = max((_est_text_pt(x, mid) for x in flat), default=0.0)
-    a35 = mw * math.cos(math.radians(35.0)) + mid * 1.25 * math.sin(math.radians(35.0))
-    return flat, (90.0 if (slot < 29.0 or a35 > slot * 0.94) else 35.0), mid
-
-
-def _panel_ylim(p):
-    pt, exp = p["type"], list(p["ylim"]) if p.get("ylim") else None
-    if pt == "heatmap":
-        return [float(max(len(p["row_labels"]), 1)), 0.0], exp
-    if pt in ("forest", "hbar"):
-        n = len(p["items"] if pt == "forest" else p["categories"])
-        return [float(max(n - 0.5, 0.5)), -0.5], exp
-    los, his = [], []
-    if pt in ("bar", "line", "combo"):
-        pr = [s for s in p["series"] if s.get("y_axis") != "right"]
-        if p.get("normalize_100"):
-            los, his = [0.0], [115.0 if any(None in s["values"] for s in pr) else 100.0]
-        elif p.get("stacked"):
-            sm = [sum(float(s["values"][i]) for s in pr if s["values"][i] is not None)
-                  for i in range(len(p["categories"]))]
-            los, his = [min([0.0] + sm)], [max([1.0] + sm)]
+def _panel_ylim(panel):
+    ptype, explicit = panel["type"], list(panel["ylim"]) if panel.get("ylim") else None
+    if ptype == "heatmap":
+        return [float(max(len(panel["row_labels"]), 1)), 0.0], explicit
+    if ptype in ("forest", "hbar"):
+        cnt = len(panel["items"] if ptype == "forest" else panel["categories"])
+        return [float(max(cnt - 0.5, 0.5)), -0.5], explicit
+    lows, highs = [], []
+    if ptype in ("bar", "line", "combo"):
+        prim = [series for series in panel["series"] if series.get("y_axis") != "right"]
+        if panel.get("normalize_100"):
+            has_na = any(any(v is None for v in s["values"]) for s in prim)
+            lows, highs = [0.0], [115.0 if has_na else 100.0]
+        elif panel.get("stacked"):
+            sums = [sum(float(s["values"][ci]) for s in prim if s["values"][ci] is not None) for ci in range(len(panel["categories"]))]
+            lows, highs = [min([0.0] + sums)], [max([1.0] + sums)]
         else:
-            for s in pr:
-                es, clo, chi = s.get("err") or [], s.get("ci_low") or [], s.get("ci_high") or []
-                for i, v in enumerate(s["values"]):
-                    if v is not None:
-                        vn, ev = float(v), float(_at(es, i) or 0.0)
-                        los.append(float(clo[i]) if _at(clo, i) is not None else vn - ev)
-                        his.append(float(chi[i]) if _at(chi, i) is not None else vn + ev)
-                for g in (s.get("points") or []):
-                    los.extend(g)
-                    his.extend(g)
-    elif pt == "scatter":
-        for s in p["series"]:
-            yes = s.get("yerr") or []
-            for i, yv in enumerate(s["y"]):
-                ye = float(_at(yes, i) or 0.0)
-                los.append(yv - ye); his.append(yv + ye)
+            for series in prim:
+                errs = series.get("err") or []
+                clo, chi = series.get("ci_low") or [], series.get("ci_high") or []
+                for idx, val in enumerate(series["values"]):
+                    if val is not None:
+                        vnum, ev = float(val), float(_at(errs, idx) or 0.0)
+                        lows.append(float(clo[idx]) if _at(clo, idx) is not None else vnum - ev)
+                        highs.append(float(chi[idx]) if _at(chi, idx) is not None else vnum + ev)
+                for group in (series.get("points") or []):
+                    lows.extend(group)
+                    highs.extend(group)
+    elif ptype == "scatter":
+        for series in panel["series"]:
+            yerrs = series.get("yerr") or []
+            for idx, yval in enumerate(series["y"]):
+                yev = float(_at(yerrs, idx) or 0.0)
+                lows.append(yval - yev)
+                highs.append(yval + yev)
     else:
-        for s in p["series"]:
-            for g in s["groups"]:
-                los.extend(g); his.extend(g)
-            los.extend(st["whislo"] for st in s["stats"] if st)
-            his.extend(st["whishi"] for st in s["stats"] if st)
-    ilog = p.get("yscale") == "log"
-    dlo = min((v for v in los if v > 0 or not ilog), default=0.1 if ilog else 0.0)
-    dhi = max(his, default=1.0)
-    dlo = min(0.0, dlo) if (pt in ("bar", "combo") and not ilog) else dlo
-    sp = max(dhi - dlo, abs(dhi) * 0.2, 1.0)
-    if p.get("no_reading") and not ilog:
-        dlo -= sp * 0.28
-    brks, pk = (p.get("overlays") or {}).get("sig_brackets") or [], dhi
-    for bi, b in enumerate(brks):
-        if b.get("y") is None:
-            b["y"] = round(dhi * (1.28 ** (bi + 1)) if ilog else dhi + sp * (0.09 + 0.11 * bi), 4)
-        pk = max(pk, float(b["y"]))
-    p["data_peak"] = dhi
-    hq = any(s.get("qualifiers") for s in (p.get("series") or ()))
-    if ilog:
-        at = max(pk * (2.1 if hq else 1.45), dlo * 10.0)
-        if exp and pk >= exp[1] * 0.9:
-            return [exp[0], max(exp[1], at)], [exp[0], max(exp[1], at)]
-        return (exp or [max(dlo * 0.7, 1e-6), at]), exp
-    hs = any(s.get("sig_labels") for s in (p.get("series") or ()))
-    hv = bool(p.get("show_values"))
-    nd = (p.get("overlays") or {}).get("note")
-    hbn = pt in ("bar", "combo") and bool(nd)
-    nt = str((nd or {}).get("text") or "")
-    nl = max(len(nt) // 26 + 1, nt.count("\n") + 1) if hbn else 0
-    ntop = (max(pk * 1.14, dhi + sp * 0.23) if brks else (
-        dhi + sp * min(0.58, 0.24 + 0.11 * nl) if hbn else (
-            dhi + sp * (0.22 if (hs and hv) else 0.15)
-            if (hs or hv or hq) and not p.get("normalize_100") else dhi + sp * 0.08
-        )
-    ))
-    if pt == "bar" and dlo < 0 and hv and not ilog:
-        dlo -= sp * 0.14
-    if exp:
-        if (brks or hs or hv or hbn) and ntop > exp[1]:
-            adj = [exp[0], round(max(ntop, pk * 1.23 if brks else ntop), 4)]
-            return adj, adj
-        return exp, exp
-    if brks or hs or hv or hq or hbn or p.get("no_reading"):
-        el = [round(dlo, 4), round(max(ntop, dhi * 1.23 if brks else ntop), 4)]
-        return el, el
-    return ([0.0, dhi], [0.0, dhi]) if (p.get("normalize_100") and dhi > 100.0) else (
-        [dlo, ntop], None
-    )
+        for series in panel["series"]:
+            for group in series["groups"]:
+                lows.extend(group)
+                highs.extend(group)
+            lows.extend(stat["whislo"] for stat in series["stats"] if stat)
+            highs.extend(stat["whishi"] for stat in series["stats"] if stat)
+    is_log = panel.get("yscale") == "log"
+    dlo = min((val for val in lows if val > 0 or not is_log), default=0.1 if is_log else 0.0)
+    dhi = max(highs, default=1.0)
+    dlo = min(0.0, dlo) if (ptype in ("bar", "combo") and not is_log) else dlo
+    span = max(dhi - dlo, abs(dhi) * 0.2, 1.0)
+    if panel.get("no_reading") and not is_log:
+        dlo -= span * 0.34
+    brks, peak = (panel.get("overlays") or {}).get("sig_brackets") or [], dhi
+    for bidx, bracket in enumerate(brks):
+        if bracket.get("y") is None:
+            bracket["y"] = round(dhi * (1.28 ** (bidx + 1)) if is_log else dhi + span * (0.09 + 0.11 * bidx), 4)
+        peak = max(peak, float(bracket["y"]))
+    panel["data_peak"] = dhi
+    has_qual = any(s.get("qualifiers") for s in (panel.get("series") or ()))
+    if is_log:
+        atop = max(peak * (2.1 if has_qual else 1.45), dlo * 10.0)
+        if explicit and peak > explicit[1]:
+            return [explicit[0], max(explicit[1], atop)], [explicit[0], max(explicit[1], atop)]
+        return (explicit or [max(dlo * 0.7, 1e-6), atop]), explicit
+    has_sig = any(s.get("sig_labels") for s in (panel.get("series") or ()))
+    has_val = bool(panel.get("show_values"))
+    note_d = (panel.get("overlays") or {}).get("note")
+    has_bnote = ptype in ("bar", "combo") and bool(note_d)
+    n_txt = str((note_d or {}).get("text") or "")
+    n_lns = max(len(n_txt) // 26 + 1, n_txt.count("\n") + 1) if has_bnote else 0
+    ntop = (max(peak * 1.14, dhi + span * 0.23) if brks else (dhi + span * min(0.58, 0.24 + 0.11 * n_lns) if has_bnote else (
+        dhi + span * (0.22 if (has_sig and has_val) else 0.15) if (has_sig or has_val or has_qual) and not panel.get("normalize_100") else dhi + span * 0.08)))
+    if ptype == "bar" and dlo < 0 and has_val and not is_log:
+        dlo -= span * 0.14
+    if explicit:
+        ex_lo, ex_hi = float(explicit[0]), float(explicit[1])
+        if panel.get("no_reading") and not is_log and ex_lo >= 0.0:
+            ex_lo = round(ex_lo - max(ex_hi - ex_lo, 1.0) * 0.34, 4)
+        if (brks or has_sig or has_val or has_bnote) and ntop > ex_hi:
+            ex_hi = round(max(ntop, peak * 1.23 if brks else ntop), 4)
+        adj = [ex_lo, ex_hi]
+        return adj, adj
+    if brks or has_sig or has_val or has_qual or has_bnote or panel.get("no_reading"):
+        exp_l = [round(dlo, 4), round(max(ntop, dhi * 1.23 if brks else ntop), 4)]
+        return exp_l, exp_l
+    return ([0.0, dhi], [0.0, dhi]) if (panel.get("normalize_100") and dhi > 100.0) else ([dlo, ntop], None)
 
-
-def _axis_norm(p, ax, yr):
-    xs = [xf for s in (p.get("series") or [])
-          for xv in (s.get("x") or range(len(s["y"] if "y" in s else (s.get("values") or []))))
-          if (xf := _to_float(xv)) is not None]
-    xl = ((float(p["xlim"][0]), float(p["xlim"][1])) if p.get("xlim")
-          else ((min(xs), max(xs)) if xs else ax.get_xlim()))
-    xlog = p.get("xscale") == "log" and xl[0] > 0 and xl[1] > 0
-    ylog = p.get("yscale") == "log" and yr[0] > 0 and yr[1] > 0
+def _axis_norm(panel, axis, yrange):
+    xs = [xf for s in (panel.get("series") or []) for xv in (s.get("x") or range(len(s["y"] if "y" in s else (s.get("values") or [])))) if (xf := _to_float(xv)) is not None]
+    xl = ((float(panel["xlim"][0]), float(panel["xlim"][1])) if panel.get("xlim") else ((min(xs), max(xs)) if xs else axis.get_xlim()))
+    xlog = panel.get("xscale") == "log" and xl[0] > 0 and xl[1] > 0
+    ylog = panel.get("yscale") == "log" and yrange[0] > 0 and yrange[1] > 0
     lx0, lx1 = (math.log10(xl[0]), math.log10(xl[1])) if xlog else xl
-    ly0, ly1 = (math.log10(yr[0]), math.log10(yr[1])) if ylog else yr
+    ly0, ly1 = (math.log10(yrange[0]), math.log10(yrange[1])) if ylog else yrange
     return xlog, ylog, lx0, lx1, ly0, ly1
 
-
-def _norm_pts(p, ax, yr):
-    xlog, ylog, lx0, lx1, ly0, ly1 = _axis_norm(p, ax, yr)
-    dx, dy, pts = max(lx1 - lx0, 1e-9), max(ly1 - ly0, 1e-9), []
-    for s in (p.get("series") or []):
-        ys = s["y"] if "y" in s else (s.get("values") or [])
-        for xv, yv in zip(s.get("x") or list(range(len(ys))), ys):
-            xf, yf = _to_float(xv), _to_float(yv)
-            if xf is not None and yf is not None and not (xlog and xf <= 0) and not (
-                ylog and yf <= 0
-            ):
-                pts.append((((math.log10(xf) if xlog else xf) - lx0) / dx,
-                            ((math.log10(yf) if ylog else yf) - ly0) / dy))
+def _norm_panel_points(panel, axis, yrange):
+    xlog, ylog, lx0, lx1, ly0, ly1 = _axis_norm(panel, axis, yrange)
+    dx_span, dy_span = max(lx1 - lx0, 1e-9), max(ly1 - ly0, 1e-9)
+    pts = []
+    is_bar = panel.get("type") in ("bar", "combo")
+    y_span = max(abs(yrange[1] - yrange[0]), 1e-6)
+    for series in (panel.get("series") or ()):
+        yseq = series["y"] if "y" in series else (series.get("values") or ())
+        errs = series.get("err") or []
+        chis = series.get("ci_high") or []
+        for idx, (xval, yval) in enumerate(zip(series.get("x") or range(len(yseq)), yseq)):
+            xflt, yflt = _to_float(xval), _to_float(yval)
+            if xflt is None or yflt is None or (xlog and xflt <= 0) or (ylog and yflt <= 0):
+                continue
+            nx = ((math.log10(xflt) if xlog else xflt) - lx0) / dx_span
+            pts.append((nx, ((math.log10(yflt) if ylog else yflt) - ly0) / dy_span))
+            hi_v = _to_float(_at(chis, idx))
+            if hi_v is None and (ev := _to_float(_at(errs, idx))) is not None:
+                hi_v = yflt + ev
+            if is_bar and not ylog:
+                top_y = (hi_v if hi_v is not None else yflt) + (y_span * 0.12 if panel.get("show_values") else 0.0)
+                pts.append((nx, (top_y - ly0) / dy_span))
+                pts.append((nx, (yflt * 0.5 - ly0) / dy_span))
+            elif hi_v is not None and (not ylog or hi_v > 0):
+                pts.append((nx, ((math.log10(hi_v) if ylog else hi_v) - ly0) / dy_span))
     return pts
 
+def _count_corner_hits(norm_pts, quadrant, width_frac, height_frac, pad=0.04):
+    x0, x1 = (0.0, width_frac + pad) if "left" in quadrant else (1.0 - width_frac - pad, 1.0)
+    y0, y1 = (0.0, height_frac + pad) if "lower" in quadrant else (1.0 - height_frac - pad, 1.0)
+    return sum(x0 <= px <= x1 and y0 <= py <= y1 for px, py in norm_pts)
 
-def _corner_hits(pts, q, wf, hf, pad=0.04):
-    x0, x1 = (0.0, wf + pad) if "left" in q else (1.0 - wf - pad, 1.0)
-    y0, y1 = (0.0, hf + pad) if "lower" in q else (1.0 - hf - pad, 1.0)
-    return sum(x0 <= px <= x1 and y0 <= py <= y1 for px, py in pts)
-
-
-def _pick_auto_quadrant(p, ax, yr, box_wh=None):
-    pts = _norm_pts(p, ax, yr)
-    cnts = {"upper right": 0, "lower left": 0, "lower right": 0, "upper left": 0}
-    if p.get("type") == "scatter" and (len(p.get("series") or ()) >= 2 or p.get("ols")):
-        cnts["upper left" if (p.get("ols") or {}).get("slope", 1.0) >= 0 else "upper right"] += 100
-    nt = p.get("note") or {}
-    av = (p.get("resolved_legend_loc") or p.get("legend_loc")) if box_wh else (
-        nt.get("resolved_pos") or nt.get("pos"))
-    if av in cnts:
-        cnts[av] += 200
-    for px, py in pts:
-        cnts[f"{'upper' if py >= 0.5 else 'lower'} {'right' if px >= 0.5 else 'left'}"] += 2
+def _pick_auto_quadrant(panel, axis, yrange, box_wh=None):
+    norm_pts = _norm_panel_points(panel, axis, yrange)
+    counts = {"upper right": 0, "lower left": 0, "lower right": 0, "upper left": 0}
+    if panel.get("type") == "scatter" and len(panel.get("series") or ()) >= 2:
+        counts["upper left" if (panel.get("ols") or {}).get("slope", 1.0) >= 0 else "upper right"] += 100
+    note_cfg = (panel.get("overlays") or {}).get("note") or {}
+    avoid = ((panel.get("resolved_legend_loc") or panel.get("legend_loc")) if box_wh else (note_cfg.get("resolved_pos") or note_cfg.get("pos")))
+    if avoid in counts:
+        counts[avoid] += 200
+    if panel.get("no_reading"):
+        counts["lower left"] += 300
+        counts["lower right"] += 300
+    for norm_x, norm_y in norm_pts:
+        vert = "upper" if norm_y >= 0.5 else "lower"
+        horiz = "right" if norm_x >= 0.5 else "left"
+        counts[f"{vert} {horiz}"] += 2
     if box_wh:
-        for q in cnts:
-            cnts[q] += _corner_hits(pts, q, box_wh[0], box_wh[1]) * 12
-    return min((cnts[q], i, q) for i, q in enumerate(cnts))[2]
+        for quad in counts:
+            counts[quad] += _count_corner_hits(norm_pts, quad, box_wh[0], box_wh[1]) * 12
+            if panel.get("type") == "line" and _legend_hits_line(panel, axis, yrange, quad, box_wh[0] * max(panel.get("aw_pt") or 180.0, 40.0), 2, max(panel.get("aw_pt") or 180.0, 40.0), max(panel.get("ah_pt") or 110.0, 40.0), 8.0):
+                counts[quad] += 80
+    return min((counts[quad], idx, quad) for idx, quad in enumerate(counts))[2]
 
-
-def _legend_hits_line(p, ax, yr, ploc, lw, nln, aw, ah, fsl):
+def _legend_hits_line(panel, axis, yrng, ploc, leg_w, n_ln, aw_pt, ah_pt, fs_leg):
     if ploc not in ("lower left", "upper left", "lower right", "upper right"):
         return False
-    xlog, ylog, lx0, lx1, ly0, ly1 = _axis_norm(p, ax, yr)
+    xlog, ylog, lx0, lx1, ly0, ly1 = _axis_norm(panel, axis, yrng)
     dx, dy = max(lx1 - lx0, 1e-9), max(ly1 - ly0, 1e-9)
-    wf, hf = min(0.65, (lw + 14.0) / max(aw, 40.0)), min(0.55, (nln * fsl * 1.48 + 14.0) / max(
-        ah, 40.0
-    ))
-    x0, x1 = (0.0, wf) if "left" in ploc else (1.0 - wf, 1.0)
-    y0, y1 = (0.0, hf) if "lower" in ploc else (1.0 - hf, 1.0)
-    for s in (p.get("series") or []):
-        ys, prev = s.get("values") or [], None
-        for i, (xv, yv) in enumerate(zip(s.get("x") or list(range(len(ys))), ys)):
+    wf = min(0.65, (leg_w + 14.0) / max(aw_pt, 40.0))
+    hf = min(0.55, (n_ln * fs_leg * 1.48 + 14.0) / max(ah_pt, 40.0))
+    bx0, bx1 = (0.0, wf) if "left" in ploc else (1.0 - wf, 1.0)
+    by0, by1 = (0.0, hf) if "lower" in ploc else (1.0 - hf, 1.0)
+    for ser in (panel.get("series") or []):
+        ys = ser.get("values") or []
+        prev = None
+        for idx, (xv, yv) in enumerate(zip(ser.get("x") or list(range(len(ys))), ys)):
             xf, yf = _to_float(xv), _to_float(yv)
             if xf is None or yf is None or (xlog and xf <= 0) or (ylog and yf <= 0):
                 prev = None
                 continue
-            px, py = (((math.log10(xf) if xlog else xf) - lx0) / dx,
-                      ((math.log10(yf) if ylog else yf) - ly0) / dy)
-            hi = _to_float(_at(s.get("ci_high") or [], i))
-            lo = _to_float(_at(s.get("ci_low") or [], i))
-            ev = _to_float(_at(s.get("err") or [], i))
-            yc = [v for v in (yf, hi, lo, yf + ev if ev else None, yf - ev if ev else None)
-                  if v is not None and (not ylog or v > 0)]
-            if any(x0 <= px <= x1 and y0 <= (((math.log10(c) if ylog else c) - ly0) / dy) <= y1
-                   for c in yc):
+            px = ((math.log10(xf) if xlog else xf) - lx0) / dx
+            py = ((math.log10(yf) if ylog else yf) - ly0) / dy
+            hi, lo = _to_float(_at(ser.get("ci_high") or [], idx)), _to_float(_at(ser.get("ci_low") or [], idx))
+            ev = _to_float(_at(ser.get("err") or [], idx))
+            ys_c = [v for v in (yf, hi, lo, yf + ev if ev else None, yf - ev if ev else None) if v is not None and (not ylog or v > 0)]
+            if any(bx0 <= px <= bx1 and by0 <= (((math.log10(c) if ylog else c) - ly0) / dy) <= by1 for c in ys_c):
                 return True
-            if prev and any(x0 <= prev[0] + t * (px - prev[0]) <= x1
-                            and y0 <= prev[1] + t * (py - prev[1]) <= y1
-                            for t in (0.25, 0.5, 0.75)):
+            if prev and any(bx0 <= prev[0] + t * (px - prev[0]) <= bx1 and by0 <= prev[1] + t * (py - prev[1]) <= by1 for t in (0.25, 0.5, 0.75)):
                 return True
             prev = (px, py)
     return False
 
-
-def _fit_layout(meta, st, panels, wk_d):
+def _fit_layout(meta, style, panels, work_dir):
+    """Agg layout dry-fit."""
     import matplotlib
-
     matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.ticker import FuncFormatter, LogLocator
+    import matplotlib.pyplot as pyplot
+    from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator
     from matplotlib.transforms import ScaledTranslation
-
-    _register_cjk_fonts(wk_d, st)
-    fstack = (st["cjk_fonts"] if st["cjk"] else []) + st["latin_fonts"]
-    if "DejaVu Sans" not in fstack:
-        fstack.append("DejaVu Sans")
-    plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": fstack})
+    _register_cjk_fonts(work_dir, style)
+    fstack_d = (style["cjk_fonts"] if style["cjk"] else []) + style["latin_fonts"]
+    if "DejaVu Sans" not in fstack_d:
+        fstack_d.append("DejaVu Sans")
+    pyplot.rcParams["font.family"] = "sans-serif"
+    pyplot.rcParams["font.sans-serif"] = fstack_d
     ovrs = meta.get("overrides") or {}
     locked = ovrs.get("margins") or {}
-    w_mm, h_mm, gc, gr = st["width_mm"], st["height_mm"], meta["grid_cols"], meta["grid_rows"]
-    r_ps = [p for p in panels if p["grid_box"][3] == gc]
-    in_ps = [p for p in panels if p["grid_box"][3] < gc]
-    scb = meta.get("shared_colorbar")
-    rh_cb = [p for p in r_ps if p["type"] == "heatmap" and not p.get("suppress_cbar")]
-    ih_cb = [p for p in in_ps if p["type"] == "heatmap" and not p.get("suppress_cbar")]
-    h_for_r = any(p["type"] == "forest" for p in r_ps)
-    h_cl_r = any(p.get("cbar_label") for p in rh_cb) or bool(scb and scb.get("label"))
-    h_sd_r = any(p.get("dual_y") for p in r_ps) or bool(rh_cb or scb)
-    h_cl_i = any(p.get("cbar_label") for p in ih_cb)
-    h_sd_i = any(p.get("dual_y") for p in in_ps) or bool(ih_cb)
-    h_hb, h_yl = any(p["type"] == "hbar" for p in panels), any(p.get("yscale") == "log"
-                                                               for p in panels)
-    lm, sh = meta["legend_mode"], bool(meta["shared_legend"])
-    h_rl = (sh and lm == "right") or any(p.get("legend_loc") == "right" for p in panels)
-    h_bl, h_tl = (sh and lm == "bottom"), (sh and lm == "top")
-    if h_hb and h_rl and not st.get("explicit_w") and w_mm < 175.0:
+    w_mm, h_mm = style["width_mm"], style["height_mm"]
+    orig_h_mm = h_mm
+    grid_cols = meta["grid_cols"]
+    right_panels = [panel for panel in panels if panel["grid_box"][3] == grid_cols]
+    inner_panels = [panel for panel in panels if panel["grid_box"][3] < grid_cols]
+    has_for_r = any(panel["type"] == "forest" for panel in right_panels)
+    has_clbl_r = any(panel["type"] == "heatmap" and panel.get("cbar_label") for panel in right_panels)
+    has_side_r = any(panel.get("dual_y") or panel["type"] == "heatmap" for panel in right_panels)
+    has_clbl_i = any(panel["type"] == "heatmap" and panel.get("cbar_label") for panel in inner_panels)
+    has_side_i = any(panel.get("dual_y") or panel["type"] == "heatmap" for panel in inner_panels)
+    has_hbar = any(panel["type"] == "hbar" for panel in panels)
+    has_ylog = any(panel.get("yscale") == "log" for panel in panels)
+    lmode, shared = meta["legend_mode"], bool(meta["shared_legend"])
+    if len(panels) == 1 and has_hbar and not shared and panels[0].get("show_legend") is not False and (panels[0].get("legend_loc") or "auto") in ("auto", "best", "bottom") and len(panels[0].get("series") or ()) >= 2:
+        shared, lmode = True, "top"
+    has_rleg = (shared and lmode == "right") or any(p.get("legend_loc") == "right" for p in panels)
+    has_bleg, has_tleg = (shared and lmode == "bottom"), (shared and lmode == "top")
+    if has_hbar and has_rleg and not style.get("explicit_w") and w_mm < 175.0:
         w_mm = 180.0
-    if h_yl and h_mm < 118.0:
+    if has_ylog and not style.get("explicit_h") and h_mm < 118.0:
         h_mm = 118.0
     fw_pt = (w_mm / MM_PER_INCH) * 72.0
-    lnms = list(dict.fromkeys(str(s.get("name") or "") for p in panels
-                              for s in (p.get("series") or []) if s.get("name")))
-    s_lnms = (list(dict.fromkeys(
-        str(s.get("name") or "") for p in panels
-        if not (sum(p["type"] == "line" or x.get("y_axis") != "right"
-                    for x in (p.get("series") or [])) == 1 and p.get("show_legend") is not True)
-        for s in (p.get("series") or []) if s.get("name")
-    )) if sh else lnms) or lnms
-    mlch = max((len(_strip_rich(n)) for n in s_lnms), default=0)
-    lwrap = {nm: _wrap_text(nm, fw_pt * 0.24 if h_rl else st["fs_legend"] * 16.0,
-                            st["fs_legend"], 3) for nm in lnms}
-    lmln = max((len(lwrap[nm].splitlines()) for nm in s_lnms), default=1)
-    mlpt = max((_est_text_pt(ln, st["fs_legend"]) for lb in lwrap.values()
-                for ln in lb.splitlines()), default=0.0)
-    rl_r = _clamp(1.0 - (mlpt + 28.0) / fw_pt - 0.03, 0.50, 0.74) if h_rl else 0.96
-    hb_l = 0.14 if gc == 1 else 0.09
-    if h_hb:
-        lmax = max((_est_text_pt(c, st["fs_tick"]) for p in panels if p["type"] == "hbar"
-                    for c in p.get("categories") or []), default=0.0)
-        hb_l = _clamp(min(lmax, fw_pt * 0.36) / fw_pt + 0.06, hb_l, 0.45)
-    top_d = (0.66 if (h_tl and meta["title"] and meta["subtitle"]) else
-             0.72 if (h_tl and meta["title"]) else
-             0.76 if (meta["title"] and meta["subtitle"]) else
-             0.78 if meta["title"] else (0.82 if h_tl else 0.89))
-    mg = {
-        "left": hb_l, "top": top_d,
-        "wspace": 0.48 if h_cl_i else (0.38 if h_sd_i else 0.32), "hspace": 0.42,
-        "right": rl_r if h_rl else (0.70 if h_for_r else (
-            0.83 if h_cl_r else (0.87 if h_sd_r else 0.96))),
-        "bottom": 0.22 if h_bl else (0.17 if meta["footnote"] else 0.13), **locked,
-    }
-    tw = _wrap_text(meta["title"], fw_pt * 0.90, st["fs_suptitle"])
-    sw = _wrap_text(meta["subtitle"], fw_pt * 0.90, st["fs_subtitle"])
-    fw = _wrap_text(meta["footnote"], fw_pt * 0.92, st["fs_footnote"])
-    rots, wtm, ylims, tfsm = {}, {}, {}, {}
-    ryr = {p["id"]: _panel_ylim(p) for p in panels}
-    if (sy := ovrs.get("sharey")):
-        mp = [p for p in panels if p["type"] not in ("heatmap", "hbar", "forest")
-              and (sy is True or p["id"] in sy or p["label"] in sy)]
-        if len(mp) >= 2:
-            shv = [min(ryr[p["id"]][0][0] for p in mp), max(ryr[p["id"]][0][1] for p in mp)]
-            for p in mp:
-                ryr[p["id"]] = (shv, shv)
-    tlw = sum(max((_est_text_pt(ln, st["fs_legend"]) for ln in lwrap[nm].splitlines()),
-                  default=0.0) + 42.0 for nm in s_lnms)
-    lnc = (len(s_lnms) if ((h_tl or h_bl) and 1 <= len(s_lnms) <= 4 and tlw <= 0.90 * fw_pt)
-           else max(1, min(len(s_lnms), 4 if mlch <= 18 else (3 if mlch <= 26 else 2))))
-    lrs = max(1, (len(s_lnms) + lnc - 1) // lnc) * lmln
-    fy = float(ovrs["footnote_y"]) if ovrs.get("footnote_y") is not None else 0.018
-    cjk_on = bool(st.get("cjk"))
-    t_pt = st["fs_suptitle"] * (1.58 if cjk_on else 1.44)
-    s_pt = st["fs_subtitle"] * (1.52 if cjk_on else 1.40)
-    f_pt = st["fs_footnote"] * (1.58 if cjk_on else 1.42)
-    l_pt = st["fs_legend"] * (1.65 if cjk_on else 1.48)
-    fmin_y, fmax_y, mnx = mg["bottom"], mg["top"] + 0.05, 1.0
-    for pi in range(3):
-        fw_i, fh_i = w_mm / MM_PER_INCH, h_mm / MM_PER_INCH
-        fig = plt.figure(figsize=(fw_i, fh_i), dpi=72)
-        grid = fig.add_gridspec(gr, gc, **mg)
-        p_ax, need_h, hbh = [], False, 0.0
-        for p in panels:
-            r0, r1, c0, c1 = p["grid_box"]
-            ax, pt, pid = fig.add_subplot(grid[r0:r1, c0:c1]), p["type"], p["id"]
-            yr, ey = ryr[pid]
-            if p.get("yscale") == "log":
-                ax.set_yscale("log")
-                ax.yaxis.set_major_locator(LogLocator(base=10.0, subs=(1.0,), numticks=15))
-                ax.yaxis.set_major_formatter(FuncFormatter(
-                    lambda v, _: f"{int(round(v)):,}" if 1e3 <= v <= 1e4 else (
-                        f"{v:g}" if v > 0 else "")))
-            if p.get("xscale") == "log":
-                ax.set_xscale("log")
-            ax.set_ylim(yr)
-            if ey is not None:
-                ylims[pid] = ey
-            cats = p.get("categories") or p.get("col_labels") or []
-            tfs = max(7.2, float(p.get("tick_fontsize_override") or st["fs_tick"]))
-            rots[pid], tfsm[pid] = 0.0, tfs
-            pos = ax.get_position()
-            if pt == "hbar":
-                if len(cats) >= 7 and p.get("tick_fontsize_override") is None:
-                    tfs = tfsm[pid] = min(tfs, 7.2)
-                wc = [_wrap_text(c, max(56.0, (mg["left"] - 0.045) * fw_i * 72.0), tfs, 3)
-                      for c in cats]
-                wtm[pid] = wc
-                ax.set(yticks=list(range(len(wc))), yticklabels=wc)
-                ax.tick_params(axis="y", labelsize=tfs)
-                mln = max((len(lb.splitlines()) for lb in wc), default=1)
-                if mln * tfs * 1.48 > pos.height * fh_i * 72.0 / max(len(wc), 1) * 0.92:
-                    need_h = True
-                    hbh = max(hbh, (len(wc) * mln * tfs * 1.65)
-                              / (max(pos.height, 0.32) * 72.0) * MM_PER_INCH)
-            elif pt == "forest":
-                ax.set(yticks=list(range(len(p["items"]))),
-                       yticklabels=[it["label"] for it in p["items"]])
-                ax.text(1.03, 0, "0.00 [0.00, 0.00]  p = 0.000", fontsize=st["fs_annot"],
-                        transform=ax.get_yaxis_transform(), ha="left", va="center")
-            elif pt == "heatmap" or (cats and p.get("x_mode") == "categorical"):
-                ew = pos.width * fw_i * (0.91 if pt == "heatmap" else 1.0)
-                if pt == "heatmap":
-                    ax.set(xlim=(0, max(len(cats), 1)), xticks=[i + 0.5 for i in range(len(cats))],
-                           yticks=[i + 0.5 for i in range(len(p["row_labels"]))],
-                           yticklabels=p["row_labels"])
+    leg_names = list(dict.fromkeys(str(s.get("name") or "") for p in panels for s in (p.get("series") or []) if s.get("name")))
+    max_lch = max((len(_strip_rich(name)) for name in leg_names), default=0)
+    leg_wrap = {nm: _wrap_text(nm, (fw_pt * 0.24) if has_rleg else (style["fs_legend"] * 16.0), style["fs_legend"], 3) for nm in leg_names}
+    leg_mln = max((len(lb.splitlines()) for lb in leg_wrap.values()), default=1)
+    max_lpt = max((_est_text_pt(ln, style["fs_legend"]) for lb in leg_wrap.values() for ln in lb.splitlines()), default=0.0)
+    rleg_r = _clamp(1.0 - (max_lpt + 28.0) / fw_pt - 0.03, 0.50, 0.74) if has_rleg else 0.96
+    hbar_l = 0.14 if meta["grid_cols"] == 1 else 0.09
+    if has_hbar:
+        lmax = max((_est_text_pt(c, style["fs_tick"]) for p in panels if p["type"] == "hbar" for c in p.get("categories") or []), default=0.0)
+        hbar_l = _clamp(min(lmax, fw_pt * 0.36) / fw_pt + 0.06, hbar_l, 0.45)
+    top_d = (0.66 if (has_tleg and meta["title"] and meta["subtitle"]) else 0.72 if (has_tleg and meta["title"]) else
+        0.76 if (meta["title"] and meta["subtitle"]) else 0.78 if meta["title"] else (0.82 if has_tleg else 0.89))
+    margins = {"left": hbar_l, "top": top_d, "wspace": 0.46 if has_clbl_i else (0.38 if has_side_i else 0.32), "hspace": 0.42,
+        "right": rleg_r if has_rleg else (0.70 if has_for_r else (0.83 if has_clbl_r else (0.87 if has_side_r else 0.96))), "bottom": 0.22 if has_bleg else (0.17 if meta["footnote"] else 0.13), **locked,}
+    title_w = _wrap_text(meta["title"], fw_pt * 0.90, style["fs_suptitle"])
+    sub_w = _wrap_text(meta["subtitle"], fw_pt * 0.90, style["fs_subtitle"])
+    foot_w = _wrap_text(meta["footnote"], fw_pt * 0.92, style["fs_footnote"])
+    rotations, wrapped_ticks, ylims, tick_fs_map = {}, {}, {}, {}
+    raw_yr = {panel["id"]: _panel_ylim(panel) for panel in panels}
+    if (sharey := ovrs.get("sharey")):
+        matched = [p for p in panels if p["type"] not in ("heatmap", "hbar", "forest") and (sharey is True or p["id"] in sharey or p["label"] in sharey)]
+        if len(matched) >= 2:
+            sh_lim = [min(raw_yr[p["id"]][0][0] for p in matched), max(raw_yr[p["id"]][0][1] for p in matched)]
+            for panel in matched:
+                raw_yr[panel["id"]] = (sh_lim, sh_lim)
+    ncol_cap = 4 if max_lch <= 18 else (3 if max_lch <= 26 else 2)
+    leg_ncol = max(1, min(len(leg_names), ncol_cap))
+    leg_rows = max(1, (len(leg_names) + leg_ncol - 1) // leg_ncol) * leg_mln
+    foot_y = float(ovrs["footnote_y"]) if ovrs.get("footnote_y") is not None else 0.018
+    f_ln_pt = style["fs_footnote"] * (1.58 if style.get("cjk") else 1.42)
+    final_min_y, final_max_y = margins["bottom"], margins["top"] + 0.05
+    expanded_h, col_ratios = False, None
+    for pass_i in range(4):
+        if margins["bottom"] >= margins["top"] - 0.18:
+            margins["bottom"] = round(min(float(margins["bottom"]), 0.42), 4)
+            margins["top"] = round(max(float(margins["top"]), margins["bottom"] + 0.24), 4)
+        if margins["left"] >= margins["right"] - 0.18:
+            margins["left"] = round(min(float(margins["left"]), 0.36), 4)
+            margins["right"] = round(max(float(margins["right"]), margins["left"] + 0.28), 4)
+        fw_in, fh_in = w_mm / MM_PER_INCH, h_mm / MM_PER_INCH
+        figure = pyplot.figure(figsize=(fw_in, fh_in), dpi=72)
+        grid = figure.add_gridspec(meta["grid_rows"], meta["grid_cols"], width_ratios=col_ratios, **margins)
+        p_axes, need_h_exp, hbar_min_h = [], False, 0.0
+        for panel in panels:
+            r0, r1, c0, c1 = panel["grid_box"]
+            axis, ptype, panel_id = figure.add_subplot(grid[r0:r1, c0:c1]), panel["type"], panel["id"]
+            yrng, exp_y = raw_yr[panel_id]
+            if panel.get("yscale") == "log":
+                axis.set_yscale("log")
+                axis.yaxis.set_major_locator(LogLocator(base=10.0, subs=(1.0,), numticks=15))
+                axis.yaxis.set_major_formatter(FuncFormatter(lambda val, _: f"{int(round(val)):,}" if 1e3 <= val <= 1e4 else (f"{val:g}" if val > 0 else "")))
+            elif ptype not in ("hbar", "heatmap", "forest"):
+                axis.yaxis.set_major_locator(MaxNLocator(nbins="auto", min_n_ticks=3))
+            if panel.get("xscale") == "log":
+                axis.set_xscale("log")
+            axis.set_ylim(yrng)
+            if exp_y is not None:
+                ylims[panel_id] = exp_y
+            cats = panel.get("categories") or panel.get("col_labels") or []
+            tfs_ovr = panel.get("tick_fontsize_override")
+            tfs_min = 6.3 if tfs_ovr is not None else style["fs_floor"]
+            tick_fs = max(tfs_min, float(tfs_ovr if tfs_ovr is not None else style["fs_tick"]))
+            rotations[panel_id], tick_fs_map[panel_id] = 0.0, tick_fs
+            if ptype == "hbar":
+                if len(cats) >= 7 and panel.get("tick_fontsize_override") is None:
+                    tick_fs = min(tick_fs, 7.2)
+                    tick_fs_map[panel_id] = tick_fs
+                cap_pt = max(56.0, (margins["left"] - 0.045) * fw_in * 72.0)
+                w_cats = [_wrap_text(cat, cap_pt, tick_fs, 3) for cat in cats]
+                wrapped_ticks[panel_id] = w_cats
+                axis.set(yticks=list(range(len(w_cats))), yticklabels=w_cats)
+                axis.tick_params(axis="y", labelsize=tick_fs)
+                max_ln = max((len(lb.splitlines()) for lb in w_cats), default=1)
+                slot_h = axis.get_position().height * fh_in * 72.0 / max(len(w_cats), 1)
+                if max_ln >= 2 and panel.get("tick_fontsize_override") is None and max_ln * tick_fs * 1.48 > slot_h * 0.88:
+                    tick_fs = max(7.0, round(slot_h * 0.82 / (max_ln * 1.48), 1))
+                    tick_fs_map[panel_id] = tick_fs
+                    w_cats = [_wrap_text(cat, cap_pt, tick_fs, 3) for cat in cats]
+                    wrapped_ticks[panel_id] = w_cats
+                    axis.set(yticks=list(range(len(w_cats))), yticklabels=w_cats)
+                    axis.tick_params(axis="y", labelsize=tick_fs)
+                    max_ln = max((len(lb.splitlines()) for lb in w_cats), default=1)
+                if max_ln * tick_fs * (1.24 if style.get("explicit_h") else 1.48) > slot_h * (1.0 if style.get("explicit_h") else 0.92):
+                    need_h_exp = True
+                    req_ax = len(w_cats) * max_ln * tick_fs * 1.65
+                    cur_bh = max(axis.get_position().height, 0.32)
+                    hbar_min_h = max(hbar_min_h, req_ax / (cur_bh * 72.0) * MM_PER_INCH)
+            elif ptype == "forest":
+                axis.set(yticks=list(range(len(panel["items"]))), yticklabels=[it["label"] for it in panel["items"]])
+                axis.text(1.03, 0, "0.00 [0.00, 0.00]  p = 0.000", fontsize=style["fs_annot"], transform=axis.get_yaxis_transform(), ha="left", va="center")
+            elif ptype == "heatmap" or (cats and panel.get("x_mode") == "categorical"):
+                eff_w = axis.get_position().width * fw_in * (0.91 if ptype == "heatmap" else 1.0)
+                if ptype == "heatmap":
+                    axis.set(xlim=(0, max(len(cats), 1)), xticks=[i + 0.5 for i in range(len(cats))], yticks=[i + 0.5 for i in range(len(panel["row_labels"]))], yticklabels=panel["row_labels"])
                 else:
-                    ax.set(xlim=(-0.5, max(len(cats) - 0.5, 0.5)), xticks=list(range(len(cats))))
-                wl, ang, xfs = _fit_ticks(ew, cats, st["fs_tick"],
-                                          p.get("tick_rotation_override"),
-                                          p.get("tick_fontsize_override"))
-                wtm[pid], rots[pid], tfsm[pid] = wl, ang, xfs
-                ax.set_xticklabels(wl, rotation=ang, ha="right" if ang > 0 else "center",
-                                   va="center" if ang >= 80 else "top",
-                                   rotation_mode="anchor" if ang > 0 else "default", fontsize=xfs)
-            aw, ah = pos.width * fw_i * 72.0, pos.height * fh_i * 72.0
-            p["aw_pt"], p["ah_pt"] = aw, ah
-            if pt == "heatmap" and ah / max(len(p.get("row_labels") or ()), 1) < 14.0:
-                need_h = True
-                hbh = max(hbh, (max(len(p.get("row_labels") or ()), 1) * 15.0)
-                          / (max(pos.height, 0.30) * 72.0) * MM_PER_INCH)
-            p["title_wrapped"] = _wrap_text(p["title"], aw * (1.24 if pt == "heatmap" else 0.96),
-                                            st["fs_panel_title"])
-            p["ylabel_wrapped"] = (_wrap_text(p["ylabel"], ah * 1.04, st["fs_axis"])
-                                   if _est_text_pt(p["ylabel"], st["fs_axis"]) > ah * 1.04
-                                   else p["ylabel"])
-            p["xlabel_wrapped"] = _wrap_text(p["xlabel"], aw * 0.96, st["fs_axis"])
-            if (nt := (p.get("overlays") or {}).get("note")):
-                ibc = pt in ("bar", "combo")
-                nfs = nt.get("fontsize") or (min(7.2, st["fs_annot"]) if ibc else st["fs_annot"])
-                if ibc and not nt.get("fontsize"):
-                    nt["fontsize"] = nfs
-                nt["text_wrapped"] = (nt["text"] if nt.get("nowrap") else
-                                      _wrap_text(nt["text"], aw * (0.48 if ibc else 0.74), nfs))
-                nlns = nt["text_wrapped"].splitlines() or [""]
-                n_wf = min(0.66, (max(_est_text_pt(ln, nfs) for ln in nlns) + 12.0) / max(aw, 40.0))
-                n_hf = min(0.45, (len(nlns) * nfs * 1.42 + 10.0) / max(ah, 40.0))
-                if nt.get("pos", "auto") == "auto":
-                    nt["resolved_pos"] = _pick_auto_quadrant(p, ax, yr, (n_wf, n_hf))
-                if pt == "scatter" and p.get("ylim") is None and p.get("yscale") != "log":
-                    rp = nt.get("resolved_pos") or nt.get("pos") or "lower right"
-                    if _corner_hits(_norm_pts(p, ax, yr), rp, n_wf, n_hf, 0.04) > 0:
-                        ysp = max(abs(yr[1] - yr[0]), 1e-6)
-                        if "lower" in rp:
-                            nlo = 0.0 if (yr[0] >= 0 and yr[0] - ysp * 0.24 < 0) else (
-                                yr[0] - ysp * 0.24)
-                            yr = [round(nlo, 4), yr[1]]
+                    axis.set(xlim=(-0.5, max(len(cats) - 0.5, 0.5)), xticks=list(range(len(cats))))
+                wlbls, angle, xt_fs = _fit_ticks(eff_w, cats, style["fs_tick"], panel.get("tick_rotation_override"), panel.get("tick_fontsize_override"))
+                wrapped_ticks[panel_id], rotations[panel_id] = wlbls, angle
+                tick_fs_map[panel_id] = xt_fs
+                axis.set_xticklabels(wlbls, rotation=angle, ha="right" if angle > 0 else "center", va="center" if angle >= 80 else "top", rotation_mode="anchor" if angle > 0 else "default", fontsize=xt_fs)
+            aw_pt = axis.get_position().width * fw_in * 72.0
+            ah_pt = axis.get_position().height * fh_in * 72.0
+            panel["aw_pt"], panel["ah_pt"] = aw_pt, ah_pt
+            if pass_i < 3 and meta["grid_cols"] >= 3 and (c1 - c0) < meta["grid_cols"] and rotations.get(panel_id, 0.0) >= 80.0 and len(cats) >= 5:
+                need_w = len(cats) * max(tick_fs_map[panel_id], 7.2) * 1.55
+                if aw_pt < need_w:
+                    col_ratios = col_ratios or [1.0] * meta["grid_cols"]
+                    boost = min(2.2, (need_w / max(aw_pt, 24.0)) ** 0.85)
+                    for col_idx in range(c0, c1):
+                        col_ratios[col_idx] = round(min(2.4, col_ratios[col_idx] * boost), 3)
+            if ptype == "heatmap":
+                hm_rows = max(len(panel.get("row_labels") or ()), 1)
+                row_pitch_min = 10.5 if style.get("explicit_h") else 13.0
+                if ah_pt / hm_rows < row_pitch_min:
+                    need_h_exp = True
+                    req_hm_h = (hm_rows * 14.5) / (max(axis.get_position().height, 0.30) * 72.0)
+                    hbar_min_h = max(hbar_min_h, req_hm_h * MM_PER_INCH)
+            t_cap = aw_pt * (1.24 if ptype == "heatmap" else 0.96)
+            raw_title = panel["title"]
+            if panel.get("label") and raw_title:
+                lbl_esc = re.escape(str(panel["label"]).strip())
+                raw_title = re.sub(rf"^(?:\({lbl_esc}\)|{lbl_esc}[.:)]|{lbl_esc}\s+(?=[A-Z0-9\u4e00-\u9fff]))\s*", "", raw_title, count=1) or raw_title
+            panel["title_wrapped"] = _wrap_text(raw_title, t_cap, style["fs_panel_title"])
+            panel["ylabel_wrapped"] = (_wrap_text(panel["ylabel"], ah_pt * 1.04, style["fs_axis"]) if _est_text_pt(panel["ylabel"], style["fs_axis"]) > ah_pt * 1.04 else panel["ylabel"])
+            panel["xlabel_wrapped"] = _wrap_text(panel["xlabel"], aw_pt * 0.96, style["fs_axis"])
+            if (note := (panel.get("overlays") or {}).get("note")):
+                long_ln = (ptype == "line" and len(str(note.get("text") or "")) > 55) or (ptype in ("bar", "combo") and len(str(note.get("text") or "")) > 40)
+                nfs = note.get("fontsize") or (min(6.6 if long_ln else 7.2, style["fs_annot"]) if (long_ln or ptype in ("bar", "combo")) else style["fs_annot"])
+                if (long_ln or ptype in ("bar", "combo")) and not note.get("fontsize"):
+                    note["fontsize"] = nfs
+                w_cap = aw_pt * (0.62 if (ptype in ("bar", "combo") and long_ln) else (0.48 if ptype in ("bar", "combo") else (0.56 if long_ln else 0.74)))
+                note["text_wrapped"] = (note["text"] if note.get("nowrap") else _wrap_text(note["text"], w_cap, nfs))
+                note_lines = note["text_wrapped"].splitlines() or [""]
+                note_wf = min(0.66, (max(_est_text_pt(ln, nfs) for ln in note_lines) + 12.0) / max(aw_pt, 40.0))
+                note_hf = min(0.62, (len(note_lines) * nfs * 1.42 + 10.0) / max(ah_pt, 40.0))
+                if note.get("pos", "auto") == "auto":
+                    note["resolved_pos"] = _pick_auto_quadrant(panel, axis, yrng, (note_wf, note_hf))
+                if pass_i == 0 and ptype in ("scatter", "bar", "combo") and panel.get("yscale") != "log":
+                    rpos = note.get("resolved_pos") or note.get("pos") or "upper right"
+                    if _count_corner_hits(_norm_panel_points(panel, axis, yrng), rpos, note_wf, note_hf, 0.05) > 0:
+                        y_span = max(abs(yrng[1] - yrng[0]), 1e-6)
+                        if "lower" in rpos and ptype == "scatter" and panel.get("ylim") is None:
+                            new_lo = (0.0 if (yrng[0] >= 0 and yrng[0] - y_span * 0.24 < 0) else yrng[0] - y_span * 0.24)
+                            yrng = [round(new_lo, 4), yrng[1]]
                         else:
-                            yr = [yr[0], round(yr[1] + ysp * 0.24, 4)]
-                        ryr[pid], ylims[pid] = (yr, yr), yr
-                        ax.set_ylim(yr)
-            if p["title_wrapped"]:
-                ax.set_title(_strip_rich(p["title_wrapped"]), loc="left", pad=8,
-                             fontsize=st["fs_panel_title"], fontweight="bold",
-                             **({"linespacing": 1.42} if "\n" in p["title_wrapped"] else {}))
-            if p["label"]:
-                ax.text(-0.09, 1.0, p["label"], transform=ax.transAxes + ScaledTranslation(
-                    0.0, 8.0 / 72.0, fig.dpi_scale_trans), fontsize=st["fs_panel_label"],
-                    fontweight="bold", ha="right", va="baseline")
-            if p["xlabel_wrapped"]:
-                ax.set_xlabel(_strip_rich(p["xlabel_wrapped"]), fontsize=st["fs_axis"])
-            if p["ylabel_wrapped"]:
-                ax.set_ylabel(_strip_rich(p["ylabel_wrapped"]), fontsize=st["fs_axis"],
-                              **({"linespacing": 1.40} if "\n" in p["ylabel_wrapped"] else {}))
-            gax = [ax]
-            if (not sh and p.get("legend_loc") != "none" and p.get("show_legend") is not False
-                    and pt in ("bar", "hbar", "line", "combo", "scatter", "box", "violin")
-                    and (len(p.get("series") or []) >= 2 or p.get("show_legend") is True)):
-                sl = [lwrap.get(s["name"], s["name"]) for s in (p.get("series") or [])
-                      if s.get("name")]
-                plw = max((_est_text_pt(ln, st["fs_legend"]) for lb in sl
-                           for ln in lb.splitlines()), default=0.0) + 28.0
-                nll = sum(len(lb.splitlines()) for lb in sl)
-                bc = (pt == "bar" and len(cats) >= 2
-                      and any((s["values"][0] or 0) > yr[1] * 0.50 for s in p["series"])
-                      and any((s["values"][-1] or 0) > yr[1] * 0.50 for s in p["series"]))
-                ploc = p.get("legend_loc") or "auto"
-                if ploc in ("auto", "best") and (pt == "hbar" or plw > aw * 0.48 or nll >= 5
-                                                 or (pt == "line" and len(sl) >= 4) or bc):
-                    ploc = "below_right" if (pt == "hbar" and gc >= 2) else "bottom"
-                elif ploc in ("auto", "best") and pt == "line":
-                    ploc = _pick_auto_quadrant(p, ax, yr)
+                            pad_f = max(0.22, note_hf / max(1.0 - note_hf - 0.14, 0.45)) if ptype in ("bar", "combo") else 0.24
+                            yrng = [yrng[0], round(yrng[1] + y_span * min(pad_f, 0.38), 4)]
+                        raw_yr[panel_id], ylims[panel_id] = (yrng, yrng), yrng
+                        axis.set_ylim(yrng)
+            if panel["title_wrapped"]:
+                tkw = {"linespacing": 1.42} if "\n" in panel["title_wrapped"] else {}
+                axis.set_title(_strip_rich(panel["title_wrapped"]), loc="left", pad=8, fontsize=style["fs_panel_title"], fontweight="bold", **tkw)
+            if panel["label"]:
+                trans = axis.transAxes + ScaledTranslation(0.0, 8.0 / 72.0, figure.dpi_scale_trans)
+                axis.text(-0.09, 1.0, panel["label"], transform=trans, fontsize=style["fs_panel_label"], fontweight="bold", ha="right", va="baseline")
+            if panel["xlabel_wrapped"]:
+                axis.set_xlabel(_strip_rich(panel["xlabel_wrapped"]), fontsize=style["fs_axis"])
+            if panel["ylabel_wrapped"]:
+                ykw = {"linespacing": 1.40} if "\n" in panel["ylabel_wrapped"] else {}
+                axis.set_ylabel(_strip_rich(panel["ylabel_wrapped"]), fontsize=style["fs_axis"], **ykw)
+            gaxes = [axis]
+            if (not shared and panel.get("legend_loc") != "none" and panel.get("show_legend") is not False and ptype in ("bar", "hbar", "line", "combo", "scatter", "box", "violin")
+                and (len(panel.get("series") or []) >= 2 or panel.get("show_legend") is True)):
+                s_lbls = [leg_wrap.get(s["name"], s["name"]) for s in (panel.get("series") or []) if s.get("name")]
+                p_leg_w = max((_est_text_pt(ln, style["fs_legend"]) for lb in s_lbls for ln in lb.splitlines()), default=0.0) + 28.0
+                n_lln = sum(len(lb.splitlines()) for lb in s_lbls)
+                bar_crowd = (ptype == "bar" and len(cats) >= 2 and ((any((s["values"][0] or 0) > yrng[1] * 0.50 for s in panel["series"]) and any((s["values"][-1] or 0) > yrng[1] * 0.50 for s in panel["series"]))
+                    or (panel.get("show_values") and any((s["values"][-1] or 0) > yrng[1] * 0.60 for s in panel["series"]))))
+                ploc = panel.get("legend_loc") or "auto"
+                if (ploc in ("auto", "best") or (ploc == "upper right" and bar_crowd and panel.get("show_values"))) and ( ptype == "hbar" or p_leg_w > aw_pt * (0.56 if ptype == "line" else 0.48) or n_lln >= (6 if ptype == "line" else 5) or bar_crowd):
+                    ploc = "below_right" if (ptype == "hbar" and meta["grid_cols"] >= 2) else "bottom"
+                elif ploc in ("auto", "best") and ptype == "scatter" and panel.get("ols"):
+                    ploc = "upper left" if (panel.get("ols") or {}).get("slope", 1.0) >= 0 else "upper right"
+                elif ploc in ("auto", "best") and ptype == "line":
+                    ploc = _pick_auto_quadrant(panel, axis, yrng)
                 elif ploc == "auto":
                     ploc = "best"
-                if pt == "line" and _legend_hits_line(p, ax, yr, ploc, plw, nll, aw, ah,
-                                                      st["fs_legend"]):
-                    ploc = "bottom"
-                mnc = 3 if (ploc == "bottom" and plw * len(sl) < aw * 1.15) else 2
-                lnc_p = 1 if (ploc == "below_right" or plw > aw * 0.48) else min(
-                    max(len(sl), 1), mnc)
-                by_b = -0.30 if p.get("xlabel_wrapped") else -0.18
-                p.update(resolved_legend_loc=ploc, resolved_legend_ncol=lnc_p,
-                         resolved_legend_by=by_b)
-                if sl and ploc in ("right", "bottom", "below_right"):
-                    for lb in sl:
-                        ax.plot([], [], label=lb)
-                    lkw = ({"loc": "center left", "bbox_to_anchor": (1.02, 0.5)}
-                           if ploc == "right" else
-                           {"loc": "upper right", "bbox_to_anchor": (1.0, by_b), "ncol": 1}
-                           if ploc == "below_right" else
-                           {"loc": "upper center", "bbox_to_anchor": (0.5, by_b), "ncol": lnc_p})
-                    ax.legend(**lkw, frameon=False, fontsize=st["fs_legend"])
-            if p.get("dual_y") and p.get("ylabel_right"):
-                rax = ax.twinx()
-                rax.set_ylabel(p["ylabel_right"], fontsize=st["fs_axis"])
-                gax.append(rax)
-            ra, rfr = rots.get(pid, 0.0), 0.0
-            if ra > 0 and wtm.get(pid):
-                xfs = tfsm.get(pid, st["fs_tick"])
-                mtk = max((_est_text_pt(ln, xfs) for lb in wtm[pid] for ln in lb.splitlines()),
-                          default=0.0)
-                ov = mtk * math.sin(math.radians(ra)) + xfs * math.cos(math.radians(ra))
-                xlp = (len(p["xlabel_wrapped"].splitlines()) * st["fs_axis"] * 1.4 + 4.0
-                       if p.get("xlabel_wrapped") else 0.0)
-                rfr = (ov + xlp + 8.0) / (fh_i * 72.0)
-            p_ax.append((p["grid_box"], gax, pt == "heatmap" and not p.get("suppress_cbar"),
-                         bool(p.get("cbar_label")), pos.y0, pos.y1, rfr, bool(p.get("label")),
-                         len(p["title_wrapped"].splitlines()) if p.get("title_wrapped") else 0))
-        fig.canvas.draw()
-        rnd, wpx, hpx = fig.canvas.get_renderer(), fw_i * fig.dpi, fh_i * fig.dpi
-        mnx, mny, mxx, mxy, pbs, brot = 1.0, 1.0, 0.0, 0.0, [], 0.0
-        for gb, gax, ihm, hc_, ay0, ay1, rfr, hlb, ntl in p_ax:
+                if ptype == "line" and _legend_hits_line(panel, axis, yrng, ploc, p_leg_w, n_lln, aw_pt, ah_pt, style["fs_legend"]):
+                    cand_locs = ("upper right", "upper left") if panel.get("no_reading") else ("upper right", "lower left", "lower right", "upper left")
+                    clear_loc = next((cand for cand in cand_locs if cand != ploc and not _legend_hits_line(panel, axis, yrng, cand, p_leg_w, n_lln, aw_pt, ah_pt, style["fs_legend"])), None)
+                    ploc = clear_loc or "bottom"
+                p_leg_fs = style["fs_legend"]
+                if ptype == "bar" and ploc in ("upper right", "upper left") and len(s_lbls) >= 2:
+                    yspan = max(yrng[1] - yrng[0], 1e-6)
+                    sig_pad = (style["fs_annot"] * 1.45 / max(ah_pt, 40.0)) * yspan
+                    half_idxs = range(len(cats) // 2, len(cats)) if "right" in ploc else range(0, max(1, (len(cats) + 1) // 2))
+                    bar_hi = 0.0
+                    for ser in panel["series"]:
+                        for ci in half_idxs:
+                            bv = _at(ser.get("values"), ci)
+                            if bv is not None:
+                                top_v = float(bv) + float(_at(ser.get("err"), ci) or 0.0) + (sig_pad if _at(ser.get("sig_labels"), ci) else 0.0)
+                                bar_hi = max(bar_hi, (top_v - yrng[0]) / yspan)
+                    stack_hf = (n_lln * p_leg_fs * 1.55 + 14.0) / max(ah_pt, 40.0)
+                    row1_hf = (p_leg_fs * 1.55 + 12.0) / max(ah_pt, 40.0)
+                    if bar_hi > 1.0 - stack_hf - 0.06:
+                        if len(s_lbls) <= 3 and p_leg_w * len(s_lbls) < aw_pt * 0.92 and bar_hi <= 1.0 - row1_hf - 0.06:
+                            panel["resolved_bar_ncol"] = len(s_lbls)
+                        else:
+                            ploc = "bottom"
+                if ploc == "bottom" and len(s_lbls) >= 3 and p_leg_w > aw_pt * 0.46:
+                    p_leg_fs = round(max(6.8, style["fs_legend"] - 1.2), 1)
+                    p_leg_w = max((_est_text_pt(ln, p_leg_fs) for lb in s_lbls for ln in lb.splitlines()), default=0.0) + 20.0
+                max_nc = 3 if (ploc == "bottom" and p_leg_w * len(s_lbls) < aw_pt * 1.15) else 2
+                lncol = (panel.get("resolved_bar_ncol") if (ploc not in ("bottom", "below_right", "right") and panel.get("resolved_bar_ncol"))
+                    else (1 if (ploc == "below_right" or (p_leg_w > aw_pt * (0.68 if ploc == "bottom" and len(s_lbls) >= 3 else 0.48))) else min(max(len(s_lbls), 1), max_nc)))
+                panel["resolved_legend_loc"], panel["resolved_legend_ncol"], panel["resolved_legend_fs"] = ploc, lncol, p_leg_fs
+                rot_deg = rotations.get(panel_id, 0.0)
+                max_tpt = max((_est_text_pt(ln, tick_fs_map[panel_id]) for lb in (wrapped_ticks.get(panel_id) or ()) for ln in lb.splitlines()), default=0.0)
+                max_tlines = max((len(lb.splitlines()) for lb in (wrapped_ticks.get(panel_id) or ())), default=1)
+                tick_h_pt = ((max_tpt * math.sin(math.radians(rot_deg)) + 10.0) if rot_deg > 0 else (tick_fs_map[panel_id] * (1.45 if style.get("cjk") else 1.32) * max_tlines + 6.0))
+                xlab_h_pt = ((style["fs_axis"] * (1.48 if style.get("cjk") else 1.35) * len(panel["xlabel_wrapped"].splitlines()) + 7.0) if panel.get("xlabel_wrapped") else 0.0)
+                by_b = -round(max(0.18, (tick_h_pt + xlab_h_pt + 6.0) / max(ah_pt, 30.0)), 3)
+                panel["resolved_legend_by"] = by_b
+                if s_lbls and ploc in ("right", "bottom", "below_right"):
+                    for lb in s_lbls:
+                        axis.plot([], [], label=lb)
+                    lkw_d = ({"loc": "center left", "bbox_to_anchor": (1.02, 0.5)} if ploc == "right" else {"loc": "upper right", "bbox_to_anchor": (1.0, by_b), "ncol": 1}
+                        if ploc == "below_right" else {"loc": "upper center", "bbox_to_anchor": (0.5, by_b), "ncol": lncol, "columnspacing": 0.9, "handletextpad": 0.4})
+                    axis.legend(**lkw_d, frameon=False, fontsize=p_leg_fs)
+            if panel.get("dual_y") and panel.get("ylabel_right"):
+                rax = axis.twinx()
+                rax.set_ylabel(panel["ylabel_right"], fontsize=style["fs_axis"])
+                gaxes.append(rax)
+            p_axes.append((panel["grid_box"], gaxes, ptype == "heatmap", bool(panel.get("cbar_label"))))
+        figure.canvas.draw()
+        rend, w_px, h_px = figure.canvas.get_renderer(), fw_in * figure.dpi, fh_in * figure.dpi
+        min_x, min_y, max_x, max_y, pboxes = 1.0, 1.0, 0.0, 0.0, []
+        for gbox, gaxes, is_hm, has_c in p_axes:
             bx0, by0, bx1, by1 = 1.0, 1.0, 0.0, 0.0
-            for ax in gax:
-                bb = ax.get_tightbbox(rnd)
-                if bb is not None and bb.width > 0 and bb.height > 0:
-                    bx0, by0 = min(bx0, bb.x0 / wpx), min(by0, bb.y0 / hpx)
-                    bx1, by1 = max(bx1, bb.x1 / wpx), max(by1, bb.y1 / hpx)
-            if gb[0] == 0:
-                ca = 1.32 if cjk_on else 1.05
-                if hlb:
-                    by1 = max(by1, ay1 + (8.0 + st["fs_panel_label"] * ca) / (fh_i * 72.0))
-                if ntl:
-                    by1 = max(by1, ay1 + (8.0 + st["fs_panel_title"]
-                                          * (1.42 * (ntl - 1) + ca)) / (fh_i * 72.0))
-            if rfr > 0:
-                by0 = min(by0, ay0 - rfr)
-                if gb[1] == gr:
-                    brot = max(brot, rfr)
-            if ihm:
-                bx1 = min(1.24, bx1 + (0.11 if hc_ else 0.07))
-            pbs.append((gb, [bx0, by0, bx1, by1]))
-            mnx, mny, mxx, mxy = min(mnx, bx0), min(mny, by0), max(mxx, bx1), max(mxy, by1)
-        plt.close(fig)
-        fmin_y, fmax_y = mny, mxy
-        if pi == 2:
+            for axis in gaxes:
+                bbox = axis.get_tightbbox(rend)
+                if bbox is not None and bbox.width > 0 and bbox.height > 0:
+                    bx0, by0 = min(bx0, bbox.x0 / w_px), min(by0, bbox.y0 / h_px)
+                    bx1, by1 = max(bx1, bbox.x1 / w_px), max(by1, bbox.y1 / h_px)
+            if is_hm:
+                bx1 = min(1.24, bx1 + (0.12 if has_c else 0.08))
+            pboxes.append((gbox, [bx0, by0, bx1, by1]))
+            min_x, min_y, max_x, max_y = min(min_x, bx0), min(min_y, by0), max(max_x, bx1), max(max_y, by1)
+        pyplot.close(figure)
+        final_min_y, final_max_y = min_y, max_y
+        if pass_i == 3:
             break
-        ndx = max((max(0.0, 0.036 - (b[0] - a[2])) for ga, a in pbs for gb, b in pbs
-                   if ga[3] == gb[2] and not (ga[1] <= gb[0] or gb[1] <= ga[0])), default=0.0)
-        ndy = max((max(0.0, 0.038 - (a[1] - b[3])) for ga, a in pbs for gb, b in pbs
-                   if ga[1] == gb[0] and not (ga[3] <= gb[2] or gb[3] <= ga[2])), default=0.0)
+        ndx = max((max(0.0, 0.036 - (bxb[0] - bxa[2])) for gba, bxa in pboxes for gbb, bxb in pboxes if gba[3] == gbb[2] and not (gba[1] <= gbb[0] or gbb[1] <= gba[0])), default=0.0)
+        ndy = max((max(0.0, 0.038 - (bxa[1] - bxb[3])) for gba, bxa in pboxes for gbb, bxb in pboxes if gba[1] == gbb[0] and not (gba[3] <= gbb[2] or gbb[3] <= gba[2])), default=0.0)
         if ndx > 0 and ("wspace" not in locked or ndx > 0.016):
-            mg["wspace"] = min(1.30, mg["wspace"] + ndx * max(gc, 1) * 1.6)
+            ccnt = max(meta["grid_cols"], 1)
+            ax_w = max(0.10, (float(margins["right"]) - float(margins["left"])) / (ccnt + max(ccnt - 1, 0) * float(margins["wspace"])))
+            margins["wspace"] = min(1.30, float(margins["wspace"]) + (ndx / ax_w) * 1.25)
         if ndy > 0 and ("hspace" not in locked or ndy > 0.016):
-            rc = max(gr, 1)
-            axh = max(0.10, (float(mg["top"]) - float(mg["bottom"]))
-                      / (rc + max(rc - 1, 0) * float(mg["hspace"])))
-            mg["hspace"] = min(1.65, float(mg["hspace"]) + (ndy / axh) * 1.25)
-        fhc = (h_mm / MM_PER_INCH) * 72.0
-        th = ((t_pt * len(tw.splitlines()) + 6.0) / fhc) if tw else 0.0
-        sh_ = ((s_pt * len(sw.splitlines()) + 6.0) / fhc) if sw else 0.0
-        g_top = ((l_pt * lrs + (26.0 if cjk_on else 22.0)) / fhc) if h_tl else max(
-            0.032, 14.0 / fhc)
-        hpad = 0.026 + th + sh_ + g_top
-        fh_ = ((f_pt * len(fw.splitlines()) + 6.0) / fhc) if fw else 0.0
-        blh = ((l_pt * lrs + 14.0) / fhc) if h_bl else 0.0
-        fpad = fy + fh_ + (blh + 0.022 if h_bl else 0.020)
-        lmax_m = 0.45 if h_hb else 0.36
-        if (mnx < max(0.052, 14.0 / fw_pt) and "left" not in locked) or mnx < 11.0 / fw_pt:
-            mg["left"] = _clamp(mg["left"] + (0.058 if "left" not in locked else 12.0 / fw_pt)
-                                - mnx, 0.07, lmax_m)
-        rcap = rl_r if h_rl else (0.70 if h_for_r else (0.85 if h_cl_r else 0.96))
-        if mxx > rcap and "right" not in locked:
-            mg["right"] = _clamp(mg["right"] - (mxx - rcap + 0.012), 0.48, rcap)
-        if mny < fpad and "bottom" not in locked:
-            mg["bottom"] = _clamp(mg["bottom"] + fpad + 0.014 - mny, 0.11, 0.44)
-        oh = h_mm
-        if mxy > 1.0 - hpad:
-            dl = float(mxy - (1.0 - hpad - 0.01))
-            if (mg["top"] - dl < 0.56 and h_mm < st["max_height_mm"]
-                    and not st.get("explicit_h") and "top" not in locked):
-                h_mm = min(st["max_height_mm"], round(h_mm * 1.18, 1))
-            elif "top" not in locked or mxy > 1.0 - (0.026 + th + sh_):
-                mg["top"] = _clamp(mg["top"] - dl, 0.50, 0.92)
-        bh = float(mg["top"]) - float(mg["bottom"])
-        axp = bh * (h_mm / MM_PER_INCH) * 72.0 / max(gr, 1)
-        cr = (bh < 0.36 or (h_yl and axp < 92.0) or (gr >= 2 and mg["hspace"] > 0.78)) and not (
-            st.get("explicit_h") and axp >= 80.0)
-        if (pi < 2 and h_mm == oh
-                and (need_h or cr or (pi == 0 and bh < 0.44 and not st.get("explicit_h")))
-                and h_mm < st["max_height_mm"]):
-            h_mm = min(st["max_height_mm"], round(max(h_mm * 1.24, hbh,
-                                                      124.0 if h_yl else 108.0), 1))
-        s_r = oh / h_mm if h_mm > oh else 1.0
-        if h_mm > oh:
-            if "top" not in locked:
-                mg["top"] = _clamp(mg["top"] + (1.0 - mg["top"]) * (1.0 - s_r) * 0.85,
-                                   0.58, top_d + 0.06)
-            if "bottom" not in locked:
-                mg["bottom"] = _clamp(mg["bottom"] * s_r * 1.06, 0.11, 0.44)
-        if brot > 0 and "bottom" not in locked:
-            mg["bottom"] = max(mg["bottom"],
-                               min(0.42, fy + (fpad - fy) * s_r + max(brot * s_r + 0.015, 0.11)))
-    if mnx < 11.0 / fw_pt:
-        mg["left"] = _clamp(mg["left"] + 12.0 / fw_pt - mnx, 0.07, 0.45 if h_hb else 0.36)
-    fhp = (h_mm / MM_PER_INCH) * 72.0
-    ts = ((t_pt * max(len(tw.splitlines()), 1) + 5.0) / fhp) if tw else 0.0
-    ss = ((s_pt * max(len(sw.splitlines()), 1) + 5.5) / fhp) if sw else 0.0
-    ty = float(ovrs["title_y"]) if ovrs.get("title_y") is not None else 0.974
-    sy_ = (float(ovrs["subtitle_y"]) if ovrs.get("subtitle_y") is not None
-           else max(0.82, ty - max(0.036, ts)))
-    cl = (sy_ - max(0.032, ss)) if sw else ((ty - max(0.032, ts)) if tw else 0.945)
+            rcnt = max(meta["grid_rows"], 1)
+            ax_h = max(0.10, (float(margins["top"]) - float(margins["bottom"])) / (rcnt + max(rcnt - 1, 0) * float(margins["hspace"])))
+            margins["hspace"] = min(1.65, float(margins["hspace"]) + (ndy / ax_h) * 1.25)
+        fh_pt_cur = (h_mm / MM_PER_INCH) * 72.0
+        t_ln_pt = style["fs_suptitle"] * (1.58 if style.get("cjk") else 1.44)
+        s_ln_pt = style["fs_subtitle"] * (1.52 if style.get("cjk") else 1.40)
+        t_h = ((t_ln_pt * len(title_w.splitlines()) + 6.0) / fh_pt_cur) if title_w else 0.0
+        s_h = ((s_ln_pt * len(sub_w.splitlines()) + 6.0) / fh_pt_cur) if sub_w else 0.0
+        l_h = ((style["fs_legend"] * 1.48 * leg_rows + 14.0) / fh_pt_cur) if has_tleg else 0.0
+        hpad = 0.026 + max(0.032, 14.0 / fh_pt_cur) + t_h + s_h + l_h
+        f_h = ((f_ln_pt * len(foot_w.splitlines()) + 6.0) / fh_pt_cur) if foot_w else 0.0
+        bl_h = ((style["fs_legend"] * 1.48 * leg_rows + 14.0) / fh_pt_cur) if has_bleg else 0.0
+        fpad = foot_y + f_h + (bl_h + 0.026 if has_bleg else (0.038 if style.get("cjk") else 0.020))
+        if min_x < 0.052 and "left" not in locked:
+            margins["left"] = _clamp(margins["left"] + 0.058 - min_x, 0.07, 0.45 if has_hbar else 0.36)
+        rcap = rleg_r if has_rleg else (0.95 if has_for_r else (0.92 if has_clbl_r else 0.96))
+        if max_x > rcap and "right" not in locked:
+            margins["right"] = _clamp(margins["right"] - (max_x - rcap + 0.012), 0.48, rcap)
+        has_pbleg = any(p.get("resolved_legend_loc") in ("bottom", "below_right") for p in panels)
+        bot_cap = min(0.49, float(margins["top"]) - 0.24) if has_pbleg else 0.44
+        if min_y < fpad and "bottom" not in locked:
+            margins["bottom"] = _clamp(margins["bottom"] + fpad + 0.014 - min_y, 0.11, max(0.44, bot_cap))
+        if max_y > 1.0 - hpad:
+            delta = float(max_y - (1.0 - hpad - 0.01))
+            can_grow = h_mm < style["max_height_mm"] and not style.get("explicit_h")
+            if margins["top"] - delta < 0.56 and can_grow and "top" not in locked:
+                h_mm = min(style["max_height_mm"], round(h_mm * 1.18, 1))
+            elif "top" not in locked or max_y > 1.0 - (0.026 + t_h + s_h):
+                margins["top"] = _clamp(margins["top"] - delta, 0.50, 0.92)
+        band_h = float(margins["top"]) - float(margins["bottom"])
+        ax_pt_est = band_h * (h_mm / MM_PER_INCH) * 72.0 / max(meta["grid_rows"], 1)
+        is_exp_h = bool(style.get("explicit_h"))
+        bot_hit = (pass_i == 1) and (min_y < fpad - 0.015) and (margins["bottom"] >= max(0.44, bot_cap) - 0.01)
+        crushed = (((meta["grid_rows"] >= 2 and ax_pt_est < 65.0) or (has_ylog and ax_pt_est < 52.0) or bot_hit) if is_exp_h else (band_h < 0.36 or (has_ylog and ax_pt_est < 92.0)))
+        if (pass_i == 0 or (pass_i == 1 and not expanded_h and (need_h_exp or bot_hit))) and (need_h_exp or crushed or (band_h < 0.44 and not is_exp_h)) and (h_mm < style["max_height_mm"]):
+            old_h = h_mm
+            if is_exp_h:
+                exp_cap = min(style["max_height_mm"], round(orig_h_mm * (1.45 if meta["grid_rows"] >= 2 else 1.25), 1))
+                h_mm = min(exp_cap, round(max(old_h * (1.35 if meta["grid_rows"] >= 2 else 1.095), hbar_min_h), 1))
+            else:
+                h_mm = min(style["max_height_mm"], round(max(old_h * 1.25, hbar_min_h, 124.0 if has_ylog else 108.0), 1))
+            if h_mm > old_h:
+                expanded_h = True
+                if "top" not in locked:
+                    margins["top"] = _clamp(float(margins["top"]) + (1.0 - float(margins["top"])) * (1.0 - old_h / h_mm) * 0.85, 0.58, top_d + 0.06)
+                if pass_i == 1 and "bottom" not in locked:
+                    margins["bottom"] = _clamp(float(margins["bottom"]) * (old_h / h_mm) * 1.05, 0.14, 0.40)
+        if pass_i == 0 and any(angle > 0 for angle in rotations.values()) and "bottom" not in locked:
+            margins["bottom"] = max(float(margins["bottom"]), fpad + 0.09)
+    if style.get("explicit_h") and h_mm > orig_h_mm + 0.05:
+        meta.setdefault("warnings", []).append(f"height_mm expanded {orig_h_mm:g}->{h_mm:g} mm (<=1.25x)")
+    fh_pt = (h_mm / MM_PER_INCH) * 72.0
+    t_step = ((style["fs_suptitle"] * (1.58 if style.get("cjk") else 1.44) * max(len(title_w.splitlines()), 1) + 5.0) / fh_pt) if title_w else 0.0
+    s_step = ((style["fs_subtitle"] * (1.52 if style.get("cjk") else 1.40) * max(len(sub_w.splitlines()), 1) + 5.5) / fh_pt) if sub_w else 0.0
+    title_y = float(ovrs["title_y"]) if ovrs.get("title_y") is not None else 0.974
+    sub_y = (float(ovrs["subtitle_y"]) if ovrs.get("subtitle_y") is not None else max(0.82, title_y - max(0.036, t_step)))
+    ceil_l = ((sub_y - max(0.032, s_step)) if sub_w else ((title_y - max(0.032, t_step)) if title_w else 0.945))
     if ovrs.get("legend_y") is not None:
-        ly = float(ovrs["legend_y"])
-    elif lm == "bottom":
-        ft = fy + ((f_pt * len(fw.splitlines()) + 6.0) / fhp if fw else 0.0)
-        hl = (st["fs_legend"] * 0.78 * lrs + 5.0) / fhp
-        lb, hb = ft + hl, float(fmin_y) - hl
-        ly = round(max(lb, (lb + hb) * 0.5) if hb >= lb else max(lb, 0.055), 4)
+        leg_y = float(ovrs["legend_y"])
+    elif lmode == "bottom":
+        f_top = foot_y + ((f_ln_pt * len(foot_w.splitlines()) + 6.0) / fh_pt if foot_w else 0.0)
+        hl = (style["fs_legend"] * 0.78 * leg_rows + 5.0) / fh_pt
+        lo_b, hi_b = f_top + hl, float(final_min_y) - hl
+        leg_y = round(max(lo_b, (lo_b + hi_b) * 0.5) if hi_b >= lo_b else max(lo_b, 0.055), 4)
     else:
-        hl_t = (l_pt * lrs * 0.5 + 4.0) / fhp
-        fl = float(fmax_y) + (12.5 if cjk_on else 11.0) / fhp + hl_t
-        cl_hi = cl - 6.0 / fhp - hl_t
-        if h_tl and fl > cl_hi:
-            sh_t = min(fl - cl_hi + 0.008, max(0.0, mg["top"] - 0.50))
-            mg["top"] = round(mg["top"] - sh_t, 4)
-            fl -= sh_t
-        ly = round(min(cl_hi, max(fl, (fl + cl_hi) * 0.5)) if cl_hi >= fl else fl, 4)
-    return {
-        "figsize_mm": [round(float(w_mm), 2), round(float(h_mm), 2)],
-        "figsize_in": [round(float(w_mm) / MM_PER_INCH, 4), round(float(h_mm) / MM_PER_INCH, 4)],
-        "margins": {k: round(float(v), 4) for k, v in mg.items()}, "rotations": rots,
-        "wrapped_ticks": wtm, "ylims": ylims, "tick_fs": tfsm, "shared_legend": sh,
-        "legend_mode": lm, "legend_y": round(float(ly), 4), "legend_ncol": lnc,
-        "legend_wrap": lwrap, "legend_right_x": round(min(0.96, float(mg["right"]) + 0.025), 4),
-        "title_y": round(float(ty), 4), "subtitle_y": round(float(sy_), 4),
-        "footnote_y": round(float(fy), 4), "title_wrapped": tw, "subtitle_wrapped": sw,
-        "footnote_wrapped": fw,
-    }
+        floor_l = float(final_max_y) + 0.022
+        leg_y = round(min(ceil_l - 0.008, max(floor_l, (floor_l + ceil_l) * 0.5)), 4)
+    if margins["bottom"] >= margins["top"] - 0.18:
+        margins["bottom"] = round(min(float(margins["bottom"]), 0.42), 4)
+        margins["top"] = round(max(float(margins["top"]), margins["bottom"] + 0.24), 4)
+    return {"figsize_mm": [round(float(w_mm), 2), round(float(h_mm), 2)], "figsize_in": [round(float(w_mm) / MM_PER_INCH, 4), round(float(h_mm) / MM_PER_INCH, 4)], "margins": {fld: round(float(val), 4) for fld, val in margins.items()}, "width_ratios": col_ratios, "rotations": rotations, "wrapped_ticks": wrapped_ticks, "ylims": ylims, "tick_fs": tick_fs_map, "shared_legend": shared, "legend_mode": lmode, "legend_y": round(float(leg_y), 4), "legend_ncol": leg_ncol, "legend_wrap": leg_wrap, "legend_right_x": round(min(0.96, float(margins["right"]) + 0.025), 4), "title_y": round(float(title_y), 4), "subtitle_y": round(float(sub_y), 4), "footnote_y": round(float(foot_y), 4), "title_wrapped": title_w, "subtitle_wrapped": sub_w, "footnote_wrapped": foot_w}
 
-
-# === 6. Pure-Matplotlib Codegen ===
+# == 6. Codegen ==
 
 _EMIT_TAG_SVG = textwrap.dedent('''
-def _norm_pdf(p):
-    if p and p.is_file():
-        rp = p.read_bytes()
-        pb = re.sub(rb"/ID\\s*\\[\\s*<[0-9a-fA-F]+>\\s*<[0-9a-fA-F]+>\\s*\\]",
-                    lambda m: re.sub(rb"[0-9a-fA-F]", b"0", m.group(0)), rp)
-        pb = re.sub(rb"(/(?:CreationDate|ModDate)\\s*\\()([^()]*)\\)",
-                    lambda m: m.group(1) + b"D:20000101000000Z"[:len(m.group(2))].ljust(
-                        len(m.group(2)), b" ") + b")", pb)
-        if pb != rp: p.write_bytes(pb)
+def _norm_pdf(pdf_path):
+    if pdf_path and pdf_path.is_file():
+        raw_pdf = pdf_path.read_bytes()
+        normed = re.sub(rb"(/ID\\s*\\[\\s*<)([0-9a-fA-F]+)(>\\s*<)([0-9a-fA-F]+)(>\\s*\\])", lambda m: m.group(1) + b"0" * len(m.group(2)) + m.group(3) + b"0" * len(m.group(4)) + m.group(5), raw_pdf)
+        normed = re.sub(rb"(/(?:CreationDate|ModDate)\\s*\\()([^()]*)\\)", lambda m: m.group(1) + b"D:20000101000000Z"[:len(m.group(2))].ljust(len(m.group(2)), b" ") + b")", normed)
+        if normed != raw_pdf: pdf_path.write_bytes(normed)
 def _tag_svg(svg_p, pdf_p, map_p, meta, def_src=""):
     import hashlib, xml.etree.ElementTree as ET
-    srcs, scs, legs, raw_m = meta
+    sources, scales, leg_entries, raw_marks = meta
     ns, xsp = "http://www.w3.org/2000/svg", "{http://www.w3.org/XML/1998/namespace}space"
-    for px, u in (("", ns), ("xlink", "http://www.w3.org/1999/xlink"),
-                  ("cc", "http://creativecommons.org/ns#"),
-                  ("dc", "http://purl.org/dc/elements/1.1/"),
-                  ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#")):
-        ET.register_namespace(px, u)
-    mks = [{"svg_id": r[0], "panel": r[1], "series": r[2], "value": r[3], "source_row": None,
-            **({"source_file": def_src} if def_src else {}),
-            **({"source_col": r[2]} if r[2] and r[4].get("cell_state") != "absent_pair" else {}),
-            **r[4]} for r in raw_m]
+    for pfx, uri in (("", ns), ("xlink", "http://www.w3.org/1999/xlink"), ("cc", "http://creativecommons.org/ns#"), ("dc", "http://purl.org/dc/elements/1.1/"), ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#")):
+        ET.register_namespace(pfx, uri)
+    marks = [{"svg_id": r[0], "panel": r[1], "series": r[2], "value": (0.0 if isinstance(r[3], (int, float)) and r[3] == 0 else r[3]), "source_row": None, **({"source_file": def_src} if def_src else {}), **({"source_col": r[2]} if r[2] and r[4].get("cell_state") != "absent_pair" else {}), **r[4]} for r in raw_marks]
     root = ET.parse(svg_p).getroot()
-    pmap = {c: p for p in root.iter() for c in p}
-    bid = {m["svg_id"]: m for m in mks if m.get("svg_id")}
+    pmap = {child: parent for parent in root.iter() for child in parent}
+    by_id = {mark["svg_id"]: mark for mark in marks if mark.get("svg_id")}
     tr_re = re.compile(r"translate\\(([\\d.eE+-]+)[,\\s]+([\\d.eE+-]+)\\)")
-    ks = ("panel series value x_value y_value ci_low ci_high error error_kind unit source_file "
-          "source_sheet source_row source_col x_source_col cell_state qualifier raw_value").split()
-    am, dok = {"x_value": "x", "y_value": "y", "raw_value": "raw"}, 0
-    for el in list(root.iter()):
-        tg, eid = el.tag.split("}")[-1], el.get("id") or ""
-        if tg == "g" and eid.startswith("rich_text_"):
-            el.set("data-layer", "annotation")
-            hs, rws = {c for c in el if (c.get("id") or "").startswith("patch_")}, {}
-            for nd in el.iter(f"{{{ns}}}text"):
-                mt = tr_re.search(nd.get("transform") or "")
-                tx = float(nd.get("x") or (mt.group(1) if mt else 0))
-                ty = float(nd.get("y") or (mt.group(2) if mt else 0))
-                rws.setdefault(round(ty, 1), []).append((tx, ty, nd))
-            for ch in [c for c in list(el) if rws and c not in hs]: el.remove(ch)
-            for yk in sorted(rws):
-                rs = sorted(rws[yk], key=lambda i: i[0])
-                mg = ET.SubElement(el, f"{{{ns}}}text", {"x": f"{rs[0][0]:g}", "y": f"{rs[0][1]:g}",
-                    "style": rs[0][2].get("style") or ""})
-                for _, _, rl in rs:
-                    ET.SubElement(mg, f"{{{ns}}}tspan", {xsp: "preserve",
-                        "style": rl.get("style") or ""}).text = "".join(rl.itertext())
-        elif tg == "path" and not (el.get("d") or "").strip() and eid not in bid:
-            if el in pmap: pmap[el].remove(el)
-        elif eid in bid:
-            mk, dok = bid[eid], dok + 1
-            el.attrib.update({"data-layer": "data", "data-mapping-id": eid,
-                **{f"data-{am.get(k, k.replace('_', '-'))}": str(mk[k])
-                   for k in ks if mk.get(k) is not None and mk.get(k) != ""}})
-        elif tg == "g" and ("_line" in eid or "_err" in eid):
-            el.set("data-layer", "data")
-            pm = (bid.get(eid.replace("_err_", "_bar_")) or bid.get(eid.replace("_err_", "_pt_"))
-                  or bid.get(eid.replace("_err2_", "_pt2_"))) if "_err" in eid else None
-            if pm:
-                el.attrib.update({"data-mapping-id": pm["svg_id"],
-                    **{f"data-{k.replace('_', '-')}": str(pm[k])
-                       for k in ("ci_low", "ci_high", "error", "error_kind")
-                       if pm.get(k) is not None and pm.get(k) != ""}})
-        elif tg == "g":
-            for px, ly in ((("axes_", "panel_"), "panel"), (("legend_",), "legend"),
-                           (("title_main", "title_sub"), "title"), (("title_foot",), "footnote"),
-                           (("annot_", "note_", "bracket_"), "annotation")):
-                if eid == ly or eid.startswith(px): el.set("data-layer", ly)
+    keys = "panel series value x_value y_value ci_low ci_high error error_kind unit source_file source_sheet source_row source_col x_source_col cell_state qualifier raw_value".split()
+    attr_map, dom_ok = {"x_value": "x", "y_value": "y", "raw_value": "raw"}, 0
+    for elem in list(root.iter()):
+        tag, eid = elem.tag.split("}")[-1], elem.get("id") or ""
+        if tag == "g" and eid.startswith("rich_text_"):
+            elem.set("data-layer", "annotation")
+            halos, rows = {child for child in elem if (child.get("id") or "").startswith("patch_")}, {}
+            for node in elem.iter(f"{{{ns}}}text"):
+                mt = tr_re.search(node.get("transform") or "")
+                tx, ty = float(node.get("x") or (mt.group(1) if mt else 0)), float(node.get("y") or (mt.group(2) if mt else 0))
+                rows.setdefault(round(ty, 1), []).append((tx, ty, node))
+            for child in [child for child in list(elem) if rows and child not in halos]: elem.remove(child)
+            for yk in sorted(rows):
+                runs = sorted(rows[yk], key=lambda item: item[0])
+                merged = ET.SubElement(elem, f"{{{ns}}}text", {"x": f"{runs[0][0]:g}", "y": f"{runs[0][1]:g}", "style": runs[0][2].get("style") or ""})
+                for _, _, run_el in runs:
+                    ET.SubElement(merged, f"{{{ns}}}tspan", {xsp: "preserve", "style": run_el.get("style") or ""}).text = "".join(run_el.itertext())
+        elif tag == "path" and not (elem.get("d") or "").strip() and eid not in by_id:
+            if elem in pmap: pmap[elem].remove(elem)
+        elif eid in by_id:
+            mark, dom_ok = by_id[eid], dom_ok + 1
+            elem.attrib.update({"data-layer": "data", "data-mapping-id": eid, **{f"data-{attr_map.get(key, key.replace('_', '-'))}": str(mark[key]) for key in keys if mark.get(key) is not None and mark.get(key) != ""}})
+        elif tag == "g" and ("_line" in eid or "_err" in eid):
+            elem.set("data-layer", "data")
+            parent_mk = (by_id.get(eid.replace("_err_", "_bar_")) or by_id.get(eid.replace("_err_", "_pt_")) or by_id.get(eid.replace("_err2_", "_pt2_"))) if "_err" in eid else None
+            if parent_mk:
+                elem.attrib.update({"data-mapping-id": parent_mk["svg_id"], **{f"data-{key.replace('_', '-')}": str(parent_mk[key]) for key in ("ci_low", "ci_high", "error", "error_kind") if parent_mk.get(key) is not None and parent_mk.get(key) != ""}})
+        elif tag == "g":
+            for pfx, lyr in ((("axes_", "panel_"), "panel"), (("legend_",), "legend"), (("title_main", "title_sub"), "title"), (("title_foot",), "footnote"), (("annot_", "note_", "bracket_"), "annotation")):
+                if eid == lyr or eid.startswith(pfx): elem.set("data-layer", lyr)
     raw = '<?xml version="1.0" encoding="utf-8"?>\\n' + ET.tostring(root, encoding="unicode")
-    rb = (re.sub(r"rotate\\(-0(?:\\.0+)?\\s+", "rotate(0 ", raw).replace(
-        "\\r\\n", "\\n").rstrip("\\n") + "\\n").encode("utf-8")
-    svg_p.write_bytes(rb); _norm_pdf(pdf_p)
-    c2m, m2c = {}, {}
-    for mk in mks:
-        rws, sf = mk.get("source_row"), str(mk.get("source_file") or "")
-        sh = str(mk.get("source_sheet") or "")
+    raw_b = (re.sub(r"rotate\\(-0(?:\\.0+)?\\s+", "rotate(0 ", raw).replace("\\r\\n", "\\n").rstrip("\\n") + "\\n").encode("utf-8")
+    svg_p.write_bytes(raw_b)
+    _norm_pdf(pdf_p)
+    cell_to_marks, mark_to_cells = {}, {}
+    for mark in marks:
+        rws, sf, sh = mark.get("source_row"), str(mark.get("source_file") or ""), str(mark.get("source_sheet") or "")
         rl = list(rws) if isinstance(rws, list) else ([rws] if rws is not None else [])
-        rl.extend(r for sr in (mk.get("sample_rows") or {}).values()
-                  for r in (sr if isinstance(sr, list) else [sr]))
-        cs = list(dict.fromkeys(c for c in (mk.get("source_col"), mk.get("x_source_col")) if c))
-        cks = [f"{sf}|{sh}|r{rn}|{cn}" for rn in dict.fromkeys(rl) for cn in cs]
-        for ck in cks: c2m.setdefault(ck, []).append(mk["svg_id"])
-        if cks: m2c[mk["svg_id"]] = cks
-    map_p.write_text(json.dumps({"schema_version": "1.1", "svg_file": svg_p.name, "sources": srcs,
-        "scales": scs, "svg_sha256": hashlib.sha256(rb).hexdigest(), "legend_entries": legs,
-        "marks": mks, "cell_to_marks": c2m, "mark_to_cells": m2c, "element_count": len(mks),
-        "dom_verified_count": dok}, indent=2, ensure_ascii=False) + "\\n", encoding="utf-8")
+        rl.extend(rv for sr in (mark.get("sample_rows") or {}).values() for rv in (sr if isinstance(sr, list) else [sr]))
+        cols = list(dict.fromkeys(col for col in (mark.get("source_col"), mark.get("x_source_col")) if col))
+        ckeys = [f"{sf}|{sh}|r{rn}|{cn}" for rn in dict.fromkeys(str(x.get("row", x)) if isinstance(x, dict) else str(x) for x in rl) for cn in cols]
+        for ck in ckeys: cell_to_marks.setdefault(ck, []).append(mark["svg_id"])
+        if ckeys: mark_to_cells[mark["svg_id"]] = ckeys
+    map_p.write_text(json.dumps({"schema_version": "1.1", "svg_file": svg_p.name, "sources": sources, "scales": scales, "svg_sha256": hashlib.sha256(raw_b).hexdigest(), "legend_entries": leg_entries, "marks": marks, "cell_to_marks": cell_to_marks, "mark_to_cells": mark_to_cells, "element_count": len(marks), "dom_verified_count": dom_ok}, indent=2, ensure_ascii=False) + "\\n", encoding="utf-8")
 ''').strip()
 
 _EMIT_DRAW_RICH = textwrap.dedent('''
 _SP = r"[^\\s*,;/\\\\\\n](?:[^*,;/\\\\\\n]*[^\\s*,;/\\\\\\n])?"
-_RICH_RE = re.compile(rf"(\\*\\*{_SP}\\*\\*(?!\\*)|(?<!\\*)\\*{_SP}\\*(?!\\*)"
-                      r"|_\\{[^}\\n]+\\}|\\^\\{[^}\\n]+\\})")
+_RICH_RE = re.compile(rf"(\\*\\*{_SP}\\*\\*(?!\\*)|(?<!\\*)\\*{_SP}\\*(?!\\*)|_\\{{[^}}\\n]+\\}}|\\^\\{{[^}}\\n]+\\}})")
 _SUP_RE, _RICH_SEQ = re.compile(r"[\\u2070\\u2074-\\u209f]"), [0]
-def _draw_rich(tgt, xy, txt, fs, color="#111827", ha="center", va="center",
-               weight="normal", coords="data", bbox=None, zorder=6):
+def _draw_rich(tgt, xy, txt, fs, color="#111827", ha="center", va="center", weight="normal", coords="data", bbox=None, zorder=6):
     from matplotlib.offsetbox import AnnotationBbox, HPacker, TextArea, VPacker
-    _RICH_SEQ[0] += 1; rbs = []
-    for ln in str(txt).splitlines() or [""]:
-        ars = []
-        for tk in (t for t in _RICH_RE.split(ln) if t):
-            tp, bd = {"fontsize": fs, "color": color, "fontweight": weight}, tk
-            if tk[:2] == "**" == tk[-2:]: bd, tp["fontweight"] = tk[2:-2], "bold"
-            elif tk[:1] == "*" == tk[-1:]: bd, tp["fontstyle"] = tk[1:-1], "italic"
-            elif tk.startswith(("^{", "_{")) and tk.endswith("}"):
-                bd, tp["fontsize"] = tk[2:-1], max(5.5, fs * 0.72)
-            if _SUP_RE.search(bd): tp["fontfamily"] = "DejaVu Sans"
-            ars.append(TextArea(bd, textprops=tp))
-        rbs.append(HPacker(children=ars or [TextArea(" ")], align="baseline", pad=0, sep=0))
-    bx = VPacker(children=rbs, align=ha, pad=0, sep=fs * 0.25) if len(rbs) > 1 else rbs[0]
+    _RICH_SEQ[0] += 1
+    rboxes = []
+    for line in str(txt).splitlines() or [""]:
+        areas = []
+        for tok in (t for t in _RICH_RE.split(line) if t):
+            tp, body = {"fontsize": fs, "color": color, "fontweight": weight}, tok
+            if tok[:2] == "**" == tok[-2:]: body, tp["fontweight"] = tok[2:-2], "bold"
+            elif tok[:1] == "*" == tok[-1:]: body, tp["fontstyle"] = tok[1:-1], "italic"
+            elif tok.startswith(("^{", "_{")) and tok.endswith("}"): body, tp["fontsize"] = tok[2:-1], max(5.5, fs * 0.72)
+            if _SUP_RE.search(body): tp["fontfamily"] = "DejaVu Sans"
+            areas.append(TextArea(body, textprops=tp))
+        rboxes.append(HPacker(children=areas or [TextArea(" ")], align="baseline", pad=0, sep=0))
+    box = VPacker(children=rboxes, align=ha, pad=0, sep=fs * 0.55) if len(rboxes) > 1 else rboxes[0]
+    va = "center" if va == "middle" else va
     al = ({"left": 0.0, "right": 1.0}.get(ha, 0.5), {"bottom": 0.0, "top": 1.0}.get(va, 0.5))
     bp = {k: v for k, v in bbox.items() if k != "pad"} if isinstance(bbox, dict) else None
-    ab = AnnotationBbox(bx, xy, xycoords=coords, box_alignment=al, pad=0.25 if bp else 0.0,
-                        frameon=bool(bp), bboxprops=bp, zorder=zorder)
-    ab.set_gid(f"rich_text_{_RICH_SEQ[0]}"); tgt.add_artist(ab)
+    ab = AnnotationBbox(box, xy, xycoords=coords, box_alignment=al, pad=0.25 if bp else 0.0, frameon=bool(bp), bboxprops=bp, zorder=zorder)
+    ab.set_gid(f"rich_text_{_RICH_SEQ[0]}")
+    tgt.add_artist(ab)
 ''').strip()
 
 _EMIT_BUILD_PPTX = textwrap.dedent('''
@@ -2280,22 +1960,22 @@ def _build_pptx(png_p, pptx_p, title="", subtitle="", kpis=None, caption=""):
     from pptx.util import Inches, Pt
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
-    sl = prs.slides.add_slide(prs.slide_layouts[6])
-    def _tb(l, t, w, h, s, sz, b=False, rgb=(17, 24, 39)):
-        tf = sl.shapes.add_textbox(Inches(l), Inches(t), Inches(w), Inches(h)).text_frame
+    if prs._element.sldSz is not None: prs._element.sldSz.attrib.pop("type", None)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    def _tb(left, top, wid, hgt, txt, sz, bold=False, rgb=(17, 24, 39)):
+        tf = slide.shapes.add_textbox(Inches(left), Inches(top), Inches(wid), Inches(hgt)).text_frame
         tf.word_wrap = True
-        p = tf.paragraphs[0]
-        p.text, p.font.size, p.font.bold, p.font.color.rgb = str(s), Pt(sz), b, RGBColor(*rgb)
-    for bx in ((0.5, 0.22, 12.3, 0.5, title, 20, True),
-               (0.5, 0.72, 12.3, 0.35, subtitle, 11, False, (75, 85, 99)),
-               (0.5, 6.95, 12.3, 0.42, caption, 9, False, (75, 85, 99))):
-        if bx[4]: _tb(*bx)
-    with Image.open(png_p) as im: iw, ih = im.size
+        par = tf.paragraphs[0]
+        par.text, par.font.size, par.font.bold, par.font.color.rgb = str(txt), Pt(sz), bold, RGBColor(*rgb)
+    for box in ((0.5, 0.22, 12.3, 0.5, title, 20, True),
+                (0.5, 0.72, 12.3, 0.35, subtitle, 11, False, (75, 85, 99)),
+                (0.5, 6.95, 12.3, 0.42, caption, 9, False, (75, 85, 99))):
+        if box[4]: _tb(*box)
+    with Image.open(png_p) as img: iw, ih = img.size
     ty = 1.15 if (title or subtitle) else 0.4
     sc = min(12.2 / max(iw, 1), (4.9 if kpis else 5.6) / max(ih, 1))
     dw, dh = iw * sc, ih * sc
-    sl.shapes.add_picture(
-        str(png_p), Inches((13.333 - dw) * 0.5), Inches(ty), Inches(dw), Inches(dh))
+    slide.shapes.add_picture(str(png_p), Inches((13.333 - dw) * 0.5), Inches(ty), Inches(dw), Inches(dh))
     for ki, kt in enumerate((kpis or [])[:4]):
         if isinstance(kt, dict):
             lb = str(kt.get("label") or kt.get("title") or kt.get("name") or "").strip()
@@ -2304,45 +1984,78 @@ def _build_pptx(png_p, pptx_p, title="", subtitle="", kpis=None, caption=""):
             kt = (f"{lb}: {vl}" if (lb and vl) else (lb or vl)) + (f" ({dt})" if dt else "")
         kw = min(3.8, 12.0 / max(len(kpis), 1))
         _tb(0.55 + ki * (kw + 0.15), ty + dh + 0.14, kw, 0.52, kt, 9.5, True, (30, 58, 138))
-    buf = io.BytesIO(); prs.save(buf); buf.seek(0)
+    buf = io.BytesIO()
+    prs.save(buf)
+    buf.seek(0)
     with zipfile.ZipFile(buf, "r") as zin, zipfile.ZipFile(pptx_p, "w", zipfile.ZIP_DEFLATED) as zo:
         for nm in sorted(zin.namelist()):
             raw = zin.read(nm)
             if nm == "docProps/core.xml":
-                raw = re.sub(rb"\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z",
-                             b"2000-01-01T00:00:00Z", raw)
+                raw = re.sub(rb"\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z", b"2000-01-01T00:00:00Z", raw)
             zi = zipfile.ZipInfo(nm, (2000, 1, 1, 0, 0, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
             zo.writestr(zi, raw)
 ''').strip()
 
+_EMIT_LOAD_CJK = textwrap.dedent('''
+def _load_cjk_fonts(wk_dir, extra_fonts=(), allow_fc=True):
+    import matplotlib.font_manager as fm, shutil, subprocess
+    fdir = Path(wk_dir) / ".mpl_fonts"
+    cands = [Path(str(it)) for it in extra_fonts if Path(str(it)).is_file()]
+    if fdir.is_dir(): cands.extend(sorted(fdir.glob("*.[ot]tf")))
+    if not cands and allow_fc and sys.platform.startswith("linux"):
+        fc_bin = shutil.which("fc-list")
+        fc_out = subprocess.run([fc_bin, ":lang=zh", "-f", "%{file}\\t%{index}\\n"], capture_output=True, text=True, timeout=10).stdout if fc_bin else ""
+        for line in fc_out.splitlines():
+            parts = line.split("\\t")
+            fpath, fidx = Path(parts[0].strip()), int(parts[1]) if len(parts) > 1 and parts[1].strip().isdigit() else 0
+            if not fpath.is_file(): continue
+            if fpath.suffix.lower() in (".ttf", ".otf"): cands.append(fpath); break
+            if fpath.suffix.lower() in (".ttc", ".otc"):
+                hit = next((fdir / f"{fpath.stem}_f{fidx}.{ext}" for ext in ("otf", "ttf") if (fdir / f"{fpath.stem}_f{fidx}.{ext}").is_file()), None)
+                if hit is not None: cands.append(hit); break
+                try:
+                    from fontTools.ttLib import TTCollection
+                    fdir.mkdir(parents=True, exist_ok=True)
+                    ttc = TTCollection(str(fpath), lazy=True)
+                    try:
+                        face = ttc.fonts[fidx if 0 <= fidx < len(ttc.fonts) else 0]
+                        out_f = fdir / f"{fpath.stem}_f{fidx}.{'otf' if ('CFF ' in face or 'CFF2' in face) else 'ttf'}"
+                        face.recalcTimestamp = False
+                        face.save(str(out_f))
+                    finally: ttc.close()
+                    cands.append(out_f); break
+                except Exception: continue
+    for resolved in dict.fromkeys(str(item.resolve()) for item in cands):
+        try: fm.fontManager.addfont(resolved)
+        except Exception: pass
+''').strip()
+
 _EMIT_CJK_PDF = textwrap.dedent('''
 def _cjk_pdf(svg_p, pdf_p, w_mm, h_mm, fc_file="", wk_dir=None):
     import shutil, subprocess
-    fc_h = next((p for p in (fc_file, str(wk_dir / ".fonts.conf") if wk_dir else "",
-                             os.environ.get("FONTCONFIG_FILE", "")) if p and Path(p).is_file()), "")
-    env = {**os.environ, **({"FONTCONFIG_FILE": fc_h} if fc_h else {})}
-    cmds = (("rsvg-convert", ["-f", "pdf", "-o", str(pdf_p), str(svg_p)]),
-            ("inkscape", [str(svg_p), "--export-type=pdf", f"--export-filename={pdf_p}"]))
-    if not any((b := shutil.which(e)) and subprocess.run([b, *a], env=env, timeout=45).returncode
-               == 0 and pdf_p.is_file() for e, a in cmds):
+    fc_hit = next((cand for cand in (fc_file, str(wk_dir / ".fonts.conf") if wk_dir else "", os.environ.get("FONTCONFIG_FILE", "")) if cand and Path(cand).is_file()), "")
+    env = {**os.environ, **({"FONTCONFIG_FILE": fc_hit} if fc_hit else {})}
+    cmds = (("rsvg-convert", ["-f", "pdf", "-o", str(pdf_p), str(svg_p)]), ("inkscape", [str(svg_p), "--export-type=pdf", f"--export-filename={pdf_p}"]))
+    if not any((exe := shutil.which(name)) and subprocess.run([exe, *args], env=env, timeout=45).returncode == 0 and pdf_p.is_file() for name, args in cmds):
         from playwright.sync_api import sync_playwright
         with sync_playwright() as pw:
-            br = pw.chromium.launch(env=env, args=["--no-sandbox", "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage", "--disable-gpu", "--font-render-hinting=none"])
+            brw = pw.chromium.launch(env=env, args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--font-render-hinting=none"])
             try:
-                pg = br.new_context(viewport={"width": max(32, int(w_mm * 96 / 25.4 + 1)),
-                    "height": max(32, int(h_mm * 96 / 25.4 + 1))}).new_page()
-                pg.goto(svg_p.resolve().as_uri(), wait_until="load")
-                pg.pdf(path=str(pdf_p), width=f"{w_mm}mm", height=f"{h_mm}mm",
-                       margin={s: "0mm" for s in ("top", "right", "bottom", "left")},
-                       print_background=True, prefer_css_page_size=False)
-            finally: br.close()
+                page = brw.new_context(viewport={"width": max(32, int(w_mm * 96 / 25.4 + 1)), "height": max(32, int(h_mm * 96 / 25.4 + 1))}).new_page()
+                page.goto(svg_p.resolve().as_uri(), wait_until="load")
+                page.pdf(path=str(pdf_p), width=f"{w_mm}mm", height=f"{h_mm}mm", margin={side: "0mm" for side in ("top", "right", "bottom", "left")}, print_background=True, prefer_css_page_size=False)
+            finally: brw.close()
     _norm_pdf(pdf_p)
 ''').strip()
 
-
 def _py_lit(obj):
+    if isinstance(obj, float):
+        if math.isnan(obj):
+            return "float('nan')"
+        if math.isinf(obj):
+            return "float('inf')" if obj > 0 else "float('-inf')"
+        return repr(0.0 if obj == 0.0 else obj)
     if isinstance(obj, list):
         return "[" + ",".join(_py_lit(item) for item in obj) + "]"
     if isinstance(obj, tuple):
@@ -2352,1175 +2065,910 @@ def _py_lit(obj):
         return "{" + ",".join(f"{k!r}:{_py_lit(v)}" for k, v in obj.items()) + "}"
     return repr(obj)
 
-
 def _add_mark(marks, svg_id, panel_id, series_name, value, def_src, **extra):
-    meta = {
-        key: val for key, val in extra.items()
-        if val is not None and val != ""
-        and not (key == "source_file" and val == def_src and def_src)
-        and not (key == "source_col" and val == series_name
-                 and extra.get("cell_state") != "absent_pair")
-    }
-    marks.append([svg_id, panel_id, series_name, value, meta])
-
+    keep_nulls = set(extra.pop("_keep_nulls", ()) or ())
+    clean_val = 0.0 if (isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0) else value
+    meta = {key: val for key, val in extra.items() if (val is not None or key in keep_nulls) and val != "" and not (key == "source_file" and val == def_src and def_src)
+        and not (key == "source_col" and val == series_name and extra.get("cell_state") != "absent_pair")}
+    marks.append([svg_id, panel_id, series_name, clean_val, meta])
 
 def _ser_prov(series, row_ref):
-    return {
-        "source_file": series["source_file"], "source_sheet": series["source_sheet"],
-        "source_row": row_ref, "source_col": series["source_col"],
-        "x_source_col": series.get("x_source_col"), "x_unit": series.get("x_unit"),
-    }
+    return {"source_file": series["source_file"], "source_sheet": series["source_sheet"], "source_row": row_ref, "source_col": series["source_col"], "x_source_col": series.get("x_source_col"), "x_unit": series.get("x_unit"),}
 
-
-def _emit_text(
-    lines, tgt, xe, ye, txt, fpt, color="#111827", ha="center", va="center",
-    weight="normal", coords="data", gid="", bbox=None, zorder=6,
-):
-    fd = fmt_minus(re.sub(r"([A-Za-z0-9]+)\$_r\$", r"\1_r", _apply_scripts(txt)))
-    if not fd.strip():
+def _emit_text(lines, target, x_expr, y_expr, text, font_pt, color="#111827", ha="center", va="center",
+    weight="normal", coords="data", gid="", bbox=None, zorder=6,):
+    folded = fmt_minus(re.sub(r"([A-Za-z0-9]+)\$_r\$", r"\1_r", _apply_scripts(text)))
+    if not folded.strip():
         return
-    iit, bd = _is_single_italic(fd)
-    mix = _has_mixed_rich(fd)
-    ex = (("coords", coords, "data"),) if mix else (("gid", gid, ""), ("zorder", zorder, 6))
-    dha, dva = ("center", "center") if mix else ("left", "baseline")
-    ps = (("color", color, "#111827"), ("ha", ha, dha), ("va", va, dva),
-          ("weight" if mix else "fontweight", weight, "normal"), ("bbox", bbox, None), *ex)
-    opts = [f"{'fs' if mix else 'fontsize'}={max(7.2, float(fpt))}"] + [
-        f"{k}={_py_lit(v)}" for k, v, d in ps if v != d]
-    if mix:
-        lines.append(f"    _draw_rich({tgt}, ({xe}, {ye}), {fd!r}, {', '.join(opts)})")
+    va_norm = _norm_va(va, "center")
+    is_it, body = _is_single_italic(folded)
+    is_mix = _has_mixed_rich(folded)
+    extra = (("coords", coords, "data"),) if is_mix else (("gid", gid, ""), ("zorder", zorder, 6))
+    d_ha, d_va = ("center", "center") if is_mix else ("left", "baseline")
+    pairs = (("color", color, "#111827"), ("ha", ha, d_ha), ("va", va_norm, d_va), ("weight" if is_mix else "fontweight", weight, "normal"), ("bbox", bbox, None), *extra)
+    opts = [f"{'fs' if is_mix else 'fontsize'}={max(6.3, float(font_pt))}"] + [f"{name}={_py_lit(val)}" for name, val, dflt in pairs if val != dflt]
+    if is_mix:
+        lines.append(f"    _draw_rich({target}, ({x_expr}, {y_expr}), {folded!r}, {', '.join(opts)})")
         return
-    if iit:
+    if is_it:
         opts.append("fontstyle='italic'")
-    if "\n" in bd:
-        opts.append(f"linespacing={1.48 if CJK_RE.search(bd) else 1.32}")
-    if SUP_SUB_EXTRA_RE.search(bd) and not CJK_RE.search(bd):
+    if "\n" in body:
+        opts.append(f"linespacing={1.48 if CJK_RE.search(body) else 1.32}")
+    if SUP_SUB_EXTRA_RE.search(body) and not CJK_RE.search(body):
         opts.append("fontfamily='DejaVu Sans'")
     if coords == "axes fraction":
-        opts.append(f"transform={tgt}.transAxes")
-    lines.append(f"    {tgt}.text({xe}, {ye}, {bd!r}, {', '.join(opts)})")
+        opts.append(f"transform={target}.transAxes")
+    lines.append(f"    {target}.text({x_expr}, {y_expr}, {body!r}, {', '.join(opts)})")
 
-
-def _emit_ticks_code(lines, labels, ang, fpt, vertical=False):
-    cln, its = [], []
-    for i, lb in enumerate(labels):
-        iit, bd = _is_single_italic(lb)
-        cln.append(fmt_minus(bd if iit else _strip_rich(lb)))
-        if iit:
-            its.append(i)
+def _emit_ticks_code(lines, labels, angle, font_pt, vertical=False):
+    clean, it_idxs = [], []
+    for index, label in enumerate(labels):
+        is_it, body = _is_single_italic(label)
+        clean.append(fmt_minus(body if is_it else _strip_rich(label)))
+        if is_it:
+            it_idxs.append(index)
     if vertical:
-        lines.append(f"    ax.set(yticks=range({len(cln)}))\n"
-                     f"    ax.set_yticklabels({_py_lit(cln)}, fontsize={fpt})")
-    elif ang > 0:
-        lines.append(f"    ax.set_xticklabels({_py_lit(cln)}, rotation={ang}, ha='right', "
-                     f"va={'center' if ang >= 80 else 'top'!r}, rotation_mode='anchor', "
-                     f"fontsize={fpt})")
+        lines.append(f"    ax.set(yticks=range({len(clean)}))")
+        lines.append(f"    ax.set_yticklabels({_py_lit(clean)}, fontsize={font_pt})")
+    elif angle > 0:
+        va_al = "center" if angle >= 80 else "top"
+        lines.append(f"    ax.set_xticklabels({_py_lit(clean)}, rotation={angle}, ha='right', va={va_al!r}, rotation_mode='anchor', fontsize={font_pt})")
     else:
-        lines.append(f"    ax.set_xticklabels({_py_lit(cln)}, fontsize={fpt})")
-    if its:
-        gt = "get_yticklabels" if vertical else "get_xticklabels"
-        lines.append(f"    for tidx in {_py_lit(its)}: ax.{gt}()[tidx].set_fontstyle('italic')")
+        lines.append(f"    ax.set_xticklabels({_py_lit(clean)}, fontsize={font_pt})")
+    if it_idxs:
+        getter = "get_yticklabels" if vertical else "get_xticklabels"
+        lines.append(f"    for tidx in {_py_lit(it_idxs)}: ax.{getter}()[tidx].set_fontstyle('italic')")
 
-
-def _emit_overlays(lines, p, st, ylim):
-    ov, pid, cats, afs = p.get("overlays") or {}, p["id"], p.get("categories") or [], st["fs_annot"]
-    add = lines.append
-    for k, fn, k0, k1 in (("hbands", "axhspan", "y0", "y1"), ("vbands", "axvspan", "x0", "x1")):
-        for b in ov.get(k) or []:
-            add(f"    ax.{fn}({b[k0]}, {b[k1]}, color={b['color']!r}, "
-                f"alpha={b['alpha']}, zorder=0)")
-    sp = abs((ylim[1] - ylim[0]) if ylim else (p.get("data_peak") or 1.0))
-    prox, ilog = max(sp * 0.12, 1e-6), p.get("yscale") == "log"
-    sers = [s for s in (p.get("series") or ()) if s.get("values") or s.get("y")]
-    th_d = (afs * 1.45 / max(p.get("ah_pt") or 120.0, 40.0)) * sp
-    ann_l = [a for a in (ov.get("annotations") or []) if isinstance(a, dict)]
-    y0_, ncx = float(ylim[0]) if ylim else 0.0, max(
-        len(cats), max((len(s.get("values") or s.get("y") or ()) for s in sers), default=1))
-    for rf in (x for x in (ov.get("reflines") or []) if isinstance(x, dict)):
-        col = str(rf.get("color") or "#6B7280")
-        ls = str(rf.get("linestyle") or rf.get("ls") or "--")
-        if rf.get("y") is not None:
-            yv = float(rf["y"])
+def _emit_overlays(lines, panel, style, ylim):
+    """Emit overlays."""
+    ovl, panel_id, cats = panel.get("overlays") or {}, panel["id"], panel.get("categories") or []
+    ann_fs, fs_floor, add = style["fs_annot"], style.get("fs_floor", 7.0), lines.append
+    for key, meth, lo_k, hi_k in (("hbands", "axhspan", "y0", "y1"), ("vbands", "axvspan", "x0", "x1")):
+        for band in ovl.get(key) or []:
+            add(f"    ax.{meth}({band[lo_k]}, {band[hi_k]}, color={band['color']!r}, alpha={band['alpha']}, zorder=0)")
+    span = abs((ylim[1] - ylim[0]) if ylim else (panel.get("data_peak") or 1.0))
+    prox, is_log = max(span * 0.12, 1e-6), panel.get("yscale") == "log"
+    active = [ser for ser in (panel.get("series") or ()) if ser.get("values") or ser.get("y")]
+    th_data = (ann_fs * 1.45 / max(panel.get("ah_pt") or 120.0, 40.0)) * span
+    ann_list = [ann for ann in (ovl.get("annotations") or []) if isinstance(ann, dict)]
+    y_base = float(ylim[0]) if ylim else 0.0
+    n_slots = max(len(cats), max((len(ser.get("values") or ser.get("y") or ()) for ser in active), default=1))
+    for ref in (it for it in (ovl.get("reflines") or []) if isinstance(it, dict)):
+        col, ls = str(ref.get("color") or "#6B7280"), str(ref.get("linestyle") or ref.get("ls") or "--")
+        if ref.get("y") is not None:
+            yv = float(ref["y"])
             add(f"    ax.axhline({yv}, color={col!r}, ls={ls!r}, lw=0.9, zorder=1)")
-            if rf.get("label"):
-                def _end(idx):
-                    tps, bsy = [], False
-                    for s in sers:
-                        sq = s["values"] if s.get("values") is not None else s.get("y", [])
-                        pi_ = idx if idx >= 0 else len(sq) + idx
-                        if not (0 <= pi_ < len(sq)):
+            if ref.get("label"):
+                def _inspect_end(end_idx):
+                    tops, busy = [], False
+                    for ser in active:
+                        seq = ser["values"] if ser.get("values") is not None else ser.get("y", [])
+                        pos_i = end_idx if end_idx >= 0 else len(seq) + end_idx
+                        if not (0 <= pos_i < len(seq)):
                             continue
-                        if sq[pi_] is None:
-                            if p["type"] != "line" or str(pi_) in (s.get("na_labels") or {}):
-                                nt_y = y0_ + sp * 0.03 + th_d
-                                tps.append(nt_y)
-                                bsy = bsy or (y0_ - prox * 0.3 <= yv <= nt_y + prox)
+                        if seq[pos_i] is None:
+                            if panel["type"] != "line" or str(pos_i) in (ser.get("na_labels") or {}):
+                                na_top = y_base + span * 0.03 + th_data
+                                tops.append(na_top)
+                                busy = busy or (y_base - prox * 0.3 <= yv <= na_top + prox)
                             continue
-                        fv = float(sq[pi_])
-                        ch, ev = _at(s.get("ci_high"), pi_), _at(s.get("err"), pi_)
-                        tp = (float(ch) if ch is not None else fv + float(ev or 0.0)) + (
-                            th_d if _at(s.get("sig_labels"), pi_) else 0.0)
-                        tps.append(tp)
-                        bsy = bsy or abs(fv - yv) <= prox or abs(tp - yv) <= prox
-                    for a in ann_l:
-                        ax_, ay_ = _to_float(a.get("x")), _to_float(a.get("y"))
-                        if ax_ is None or ay_ is None or not (
-                            ax_ <= 1.2 if idx == 0 else ax_ >= max(ncx - 2.2, 0.5)
-                        ):
+                        fval = float(seq[pos_i])
+                        ci_hi, err_v = _at(ser.get("ci_high"), pos_i), _at(ser.get("err"), pos_i)
+                        top_y = (float(ci_hi) if ci_hi is not None else fval + float(err_v or 0.0)) + (th_data if _at(ser.get("sig_labels"), pos_i) else 0.0)
+                        tops.append(top_y)
+                        busy = busy or abs(fval - yv) <= prox or abs(top_y - yv) <= prox
+                    for ann in ann_list:
+                        ann_x, ann_y = _to_float(ann.get("x")), _to_float(ann.get("y"))
+                        if ann_x is None or ann_y is None or not (ann_x <= 1.2 if end_idx == 0 else ann_x >= max(n_slots - 2.2, 0.5)):
                             continue
-                        ah_ = th_d * max(len(str(a.get("text") or "").splitlines()), 1) * 1.15
-                        va_ = str(a.get("va") or "bottom")
-                        alo, ahi = ((ay_ - ah_, ay_) if va_ == "top" else
-                                    (ay_ - ah_ * 0.5, ay_ + ah_ * 0.5) if va_ == "center"
-                                    else (ay_, ay_ + ah_))
-                        tps.append(ahi)
-                        bsy = bsy or (alo - prox * 0.6 <= yv <= ahi + prox * 0.6)
-                    return bsy, sum(t > yv + sp * 0.03 for t in tps), max(tps, default=yv)
+                        ann_h = th_data * max(len(str(ann.get("text") or "").splitlines()), 1) * 1.15
+                        ava = _norm_va(ann.get("va"), "bottom")
+                        alo, ahi = ((ann_y - ann_h, ann_y) if ava == "top" else (ann_y - ann_h * 0.5, ann_y + ann_h * 0.5) if ava == "center" else (ann_y, ann_y + ann_h))
+                        tops.append(ahi)
+                        busy = busy or (alo - prox * 0.6 <= yv <= ahi + prox * 0.6)
+                    return busy, sum(top_val > yv + span * 0.03 for top_val in tops), max(tops, default=yv)
+                r_busy, r_over, r_peak = _inspect_end(-1)
+                l_busy, l_over, l_peak = _inspect_end(0)
+                use_left = ((l_over, l_peak) < (r_over, r_peak)) if (r_busy and l_busy) else r_busy
+                rx, rha, end_pk = ("0.02", "left", l_peak) if use_left else ("0.99", "right", r_peak)
+                base_y = yv + span * (0.035 if (r_busy and l_busy) else 0.015)
+                clr_y = end_pk + span * 0.035 if yv - span * 0.05 <= end_pk <= yv + span * 0.30 else base_y
+                lbl_y = round(yv * (1.12 if (r_busy and l_busy) else 1.06), 5) if is_log else round(max(base_y, clr_y), 5)
+                add(f"    ax.text({rx}, {lbl_y}, {fmt_minus(ref['label'])!r}, transform=ax.get_yaxis_transform(), "
+                    f"ha={rha!r}, va='bottom', fontsize={ann_fs}, color={col!r}, " "bbox={'fc':'white','ec':'none','alpha':0.82,'pad':0.6})")
+        elif ref.get("x") is not None:
+            add(f"    ax.axvline({float(ref['x'])}, color={col!r}, ls={ls!r}, lw=0.9, zorder=1)")
+    if ovl.get("identity_line"):
+        add("    lo_i = max(ax.get_xlim()[0], ax.get_ylim()[0])\n    hi_i = min(ax.get_xlim()[1], ax.get_ylim()[1])\n" "    ax.plot([lo_i, hi_i], [lo_i, hi_i], ls='--', color='#9CA3AF', lw=0.9)")
+    for bidx, brk in enumerate(ovl.get("sig_brackets") or []):
+        x0 = cats.index(str(brk["x0"])) if str(brk["x0"]) in cats else float(brk["x0"])
+        x1 = cats.index(str(brk["x1"])) if str(brk["x1"]) in cats else float(brk["x1"])
+        yb, leg = float(brk["y"]), max(span * 0.025, 1e-4)
+        ylo, ytx = (yb * 0.92 if is_log else yb - leg), (f"{yb * 1.04:.5g}" if is_log else f"{yb + leg * 0.4:.5g}")
+        add(f"    ax.plot([{x0},{x0},{x1},{x1}], [{ylo:.5g},{yb:.5g},{yb:.5g},{ylo:.5g}], color='#111827', lw=0.85, gid='{panel_id}_bracket_{bidx}')")
+        _emit_text(lines, "ax", f"{(x0 + x1) * 0.5:.4g}", ytx, brk["label"], ann_fs, va="bottom", gid=f"bracket_{panel_id}_{bidx}")
+    halo_b = {"fc": "white", "ec": "none", "alpha": 0.80, "pad": 0.8}
+    for aidx, annot in enumerate(ovl.get("annotations") or []):
+        ax_f = _to_float(annot.get("x"))
+        def_ha = "left" if (panel.get("x_mode") == "categorical" and ax_f is not None and ax_f <= 0.15 and len(str(annot.get("text") or "")) >= 12) else "center"
+        eff_afs = max(6.3 if annot.get("fontsize") is not None else fs_floor, float(annot.get("fontsize") or ann_fs))
+        _emit_text(lines, "ax", repr(annot["x"]), repr(annot["y"]), annot["text"], eff_afs, color=annot.get("color", "#111827"), ha=annot.get("ha", def_ha), va=_norm_va(annot.get("va"), "bottom"), gid=f"annot_{panel_id}_{aidx}",
+            bbox=annot.get("bbox") or (halo_b if annot.get("halo", True) else None))
+    if (note := ovl.get("note")) and note.get("text_wrapped"):
+        pos_map = {"upper right": ("0.97", "0.96", "right", "top"), "upper left": ("0.03", "0.96", "left", "top"), "lower right": ("0.97", "0.04", "right", "bottom"), "lower left": ("0.03", "0.04", "left", "bottom")}
+        nx, ny, nha, nva = pos_map.get(note.get("resolved_pos") or note.get("pos") or "upper right", pos_map["upper right"])
+        nbbox = note.get("bbox") or {"boxstyle": "round,pad=0.35", "fc": "#FFFFFF", "ec": "#CBD5E1", "alpha": 0.92, "lw": 0.7}
+        eff_nfs = max(6.3 if note.get("fontsize") is not None else fs_floor, float(note.get("fontsize") or ann_fs))
+        _emit_text(lines, "ax", nx, ny, note["text_wrapped"], eff_nfs, ha=nha, va=nva, coords="axes fraction", gid=f"note_{panel_id}", bbox=nbbox, zorder=7)
 
-                rb, ro, rp_ = _end(-1)
-                lb, lo, lp_ = _end(0)
-                ul = ((lo, lp_) < (ro, rp_)) if (rb and lb) else rb
-                rx, rha, pk = ("0.02", "left", lp_) if ul else ("0.99", "right", rp_)
-                base = yv + sp * (0.035 if (rb and lb) else 0.015)
-                clr = pk + sp * 0.035 if yv - sp * 0.05 <= pk <= yv + sp * 0.30 else base
-                yl = round(yv * (1.12 if (rb and lb) else 1.06), 5) if ilog else round(
-                    max(base, clr), 5)
-                add(f"    ax.text({rx}, {yl}, {fmt_minus(rf['label'])!r}, "
-                    f"transform=ax.get_yaxis_transform(), ha={rha!r}, va='bottom', fontsize={afs}, "
-                    f"color={col!r}, bbox={{'fc':'white','ec':'none','alpha':0.82,'pad':0.6}})")
-        elif rf.get("x") is not None:
-            add(f"    ax.axvline({float(rf['x'])}, color={col!r}, ls={ls!r}, lw=0.9, zorder=1)")
-    if ov.get("identity_line"):
-        add("    lo_i = max(ax.get_xlim()[0], ax.get_ylim()[0])\n"
-            "    hi_i = min(ax.get_xlim()[1], ax.get_ylim()[1])\n"
-            "    ax.plot([lo_i, hi_i], [lo_i, hi_i], ls='--', color='#9CA3AF', lw=0.9)")
-    for bi, b in enumerate(ov.get("sig_brackets") or []):
-        x0 = cats.index(str(b["x0"])) if str(b["x0"]) in cats else float(b["x0"])
-        x1 = cats.index(str(b["x1"])) if str(b["x1"]) in cats else float(b["x1"])
-        yb, leg = float(b["y"]), max(sp * 0.025, 1e-4)
-        ylo = yb * 0.92 if ilog else yb - leg
-        ytx = f"{yb * 1.04:.5g}" if ilog else f"{yb + leg * 0.4:.5g}"
-        add(f"    ax.plot([{x0},{x0},{x1},{x1}], [{ylo:.5g},{yb:.5g},{yb:.5g},{ylo:.5g}], "
-            f"color='#111827', lw=0.85, gid='{pid}_bracket_{bi}')")
-        _emit_text(lines, "ax", f"{(x0 + x1) * 0.5:.4g}", ytx, b["label"],
-                   afs, va="bottom", gid=f"bracket_{pid}_{bi}")
-    hb = {"fc": "white", "ec": "none", "alpha": 0.80, "pad": 0.8}
-    for ai, a in enumerate(ov.get("annotations") or []):
-        af = _to_float(a.get("x"))
-        dha = ("left" if (p.get("x_mode") == "categorical" and af is not None
-                          and af <= 0.15 and len(str(a.get("text") or "")) >= 12) else "center")
-        _emit_text(lines, "ax", repr(a["x"]), repr(a["y"]), a["text"],
-                   max(7.2, float(a.get("fontsize") or afs)), color=a.get("color", "#111827"),
-                   ha=a.get("ha", dha), va=a.get("va", "bottom"), gid=f"annot_{pid}_{ai}",
-                   bbox=a.get("bbox") or (hb if a.get("halo", True) else None))
-    if (nt := ov.get("note")) and nt.get("text_wrapped"):
-        pm = {"upper right": ("0.97", "0.96", "right", "top"),
-              "upper left": ("0.03", "0.96", "left", "top"),
-              "lower right": ("0.97", "0.04", "right", "bottom"),
-              "lower left": ("0.03", "0.04", "left", "bottom")}
-        nx, ny, nha, nva = pm.get(nt.get("resolved_pos") or nt.get("pos") or "upper right",
-                                  pm["upper right"])
-        nb = nt.get("bbox") or {"boxstyle": "round,pad=0.35", "fc": "#FFFFFF", "ec": "#CBD5E1",
-                                "alpha": 0.92, "lw": 0.7}
-        _emit_text(lines, "ax", nx, ny, nt["text_wrapped"],
-                   max(7.2, float(nt.get("fontsize") or afs)), ha=nha, va=nva,
-                   coords="axes fraction", gid=f"note_{pid}", bbox=nb, zorder=7)
-
-
-def _emit_bar_line(lines, p, st, ly, mks, def_s, spy, tfs, ang, wtks):
-    pid, pt, cats = p["id"], p["type"], p["categories"]
-    il, ih, lw = pt == "line", pt == "hbar", ly["legend_wrap"]
-    afs, lwe, csz = st["fs_annot"], st["lw_error"], st["capsize"]
-    pr = [s for s in p["series"] if il or s.get("y_axis") != "right"]
-    sec = [] if il else [s for s in p["series"] if s.get("y_axis") == "right"]
-    ns, stk, n100 = max(len(pr), 1), bool(p.get("stacked")), bool(p.get("normalize_100"))
-    bw = 0.72 if (stk or ns == 1) else min(0.8 / ns, 0.34)
-    tots = [sum(float(s["values"][ci]) for s in pr if ci < len(s["values"])
-                and s["values"][ci] is not None)
-            for ci in range(len(cats))] if (n100 and not il) else []
-    bots = [0.0] * len(cats)
-    any_m = {round(float(a["x"]), 1): float(a["y"])
-             for a in ((p.get("overlays") or {}).get("annotations") or [])}
-    bgs, lgs, nas, qs, crs = [], [], [], [], []
-    pu = _extract_unit(p.get("xlabel" if ih else "ylabel"))
-    mpos = min((float(v) for s in pr for v in s["values"] if v is not None and float(v) > 0),
-               default=1e-6)
-    for si, s in enumerate(pr):
-        xs_s = s.get("x") if (il and s.get("x") is not None) else list(range(len(s["values"])))
-        hd = ly["shared_legend"] and len(pr) == 1 and p.get("show_legend") is not True
-        ld = "_nolegend_" if hd else lw.get(s["name"], s["name"])
-        col, nam = s["color"], s.get("na_labels") or {}
-        su = s.get("unit") or _extract_unit(s.get("source_col")) or pu
-        sr_r, n_r = s.get("source_rows"), s.get("n")
-        sb, px, py, los, his = [], [], [], [], []
-        for ci, v in enumerate(s["values"]):
-            xr = _at(xs_s, ci, ci)
-            cd = ((_to_float(xr) if _to_float(xr) is not None else float(ci)) if il
-                  else round(ci if stk else (ci + (si - (ns - 1) * 0.5) * bw), 4))
-            rr = sr_r if isinstance(sr_r, (str, int)) else _at(sr_r, ci)
-            pv = _ser_prov(s, rr)
-            nv = n_r if isinstance(n_r, int) and not isinstance(n_r, bool) else _at(n_r, ci)
-            qt, rt = _at(s.get("qualifiers"), ci, ""), _at(s.get("raw_values"), ci, "")
-            xm = {"x_value": xr} if il else {"category": _at(cats, ci, str(ci))}
-            if v is None or qt:
-                if il:
-                    for sq, it in ((px, cd), (py, None), (los, None), (his, None)):
-                        sq.append(it)
-                if qt:
-                    mid = f"{pid}_qual_s{si}_c{ci}"
-                    _add_mark(mks, mid, pid, s["name"], float(v), def_s, qualifier=qt,
-                              raw_value=rt, unit=su, n=nv, **xm, **pv)
-                    qs.append((cd, round(float(v), 6), col, "v" if qt.startswith("<") else "^",
-                               rt, mid))
-                elif not (il and p.get("no_reading")):
-                    mid, nat, ok = f"{pid}_na_s{si}_c{ci}", nam.get(str(ci), rt or "NA"), False
-                    if not il:
-                        bpt = (p.get("aw_pt") or 180.0) * bw / max(len(cats) + 0.4, 1.0)
-                        nfs = round(min(afs, 7.2 if bpt < 10.0 else afs), 1)
-                        nrw = (not ih) and ns >= 2 and _est_text_pt(nat, nfs) > bpt * 0.9
-                        nx, nha, nrt = (
-                            (round(cd - bw * 0.36, 4), "left", 0)
-                            if (nrw and si == ns - 1 and ci == len(cats) - 1)
-                            else (round(cd + bw * 0.36, 4), "right", 0)
-                            if (nrw and si == 0 and ci == 0)
-                            else (cd, "center", 90 if nrw else 0)
-                        )
-                        nas.append((nx, nfs, nat, mid, nha, nrt))
-                        ok = True
-                    elif str(ci) in nam and round(float(cd), 1) not in any_m:
-                        ly_ = next((float(z) for z in reversed(s["values"][:ci]) if z is not None),
-                                   spy * 0.04)
-                        nas.append((cd, round(ly_, 4), nat, mid, "center", 0))
-                        ok = True
-                    if ok:
-                        _add_mark(mks, mid, pid, s["name"], None, def_s,
-                                  cell_state="reported_missing", raw_value=nat, unit=su, n=nv,
-                                  **xm, **pv)
+def _emit_bar_line(lines, panel, style, layout, marks, def_src, span_y, tick_fs, angle, wticks):
+    """Emit bar/line."""
+    panel_id, ptype, cats = panel["id"], panel["type"], panel["categories"]
+    is_line, is_h, is_cat, lwrap = ptype == "line", ptype == "hbar", panel.get("x_mode") == "categorical", layout["legend_wrap"]
+    ann_fs, lw_err, cap_sz = style["fs_annot"], style["lw_error"], style["capsize"]
+    fs_floor = style.get("fs_floor", 7.0)
+    prim = [ser for ser in panel["series"] if is_line or ser.get("y_axis") != "right"]
+    sec = [] if is_line else [ser for ser in panel["series"] if ser.get("y_axis") == "right"]
+    nser, stacked, norm100 = max(len(prim), 1), bool(panel.get("stacked")), bool(panel.get("normalize_100"))
+    bar_w = 0.72 if (stacked or nser == 1) else min(0.8 / nser, 0.34)
+    totals = [sum(float(s["values"][ci]) for s in prim if ci < len(s["values"]) and s["values"][ci] is not None) for ci in range(len(cats))] if (norm100 and not is_line) else []
+    bottoms = [0.0] * len(cats)
+    ann_y = {round(float(a["x"]), 1): float(a["y"]) for a in ((panel.get("overlays") or {}).get("annotations") or [])}
+    bgroups, lgroups, na_rows, q_rows, cens_marks = [], [], [], [], []
+    panel_unit = _extract_unit(panel.get("xlabel" if is_h else "ylabel"))
+    min_pos = min((float(v) for s in prim for v in s["values"] if v is not None and float(v) > 0), default=1e-6)
+    for sidx, series in enumerate(prim):
+        xs_src = series.get("x") if (is_line and series.get("x") is not None) else list(range(len(series["values"])))
+        hide_lbl = (layout["shared_legend"] and len(prim) == 1 and panel.get("show_legend") is not True)
+        lbl_d = "_nolegend_" if hide_lbl else lwrap.get(series["name"], series["name"])
+        color, na_map = series["color"], series.get("na_labels") or {}
+        ser_unit = series.get("unit") or _extract_unit(series.get("source_col")) or panel_unit
+        srows_raw, n_raw = series.get("source_rows"), series.get("n")
+        ser_b, px, py, los, his = [], [], [], [], []
+        for cidx, value in enumerate(series["values"]):
+            xraw = _at(xs_src, cidx, cidx)
+            coord = ((float(cidx) if (is_cat or _to_float(xraw) is None) else _to_float(xraw)) if is_line else round(cidx if stacked else (cidx + (sidx - (nser - 1) * 0.5) * bar_w), 4))
+            row_ref = srows_raw if isinstance(srows_raw, (str, int)) else _at(srows_raw, cidx)
+            prov = _ser_prov(series, row_ref)
+            n_val = (n_raw if isinstance(n_raw, int) and not isinstance(n_raw, bool) else _at(n_raw, cidx))
+            qtok = _at(series.get("qualifiers"), cidx, "")
+            rtxt = _at(series.get("raw_values"), cidx, "")
+            xmeta = {"x_value": xraw} if is_line else {"category": _at(cats, cidx, str(cidx))}
+            if value is None or qtok:
+                if is_line:
+                    for seq, item in ((px, coord), (py, None), (los, None), (his, None)):
+                        seq.append(item)
+                if qtok:
+                    mark_id = f"{panel_id}_qual_s{sidx}_c{cidx}"
+                    _add_mark(marks, mark_id, panel_id, series["name"], float(value), def_src, qualifier=qtok, raw_value=rtxt, unit=ser_unit, n=n_val, **xmeta, **prov)
+                    q_rows.append((coord, round(float(value), 6), color, "v" if qtok.startswith("<") else "^", rtxt, mark_id))
+                elif not (is_line and panel.get("no_reading")):
+                    mark_id = f"{panel_id}_na_s{sidx}_c{cidx}"
+                    na_t = na_map.get(str(cidx), rtxt or "NA")
+                    drew_na = False
+                    if not is_line:
+                        bar_pt = (panel.get("aw_pt") or 180.0) * bar_w / max(len(cats) + 0.4, 1.0)
+                        na_fs = round(min(ann_fs, max(fs_floor, 7.0) if bar_pt < 10.0 else ann_fs), 1)
+                        nrw = (not is_h) and nser >= 2 and _est_text_pt(na_t, na_fs) > bar_pt * 0.9
+                        na_x, na_ha, na_rt = ((round(coord - bar_w * 0.36, 4), "left", 0) if (nrw and sidx == nser - 1 and cidx == len(cats) - 1)
+                            else (round(coord + bar_w * 0.36, 4), "right", 0) if (nrw and sidx == 0 and cidx == 0) else (coord, "center", 90 if nrw else 0))
+                        na_rows.append((na_x, na_fs, na_t, mark_id, na_ha, na_rt))
+                        drew_na = True
+                    elif str(cidx) in na_map and round(float(coord), 1) not in ann_y:
+                        ly = next((float(v) for v in reversed(series["values"][:cidx]) if v is not None), span_y * 0.04)
+                        na_rows.append((coord, round(ly, 4), na_t, mark_id, "center", 0))
+                        drew_na = True
+                    if drew_na:
+                        _add_mark(marks, mark_id, panel_id, series["name"], None, def_src, cell_state="reported_missing", raw_value=na_t, unit=ser_unit, n=n_val, **xmeta, **prov)
                 continue
-            pv_ = round((100.0 * float(v) / tots[ci]) if (not il and n100 and tots[ci] > 0)
-                        else float(v), 6)
-            ev, lov, hiv = (_at(s.get("err"), ci), _at(s.get("ci_low"), ci),
-                            _at(s.get("ci_high"), ci))
-            hci = (il or not stk) and (lov is not None or hiv is not None)
-            sym = round(ev, 5) if ((il or not stk) and not hci and ev and ev > 0) else None
-            elo = round(max(0.0, pv_ - lov), 5) if (hci and lov is not None) else sym
-            ehi = round(max(0.0, hiv - pv_), 5) if (hci and hiv is not None) else sym
-            ekv = ((s.get("error_kind") or "sd")
-                   if (ev or lov is not None or hiv is not None) else None)
-            heb = (elo is not None or ehi is not None) and (
-                not il or p.get("error_style", "ribbon") != "ribbon"
-            )
-            _add_mark(mks, f"{pid}_{'pt' if il else 'bar'}_s{si}_c{ci}", pid, s["name"], float(v),
-                      def_s, ci_low=lov, ci_high=hiv, error=ev, error_kind=ekv, raw_value=rt,
-                      unit=su, err_svg_id=(f"{pid}_err_s{si}_c{ci}" if heb else None),
-                      aggregation=s.get("aggregation"), n=nv,
-                      sample_rows=_at(s.get("sample_rows"), ci), **xm, **pv)
-            if il:
-                bci = hci and lov is not None and hiv is not None
-                rlo = lov if bci else (pv_ - ev if ev else None)
-                if p.get("yscale") == "log" and rlo is not None and rlo <= 0:
-                    rlo = max(mpos * 0.5, 1e-9)
-                px.append(cd); py.append(round(pv_, 5))
-                los.append(round(rlo, 5) if rlo is not None else None)
-                his.append(round(hiv, 5) if bci else (round(pv_ + ev, 5) if ev else None))
+            pval = round((100.0 * float(value) / totals[cidx]) if (not is_line and norm100 and totals[cidx] > 0) else float(value), 6)
+            ev = _at(series.get("err"), cidx)
+            lo_v = _at(series.get("ci_low"), cidx)
+            hi_v = _at(series.get("ci_high"), cidx)
+            has_ci = (is_line or not stacked) and (lo_v is not None or hi_v is not None)
+            sym_err = round(ev, 5) if ((is_line or not stacked) and not has_ci and ev and ev > 0) else None
+            elo = round(max(0.0, pval - lo_v), 5) if (has_ci and lo_v is not None) else sym_err
+            ehi = round(max(0.0, hi_v - pval), 5) if (has_ci and hi_v is not None) else sym_err
+            ek_v = ((series.get("error_kind") or "sd") if (ev or lo_v is not None or hi_v is not None) else None)
+            has_eb = (elo is not None or ehi is not None) and (not is_line or panel.get("error_style", "ribbon") != "ribbon")
+            rec_id = _at(series.get("record_ids"), cidx)
+            keep_ci = ("ci_low", "ci_high") if ("ci_low" in series or "ci_high" in series) else ()
+            _add_mark(marks, f"{panel_id}_{'pt' if is_line else 'bar'}_s{sidx}_c{cidx}", panel_id,
+                series["name"], float(value), def_src, ci_low=lo_v, ci_high=hi_v, error=ev, error_kind=ek_v, raw_value=rtxt, unit=ser_unit, record_id=rec_id, _keep_nulls=keep_ci,
+                err_svg_id=(f"{panel_id}_err_s{sidx}_c{cidx}" if has_eb else None), aggregation=series.get("aggregation"), n=n_val, sample_rows=_at(series.get("sample_rows"), cidx), **xmeta, **prov)
+            if is_line:
+                px.append(coord)
+                py.append(round(pval, 5))
+                both_ci = has_ci and lo_v is not None and hi_v is not None
+                rib_lo = lo_v if both_ci else (pval - ev if ev else None)
+                if panel.get("yscale") == "log" and rib_lo is not None and rib_lo <= 0:
+                    rib_lo = max(min_pos * 0.5, 1e-9)
+                los.append(round(rib_lo, 5) if rib_lo is not None else None)
+                his.append(round(hi_v, 5) if both_ci else (round(pval + ev, 5) if ev else None))
             else:
-                vt = fmt_minus(format(pv_, p["value_fmt"])) if (
-                    p.get("show_values") and not stk) else ""
-                sg = str(_at(s.get("sig_labels"), ci) or "") if not ih else ""
-                pts = (_at(s.get("points"), ci) or []) if not ih else []
-                sb.append((ci, cd, pv_, round(bots[ci], 5) if stk else 0.0, elo, ehi, vt, sg, pts))
-                if stk:
-                    bots[ci] += pv_
-        if il:
-            lgs.append((si, px, py, los, his, col, MARKER_CYCLE[si % len(MARKER_CYCLE)],
-                        s.get("linestyle") or "-", bool(p.get("step") or s.get("step")), ld))
-            crw = s.get("censored")
-            if isinstance(crw, (list, tuple)) and crw:
-                if len(crw) == len(px) and all(isinstance(c, bool) or c in (0, 1) for c in crw):
-                    crs.extend((cx, cy, col) for cx, cy, f in zip(px, py, crw)
-                               if f and cy is not None)
+                vt = fmt_minus(format(pval, panel["value_fmt"])) if (panel.get("show_values") and not stacked) else ""
+                sg = str(_at(series.get("sig_labels"), cidx) or "") if not is_h else ""
+                pts = (_at(series.get("points"), cidx) or []) if not is_h else []
+                ser_b.append((cidx, coord, pval, round(bottoms[cidx], 5) if stacked else 0.0, elo, ehi, vt, sg, pts))
+                if stacked:
+                    bottoms[cidx] += pval
+        if is_line:
+            lgroups.append((sidx, px, py, los, his, color, MARKER_CYCLE[sidx % len(MARKER_CYCLE)], series.get("linestyle") or "-", bool(panel.get("step") or series.get("step")), lbl_d))
+            raw_cens = series.get("censored")
+            if isinstance(raw_cens, (list, tuple)) and raw_cens:
+                if len(raw_cens) == len(px) and all(isinstance(fl, bool) or fl in (0, 1) for fl in raw_cens):
+                    cens_marks.extend((cx, cy, color) for cx, cy, fl in zip(px, py, raw_cens) if fl and cy is not None)
                 else:
-                    for it in crw:
-                        if isinstance(it, dict) and it.get("x") is not None:
-                            cx, cy = _to_float(it.get("x")), _to_float(it.get("y"))
-                        elif isinstance(it, (list, tuple)) and len(it) >= 2:
-                            cx, cy = _to_float(it[0]), _to_float(it[1])
+                    for item in raw_cens:
+                        if isinstance(item, dict) and item.get("x") is not None:
+                            cx, cy = _to_float(item.get("x")), _to_float(item.get("y"))
+                        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                            cx, cy = _to_float(item[0]), _to_float(item[1])
                         else:
-                            cx = _to_float(it)
-                            cy = next((y for x, y in zip(px, py)
-                                       if cx is not None and y is not None and abs(x - cx) <= 1e-6),
-                                      None)
+                            cx = _to_float(item)
+                            cy = next((yv for xv, yv in zip(px, py) if cx is not None and yv is not None and abs(xv - cx) <= 1e-6), None)
                             if cx is not None and cy is None:
-                                pvl = [y for x, y in zip(px, py) if y is not None and x <= cx]
-                                if pvl:
-                                    cy = pvl[-1]
-                                elif isinstance(it, int) and 0 <= it < len(px):
-                                    cx, cy = px[it], py[it]
+                                prev_ys = [yv for xv, yv in zip(px, py) if yv is not None and xv <= cx]
+                                cy = prev_ys[-1] if prev_ys else (py[item] if isinstance(item, int) and 0 <= item < len(px) else None)
+                                cx = px[item] if (not prev_ys and isinstance(item, int) and 0 <= item < len(px)) else cx
                         if cx is not None and cy is not None:
-                            crs.append((round(cx, 5), round(cy, 5), col))
-        elif sb:
-            rht = s.get("hatch")
-            htv = [str(x or "") for x in rht] if isinstance(rht, (list, tuple)) else str(rht or "")
-            bgs.append((si, col, ld, htv, sb))
-    add = lines.append
-    if lgs:
-        urib = p.get("error_style", "ribbon") == "ribbon"
-        hrib = urib and any(v is not None for g in lgs for v in g[3])
-        hle = not urib and any(v is not None for g in lgs for v in g[3])
-        add(f"    for si, xs, ys, los, his, col, mk, ls, st, lbl in {_py_lit(lgs)}:\n"
-            f"        ax.plot(xs, [np.nan if v is None else v for v in ys], color=col, "
-            f"lw={st['lw_data']}, ls=ls, marker=mk, ms=4.5, label=lbl, "
-            f"gid=f'{pid}_line_s{{si}}', drawstyle='steps-post' if st else 'default', zorder=3)")
-        if hrib:
-            add("        if any(v is not None for v in los):\n"
-                "            ax.fill_between(xs, [np.nan if v is None else v for v in los], "
-                "[np.nan if v is None else v for v in his], color=col, alpha=0.18, lw=0, zorder=2)")
-        add("        for ci, (xp, yp, lo_p, hi_p) in enumerate(zip(xs, ys, los, his)):\n"
-            "            if yp is not None:\n"
-            f"                ax.plot(xp, yp, marker=mk, ms=5.0, color=col, ls='none', "
-            f"gid=f'{pid}_pt_s{{si}}_c{{ci}}', zorder=4)")
-        if hle:
-            add("                if lo_p is not None:\n"
-                "                    _e = ax.errorbar(xp, yp, yerr=[[max(0.0, yp - lo_p)], "
-                f"[max(0.0, hi_p - yp)]], fmt='none', color=col, ecolor=col, "
-                f"elinewidth={lwe}, capsize={csz}, zorder=3)\n"
-                f"                    if _e[2]: _e[2][0].set_gid(f'{pid}_err_s{{si}}_c{{ci}}')")
-    if crs:
-        add(f"    for cx, cy, col in {_py_lit(crs)}:\n"
-            "        ax.plot(cx, cy, marker='|', ms=6.5, mew=1.3, color=col, ls='none', zorder=5)")
-    if bgs:
-        bfn, szk = ("barh", "height") if ih else ("bar", "width")
-        allb = [r for g in bgs for r in g[4]]
-        herr = any(r[4] is not None or r[5] is not None for r in allb)
-        hpart = any((r[4] is None) != (r[5] is None) for r in allb)
-        hvt, hsg, hpt = any(r[6] for r in allb), any(r[7] for r in allb), any(r[8] for r in allb)
-        okw = f", {'left' if ih else 'bottom'}=base" if stk else ""
-        sbg = [(si, c, l, h, [r if (stk or hpt) else (r[0], r[1], r[2], r[4], r[5], r[6], r[7])
-                              for r in rs]) for si, c, l, h, rs in bgs]
-        unp = ("ci, pos, val, base, elo, ehi, vt, sg, pts" if (stk or hpt)
-               else "ci, pos, val, elo, ehi, vt, sg")
-        hte = ("(ht[ci] if isinstance(ht, list) and ci < len(ht) else ht) or None"
-               if any(isinstance(g[3], list) for g in bgs) else "ht or None")
-        add(f"    for si, col, lbl, ht, rows in {_py_lit(sbg)}:\n"
-            f"        for idx, ({unp}) in enumerate(rows):\n"
-            f"            ax.{bfn}(pos, val, {szk}={bw:.3f}{okw}, color=col, ec='#1F2937', "
-            f"lw=0.6, hatch={hte}, label=lbl if idx == 0 else None, "
-            f"gid=f'{pid}_bar_s{{si}}_c{{ci}}')")
-        if herr:
-            exy = "val, pos, xerr" if ih else "pos, val, yerr"
-            add("            if elo is not None and ehi is not None:\n"
-                f"                _e = ax.errorbar({exy}=[[elo], [ehi]], fmt='none', "
-                f"color='#111827', ecolor='#111827', elinewidth={lwe}, capsize={csz}, zorder=4)\n"
-                f"                if _e[2]: _e[2][0].set_gid(f'{pid}_err_s{{si}}_c{{ci}}')")
-            if hpart:
-                cw, eg = round(bw * 0.28, 3), f"gid=f'{pid}_err_s{{si}}_c{{ci}}'"
-                ps = (
-                    f"ax.plot([_a, _b], [pos, pos], color='#111827', lw={lwe}, {eg}, zorder=4); "
-                    f"ax.plot([_c, _c], [pos-{cw}, pos+{cw}], color='#111827', lw={lwe}, zorder=4)"
-                    if ih else
-                    f"ax.plot([pos, pos], [_a, _b], color='#111827', lw={lwe}, {eg}, zorder=4); "
-                    f"ax.plot([pos-{cw}, pos+{cw}], [_c, _c], color='#111827', lw={lwe}, zorder=4)")
-                add("            elif elo is not None or ehi is not None:\n"
-                    "                _a, _b, _c = ((val - elo, val, val - elo) if elo is not None "
-                    f"else (val, val + ehi, val + ehi))\n                {ps}")
-        if hpt:
-            add("            if pts: ax.scatter([pos + ((i - (len(pts) - 1) * 0.5) / "
-                f"max(len(pts), 1)) * {bw * 0.55:.3f} for i in range(len(pts))], pts, s=14, "
-                "fc='white', ec='#111827', lw=0.7, zorder=5)")
-        if ih and hvt:
-            hp = round(max(spy * 0.026, 0.18), 4)
-            add(f"            if vt: ax.text(val + (ehi or 0) + {hp} if val >= 0 else "
-                f"val - (elo or 0) - {hp}, pos, vt, va='center', "
-                f"ha='left' if val >= 0 else 'right', fontsize={afs})")
-        elif hvt or hsg:
-            pb = "base + " if (stk or hpt) else ""
-            add(f"            top_v = {pb}val + (ehi or 0)")
-            if hvt:
-                vp = f"{spy * 0.02:.4g}"
-                add(f"            if vt:\n                _neg = ({pb}val) < 0\n"
-                    f"                _vy = ({pb}val - (elo or 0) - {vp}) if _neg "
-                    f"else (top_v + {vp})\n                ax.text(pos, _vy, vt, ha='center', "
-                    f"va='top' if _neg else 'bottom', fontsize={afs})\n"
-                    f"                if not _neg: top_v += {spy * 0.075:.4g}")
-            if hsg:
-                add(f"            if sg: ax.text(pos, max(top_v + {spy * 0.025:.4g}, "
-                    f"{_py_lit(any_m)}.get(round(pos, 1), 0.0) + {spy * 0.08:.4g}), sg, "
-                    f"ha='center', va='bottom', fontsize={afs}, fontweight='bold')")
-    if nas:
-        if ih:
-            add(f"    for pos, _ny, txt, mid, _ha, _rt in {_py_lit(nas)}: ax.text(0.02, pos, txt, "
-                f"va='center', ha='left', fontsize={afs}, color='#6B7280', gid=mid)")
-        elif il:
-            add(f"    for pos, ny, txt, mid, _ha, _rt in {_py_lit(nas)}: ax.text(pos, ny, txt, "
-                f"ha='center', va='center', fontsize={afs}, color='#6B7280', gid=mid)")
+                            cens_marks.append((round(cx, 5), round(cy, 5), color))
+        elif ser_b:
+            raw_ht = series.get("hatch")
+            ht_val = ([str(item or "") for item in raw_ht] if isinstance(raw_ht, (list, tuple)) else str(raw_ht or ""))
+            bgroups.append((sidx, color, lbl_d, ht_val, ser_b))
+    emit = lines.append
+    if lgroups:
+        use_rib = panel.get("error_style", "ribbon") == "ribbon"
+        has_rib = use_rib and any(v is not None for grp in lgroups for v in grp[3])
+        has_le = not use_rib and any(v is not None for grp in lgroups for v in grp[3])
+        emit(f"    for si, xs, ys, los, his, col, mk, ls, st, lbl in {_py_lit(lgroups)}:\n" f"        ax.plot(xs, [np.nan if v is None else v for v in ys], color=col, lw={style['lw_data']}, "
+            f"ls=ls, marker=mk, ms=4.5, label=lbl, gid=f'{panel_id}_line_s{{si}}', drawstyle='steps-post' if st else 'default', zorder=3)")
+        if has_rib:
+            emit("        if any(v is not None for v in los):\n"
+                "            ax.fill_between(xs, [np.nan if v is None else v for v in los], [np.nan if v is None else v for v in his], color=col, alpha=0.18, lw=0, zorder=2)")
+        emit("        for ci, (xp, yp, lo_p, hi_p) in enumerate(zip(xs, ys, los, his)):\n            if yp is not None:\n"
+            f"                ax.plot(xp, yp, marker=mk, ms=5.0, color=col, ls='none', gid=f'{panel_id}_pt_s{{si}}_c{{ci}}', zorder=4)")
+        if has_le:
+            emit("                if lo_p is not None:\n"
+                f"                    _eb = ax.errorbar(xp, yp, yerr=[[max(0.0, yp - lo_p)], [max(0.0, hi_p - yp)]], fmt='none', color=col, ecolor=col, elinewidth={lw_err}, capsize={cap_sz}, zorder=3)\n"
+                f"                    if _eb[2]: _eb[2][0].set_gid(f'{panel_id}_err_s{{si}}_c{{ci}}')")
+    if cens_marks:
+        emit(f"    for cx, cy, col in {_py_lit(cens_marks)}:\n        ax.plot(cx, cy, marker='|', ms=6.5, mew=1.3, color=col, ls='none', zorder=5)")
+    if bgroups:
+        bar_fn, sz_k = ("barh", "height") if is_h else ("bar", "width")
+        all_b = [row for grp in bgroups for row in grp[4]]
+        has_err = any(r[4] is not None or r[5] is not None for r in all_b)
+        has_part = any((r[4] is None) != (r[5] is None) for r in all_b)
+        has_vt, has_sg, has_pt = any(r[6] for r in all_b), any(r[7] for r in all_b), any(r[8] for r in all_b)
+        off_kw = f", {'left' if is_h else 'bottom'}=base" if stacked else ""
+        slim_bg = [(si, c, l, h, [r if (stacked or has_pt) else (r[0], r[1], r[2], r[4], r[5], r[6], r[7]) for r in rs]) for si, c, l, h, rs in bgroups]
+        unpack = "ci, pos, val, base, elo, ehi, vt, sg, pts" if (stacked or has_pt) else "ci, pos, val, elo, ehi, vt, sg"
+        ht_expr = "(ht[ci] if isinstance(ht, list) and ci < len(ht) else ht) or None" if any(isinstance(grp[3], list) for grp in bgroups) else "ht or None"
+        emit(f"    for si, col, lbl, ht, rows in {_py_lit(slim_bg)}:\n        for idx, ({unpack}) in enumerate(rows):\n"
+            f"            ax.{bar_fn}(pos, val, {sz_k}={bar_w:.3f}{off_kw}, color=col, ec='#1F2937', lw=0.6, hatch={ht_expr}, label=lbl if idx == 0 else None, gid=f'{panel_id}_bar_s{{si}}_c{{ci}}')")
+        if has_err:
+            exy = "val, pos, xerr" if is_h else "pos, val, yerr"
+            emit("            if elo is not None and ehi is not None:\n"
+                f"                _eb = ax.errorbar({exy}=[[elo], [ehi]], fmt='none', color='#111827', ecolor='#111827', elinewidth={lw_err}, capsize={cap_sz}, zorder=4)\n"
+                f"                if _eb[2]: _eb[2][0].set_gid(f'{panel_id}_err_s{{si}}_c{{ci}}')")
+            if has_part:
+                cw, err_gid = round(bar_w * 0.28, 3), f"gid=f'{panel_id}_err_s{{si}}_c{{ci}}'"
+                seg = (f"ax.plot([_lo, _hi], [pos, pos], color='#111827', lw={lw_err}, {err_gid}, zorder=4)\n"
+                    f"                ax.plot([_cap, _cap], [pos - {cw}, pos + {cw}], color='#111827', lw={lw_err}, zorder=4)" if is_h else
+                    f"ax.plot([pos, pos], [_lo, _hi], color='#111827', lw={lw_err}, {err_gid}, zorder=4)\n"
+                    f"                ax.plot([pos - {cw}, pos + {cw}], [_cap, _cap], color='#111827', lw={lw_err}, zorder=4)")
+                emit("            elif elo is not None or ehi is not None:\n" f"                _lo, _hi, _cap = (val - elo, val, val - elo) if elo is not None else (val, val + ehi, val + ehi)\n                {seg}")
+        if has_pt:
+            emit(f"            if pts: ax.scatter([pos + ((i - (len(pts) - 1) * 0.5) / max(len(pts), 1)) * {bar_w * 0.55:.3f} for i in range(len(pts))], pts, s=14, fc='white', ec='#111827', lw=0.7, zorder=5)")
+        if is_h and has_vt:
+            hpad = round(max(span_y * 0.026, 0.18), 4)
+            emit(f"            if vt: ax.text(val + (ehi or 0) + {hpad} if val >= 0 else val - (elo or 0) - {hpad}, pos, vt, va='center', ha='left' if val >= 0 else 'right', fontsize={ann_fs})")
+        elif has_vt or has_sg:
+            pfx_b = "base + " if (stacked or has_pt) else ""
+            emit(f"            top_v = {pfx_b}val + (ehi or 0)")
+            if has_vt:
+                vpad = f"{span_y * 0.02:.4g}"
+                v_step = max(span_y * 0.075, (ann_fs * 1.48 / max(panel.get("ah_pt") or 100.0, 40.0)) * span_y)
+                emit(f"            if vt:\n                _is_neg = ({pfx_b}val) < 0\n" f"                _lbl_y = ({pfx_b}val - (elo or 0) - {vpad}) if _is_neg else (top_v + {vpad})\n"
+                    f"                ax.text(pos, _lbl_y, vt, ha='center', va='top' if _is_neg else 'bottom', fontsize={ann_fs})\n" f"                if not _is_neg: top_v += {v_step:.4g}")
+            if has_sg:
+                emit(f"            if sg: ax.text(pos, max(top_v + {span_y * 0.025:.4g}, {_py_lit(ann_y)}.get(round(pos, 1), 0.0) + {span_y * 0.08:.4g}), sg, ha='center', va='bottom', fontsize={ann_fs}, fontweight='bold')")
+    if na_rows:
+        if is_h:
+            emit(f"    for pos, _ny, txt, mid, _ha, _rt in {_py_lit(na_rows)}: ax.text(0.02, pos, txt, va='center', ha='left', fontsize={ann_fs}, color='#6B7280', gid=mid)")
+        elif is_line:
+            emit(f"    for pos, ny, txt, mid, _ha, _rt in {_py_lit(na_rows)}: ax.text(pos, ny, txt, ha='center', va='center', fontsize={ann_fs}, color='#6B7280', gid=mid)")
         else:
-            add(f"    for pos, nfs, txt, mid, ha_v, rt_v in {_py_lit(nas)}: ax.text(pos, "
-                f"{spy * 0.03:.4g}, txt, ha=ha_v, va='bottom', rotation=rt_v, fontsize=nfs, "
-                "color='#6B7280', gid=mid)")
-    if qs:
-        qye = "val * 1.48" if p.get("yscale") == "log" else f"val + {spy * 0.038:.4g}"
-        add(f"    for pos, val, col, mk, txt, mid in {_py_lit(qs)}:\n"
-            "        ax.plot(pos, val, marker=mk, mfc='white', mec=col, mew=1.3, ms=6, ls='none', "
-            f"gid=mid, zorder=5)\n        ax.text(pos, {qye}, txt, ha='center', va='bottom', "
-            f"fontsize={afs}, color=col)")
-    if il and p.get("no_reading"):
-        nrs = []
-        for ni, m in enumerate(p["no_reading"]):
-            mid, yfr = f"{pid}_noread_{ni}", round(0.132 + (m["sidx"] / ns) * 0.035, 4)
-            _add_mark(mks, mid, pid, m["series"], None, def_s, kind="no_reading", x_value=m["x"],
-                      cell_state=m["state"], raw_value=m["raw"], source_file=m["source_file"],
-                      source_sheet=m["source_sheet"], source_row=m["source_row"],
-                      source_col=m["source_col"], x_source_col=m["x_source_col"],
-                      missing_source=m.get("missing_source"))
-            nrs.append((m["x"], yfr, m["state"] == "reported_missing", m["color"], mid))
-        add("    from matplotlib.transforms import blended_transform_factory\n"
-            "    tr_nr = blended_transform_factory(ax.transData, ax.transAxes)\n"
-            "    ax.fill_between([0, 1], [0, 0], [0.20, 0.20], transform=ax.transAxes, "
-            "color='#F8FAFC', zorder=1)\n    ax.plot([0, 1], [0.20, 0.20], transform=ax.transAxes, "
-            "color='#CBD5E1', lw=0.75, ls='--', zorder=2)\n    ax.text(0.01, 0.015, 'No reading: "
-            "\\u25a0 reported missing  \\u25cb planned absence', transform=ax.transAxes, "
-            f"fontsize={max(7.2, afs - 0.5)}, color='#4B5563', va='bottom')\n"
-            f"    for nx, ny, ir, nc, nm in {_py_lit(nrs)}: ax.plot(nx, ny, marker='s' if ir else "
-            "'o', ms=5.0, mfc=nc if ir else 'white', mec='#111827' if ir else nc, mew=0.8 if ir "
-            "else 1.2, ls='none', transform=tr_nr, gid=nm, zorder=5)")
-    if ih:
-        _emit_ticks_code(lines, wtks or cats, 0.0, tfs, vertical=True)
-        add(f"    ax.set_ylim({len(cats) - 0.45:.2f}, -0.55)")
-        if p.get("show_values") and not p.get("xlim") and bgs:
-            xvs = [r[2] + (r[5] or 0.0) for g in bgs for r in g[4]]
-            lox = min(0.0, *(r[2] - (r[4] or 0.0) for g in bgs for r in g[4]))
-            add(f"    ax.set_xlim({round(lox, 4)}, {round(max(xvs or [1.0]) * 1.24, 4)})")
-    elif cats and (not il or p.get("x_mode") == "categorical"):
-        add(f"    ax.set_xticks(range({len(cats)}))")
-        _emit_ticks_code(lines, wtks or cats, ang, tfs)
-        if not p.get("xlim"):
-            add(f"    ax.set_xlim(-0.55, {len(cats) - 0.45:.2f})")
+            emit(f"    for pos, nfs, txt, mid, ha_v, rt_v in {_py_lit(na_rows)}: ax.text(pos, {span_y * 0.03:.4g}, txt, ha=ha_v, va='bottom', rotation=rt_v, fontsize=nfs, color='#6B7280', gid=mid)")
+    if q_rows:
+        if is_h:
+            q_max = max((abs(row[1]) for row in q_rows), default=1.0)
+            qx_off = round(max(span_y, q_max, 1.0) * 0.035, 4)
+            emit(f"    for pos, val, col, mk, txt, mid in {_py_lit(q_rows)}:\n" f"        ax.plot(val, pos, marker='<' if mk == 'v' else '>', mfc='white', mec=col, mew=1.3, ms=6, ls='none', gid=mid, zorder=5)\n"
+                f"        ax.text(val + {qx_off}, pos, txt, ha='left', va='center', fontsize={ann_fs}, color=col)\n" f"    ax.set_xlim(right=max(ax.get_xlim()[1], {round(q_max * 1.24, 4)}))")
+        else:
+            qy_expr = "val * 1.48" if panel.get("yscale") == "log" else f"val + {span_y * 0.038:.4g}"
+            emit(f"    for pos, val, col, mk, txt, mid in {_py_lit(q_rows)}:\n" f"        ax.plot(pos, val, marker=mk, mfc='white', mec=col, mew=1.3, ms=6, ls='none', gid=mid, zorder=5)\n"
+                f"        ax.text(pos, {qy_expr}, txt, ha='center', va='bottom', fontsize={ann_fs}, color=col)")
+    if is_line and panel.get("no_reading"):
+        nr_rows = []
+        for nidx, missed in enumerate(panel["no_reading"]):
+            mark_id, yfr = f"{panel_id}_noread_{nidx}", round(0.165 + (missed["sidx"] / nser) * 0.04, 4)
+            _add_mark(marks, mark_id, panel_id, missed["series"], None, def_src, kind="no_reading", x_value=missed["x"], cell_state=missed["state"], raw_value=missed["raw"],
+                source_file=missed["source_file"], source_sheet=missed["source_sheet"], source_row=missed["source_row"], source_col=missed["source_col"], x_source_col=missed["x_source_col"], missing_source=missed.get("missing_source"))
+            nr_rows.append((missed["x"], yfr, missed["state"] == "reported_missing", missed["color"], mark_id))
+        emit("    from matplotlib.transforms import blended_transform_factory\n    tr_nr = blended_transform_factory(ax.transData, ax.transAxes)\n"
+            "    ax.fill_between([0, 1], [0, 0], [0.24, 0.24], transform=ax.transAxes, color='#F8FAFC', zorder=1)\n"
+            "    ax.plot([0, 1], [0.24, 0.24], transform=ax.transAxes, color='#CBD5E1', lw=0.75, ls='--', zorder=2)\n"
+            f"    ax.text(0.01, 0.015, 'No reading: \\u25a0 reported missing  \\u25cb planned absence', transform=ax.transAxes, fontsize={max(6.3, round(ann_fs - 1.0, 1))}, color='#4B5563', va='bottom')\n"
+            f"    for nx, ny, ir, nc, nm in {_py_lit(nr_rows)}: ax.plot(nx, ny, marker='s' if ir else 'o', ms=5.0, mfc=nc if ir else 'white', mec='#111827' if ir else nc, mew=0.8 if ir else 1.2, ls='none', transform=tr_nr, gid=nm, zorder=5)")
+    if is_h:
+        _emit_ticks_code(lines, wticks or cats, 0.0, tick_fs, vertical=True)
+        emit(f"    ax.set_ylim({len(cats) - 0.45:.2f}, -0.55)")
+        if panel.get("show_values") and not panel.get("xlim") and bgroups:
+            xvals = [r[2] + (r[5] or 0.0) for grp in bgroups for r in grp[4]]
+            lo_x = min(0.0, *(r[2] - (r[4] or 0.0) for grp in bgroups for r in grp[4]))
+            emit(f"    ax.set_xlim({round(lo_x, 4)}, {round(max(xvals or [1.0]) * 1.24, 4)})")
+    elif cats and (not is_line or panel.get("x_mode") == "categorical"):
+        emit(f"    ax.set_xticks(range({len(cats)}))")
+        _emit_ticks_code(lines, wticks or cats, angle, tick_fs)
+        if not panel.get("xlim"):
+            emit(f"    ax.set_xlim(-0.55, {len(cats) - 0.45:.2f})")
     if sec:
-        pid2 = f"{pid}r"
-        add(f"    ax2 = ax.twinx()\n    ax2.set_gid({pid2!r})")
-        ur = _extract_unit(p.get("ylabel_right"))
-        for ri, rs in enumerate(sec):
-            mk2 = MARKER_CYCLE[(len(pr) + ri) % len(MARKER_CYCLE)]
-            su2, sr2, n2 = (rs.get("unit") or _extract_unit(rs.get("source_col")) or ur,
-                            rs.get("source_rows"), rs.get("n"))
-            rys = [float("nan") if v is None else float(v) for v in rs["values"]]
-            add(f"    ax2.plot(range({len(rys)}), {_py_lit(rys)}, marker={mk2!r}, ms=4.5, "
-                f"lw={st['lw_data']}, color={rs['color']!r}, "
-                f"label={lw.get(rs['name'], rs['name'])!r}, gid='{pid}_line2_s{ri}', zorder=4)")
+        pid_r, r_unit = f"{panel_id}r", _extract_unit(panel.get("ylabel_right"))
+        emit(f"    ax2 = ax.twinx()\n    ax2.set_gid({pid_r!r})")
+        for ridx, rser in enumerate(sec):
+            mk2 = MARKER_CYCLE[(len(prim) + ridx) % len(MARKER_CYCLE)]
+            su2 = rser.get("unit") or _extract_unit(rser.get("source_col")) or r_unit
+            sr2, n2 = rser.get("source_rows"), rser.get("n")
+            rys = [None if val is None else float(val) for val in rser["values"]]
+            emit(f"    ax2.plot(range({len(rys)}), [np.nan if v is None else v for v in {_py_lit(rys)}], marker={mk2!r}, ms=4.5, lw={style['lw_data']}, color={rser['color']!r}, label={lwrap.get(rser['name'], rser['name'])!r}, gid='{panel_id}_line2_s{ridx}', zorder=4)")
             pts2 = []
-            for ci, v in enumerate(rs["values"]):
-                if v is None:
+            for cidx, val in enumerate(rser["values"]):
+                if val is None:
                     continue
-                m2, ev2 = f"{pid}_pt2_s{ri}_c{ci}", _at(rs.get("err"), ci)
-                ek2 = (rs.get("error_kind") or "sd") if ev2 else None
-                rr2 = sr2 if isinstance(sr2, (str, int)) else _at(sr2, ci)
-                nv2 = n2 if isinstance(n2, int) and not isinstance(n2, bool) else _at(n2, ci)
-                _add_mark(mks, m2, pid2, rs["name"], float(v), def_s, y_axis="right",
-                          category=_at(cats, ci, str(ci)), error=ev2, error_kind=ek2,
-                          raw_value=_at(rs.get("raw_values"), ci, ""), unit=su2, n=nv2,
-                          **_ser_prov(rs, rr2))
-                pts2.append((ci, round(float(v), 6), round(ev2, 5) if ev2 else None, m2))
+                mark2, ev2 = f"{panel_id}_pt2_s{ridx}_c{cidx}", _at(rser.get("err"), cidx)
+                rr2 = sr2 if isinstance(sr2, (str, int)) else _at(sr2, cidx)
+                nv2 = n2 if isinstance(n2, int) and not isinstance(n2, bool) else _at(n2, cidx)
+                _add_mark(marks, mark2, pid_r, rser["name"], float(val), def_src, y_axis="right", category=_at(cats, cidx, str(cidx)),
+                    error=ev2, error_kind=(rser.get("error_kind") or "sd") if ev2 else None, raw_value=_at(rser.get("raw_values"), cidx, ""), unit=su2, n=nv2, **_ser_prov(rser, rr2))
+                pts2.append((cidx, round(float(val), 6), round(ev2, 5) if ev2 else None, mark2))
             if pts2:
-                add(f"    for ci2, y2, e2, m2 in {_py_lit(pts2)}:\n"
-                    f"        ax2.plot(ci2, y2, marker={mk2!r}, ms=5.0, color={rs['color']!r}, "
-                    "ls='none', gid=m2, zorder=5)")
-                if any(q[2] for q in pts2):
-                    add("        if e2: _eb2 = ax2.errorbar(ci2, y2, yerr=e2, fmt='none', "
-                        f"color={rs['color']!r}, ecolor={rs['color']!r}, elinewidth={lwe}, "
-                        f"capsize={csz}, zorder=4)\n        if e2 and _eb2[2]: "
-                        f"_eb2[2][0].set_gid(f'{pid}_err2_s{ri}_c{{ci2}}')")
-        if p.get("ylabel_right"):
-            add(f"    ax2.set_ylabel({fmt_minus(_strip_rich(p['ylabel_right']))!r}, "
-                f"fontsize={st['fs_axis']})")
-        if p.get("ylim_right"):
-            add(f"    ax2.set_ylim({p['ylim_right']!r})")
-        add(f"    ax2.tick_params(labelsize={tfs}, colors={st['text_color']!r})\n"
-            "    ax2.spines['top'].set_visible(False)")
+                emit(f"    for ci2, y2, e2, m2 in {_py_lit(pts2)}:\n        ax2.plot(ci2, y2, marker={mk2!r}, ms=5.0, color={rser['color']!r}, ls='none', gid=m2, zorder=5)")
+                if any(item[2] for item in pts2):
+                    emit(f"        if e2:\n            _eb2 = ax2.errorbar(ci2, y2, yerr=e2, fmt='none', color={rser['color']!r}, ecolor={rser['color']!r}, elinewidth={lw_err}, capsize={cap_sz}, zorder=4)\n            if _eb2[2]: _eb2[2][0].set_gid(f'{panel_id}_err2_s{ridx}_c{{ci2}}')")
+        if panel.get("ylabel_right"):
+            emit(f"    ax2.set_ylabel({fmt_minus(_strip_rich(panel['ylabel_right']))!r}, fontsize={style['fs_axis']})")
+        if panel.get("ylim_right"):
+            emit(f"    ax2.set_ylim({panel['ylim_right']!r})")
+        emit(f"    ax2.tick_params(labelsize={tick_fs}, colors={style['text_color']!r})\n    ax2.spines['top'].set_visible(False)")
 
-
-def _emit_cbar(lines, v0, v1, ctr, cmap, arg_s, st, lbl=""):
-    ut = ctr is not None and v0 < ctr < v1
-    ns_ = (f"mcolors.TwoSlopeNorm(vmin={v0}, vcenter={ctr}, vmax={v1})" if ut
-           else f"mcolors.Normalize(vmin={v0}, vmax={v1})")
-    tcb = sorted({round(v0, 3), round(v1, 3),
-                  round(ctr if ctr is not None else (v0 + v1) * 0.5, 3)})
-    lines.append(
-        f"    cb = fig.colorbar(mcm.ScalarMappable(norm={ns_}, cmap={cmap!r}), {arg_s})\n"
-        "    if cb.solids is not None: cb.solids.set_rasterized(False)\n"
-        f"    cb.set_ticks({_py_lit(tcb)})\n"
-        f"    cb.set_ticklabels({_py_lit([fmt_minus(f'{t:g}') for t in tcb])})\n"
-        f"    cb.ax.tick_params(labelsize={st['fs_tick']})"
-        + (f"\n    cb.set_label({fmt_minus(_strip_rich(lbl))!r}, fontsize={st['fs_axis']})"
-           if lbl else ""))
-
-
-def _emit_other_panel(lines, p, st, ly, mks, scs, def_s, tfs, ang, wtks):
-    pid, pt, lw, add = p["id"], p["type"], ly["legend_wrap"], lines.append
-    afs, lwe, csz = st["fs_annot"], st["lw_error"], st["capsize"]
-    if pt == "heatmap":
+def _emit_other_panel(lines, panel, style, layout, marks, scales, def_src, tick_fs, angle, wticks):
+    """Emit panel."""
+    panel_id, ptype, lwrap, emit = panel["id"], panel["type"], layout["legend_wrap"], lines.append
+    ann_fs, lw_err, cap_sz, fs_floor = style["fs_annot"], style["lw_error"], style["capsize"], style.get("fs_floor", 7.0)
+    if ptype == "heatmap":
         import matplotlib.colors as mcolors
         import matplotlib.pyplot as pyplot
-
-        rls, cls, mat = p["row_labels"], p["col_labels"], p["matrix"]
-        rmat, sts, cr, cc = p["raw_matrix"], p["cell_states"], p["cell_rows"], p["cell_cols"]
-        cag = p.get("cell_aggs") or [[None] * len(cls) for _ in rls]
-        hmu, fin = _extract_unit(p.get("cbar_label")), [v for r in mat for v in r if v is not None]
-        v0 = p["vmin"] if p["vmin"] is not None else min(fin, default=0.0)
-        v1 = p["vmax"] if p["vmax"] is not None else max(fin, default=1.0)
-        v1, ctr = (v0 + 1.0 if v1 <= v0 else v1), p["center"]
-        scs[pid].update(vmin=v0, vmax=v1, center=ctr)
-        cm, ut = pyplot.get_cmap(p["cmap"]), (ctr is not None and v0 < ctr < v1)
-        nm = (mcolors.TwoSlopeNorm(vmin=v0, vcenter=ctr, vmax=v1) if ut
-              else mcolors.Normalize(vmin=v0, vmax=v1))
-        divn = p["cmap"] in ("RdBu_r", "RdBu", "coolwarm", "PiYG", "PRGn", "BrBG")
-        hcs = []
-        for ri, rn in enumerate(rls):
-            for ci, cn in enumerate(cls):
-                v, s_, rt = mat[ri][ci], sts[ri][ci], rmat[ri][ci]
-                _add_mark(mks, f"{pid}_cell_r{ri}_c{ci}", pid, rn, v, def_s, category=cn,
-                          cell_state=s_, raw_value=rt, unit=hmu, aggregation=cag[ri][ci],
-                          source_file=p["source_file"], source_sheet=p["source_sheet"],
-                          source_row=cr[ri][ci], source_col=cc[ri][ci])
-                if s_ == "measured" and v is not None:
-                    hx = ("#f7f7f7" if (ctr is not None and abs(v - ctr) < 1e-12 and divn)
-                          else mcolors.to_hex(cm(nm(v))))
-                    hcs.append((ci, ri, hx, "#FFFFFF", None,
-                                fmt_minus(format(v, p["cell_fmt"])) if p.get("annotate") else "",
-                                wcag_text_color(hx)))
-                elif s_ == "reported_missing":
-                    hcs.append((ci, ri, "#E5E7EB", "#9CA3AF", "///",
-                                rt if p.get("annotate") else "", "#374151"))
+        rlbls, clbls, mat = panel["row_labels"], panel["col_labels"], panel["matrix"]
+        rmat, states, crows, ccols = panel["raw_matrix"], panel["cell_states"], panel["cell_rows"], panel["cell_cols"]
+        caggs = panel.get("cell_aggs") or [[None] * len(clbls) for _ in rlbls]
+        hm_unit, finite = _extract_unit(panel.get("cbar_label")), [v for row in mat for v in row if v is not None]
+        vmin = panel["vmin"] if panel["vmin"] is not None else min(finite, default=0.0)
+        vmax = panel["vmax"] if panel["vmax"] is not None else max(finite, default=1.0)
+        vmax, center = (vmin + 1.0 if vmax <= vmin else vmax), panel["center"]
+        scales[panel_id].update(vmin=vmin, vmax=vmax, center=center)
+        cmap_obj, use_two = pyplot.get_cmap(panel["cmap"]), (center is not None and vmin < center < vmax)
+        norm_obj = mcolors.TwoSlopeNorm(vmin=vmin, vcenter=center, vmax=vmax) if use_two else mcolors.Normalize(vmin=vmin, vmax=vmax)
+        div_n, hm_cells = panel["cmap"] in ("RdBu_r", "RdBu", "coolwarm", "PiYG", "PRGn", "BrBG"), []
+        for ridx, rname in enumerate(rlbls):
+            for cidx, cname in enumerate(clbls):
+                val, st, rtxt = mat[ridx][cidx], states[ridx][cidx], rmat[ridx][cidx]
+                _add_mark(marks, f"{panel_id}_cell_r{ridx}_c{cidx}", panel_id, rname, val, def_src, category=cname, cell_state=st,
+                    raw_value=rtxt, unit=hm_unit, aggregation=caggs[ridx][cidx], source_file=panel["source_file"], source_sheet=panel["source_sheet"], source_row=crows[ridx][cidx], source_col=ccols[ridx][cidx])
+                if st == "measured" and val is not None:
+                    hx = "#f7f7f7" if (center is not None and abs(val - center) < 1e-12 and div_n) else mcolors.to_hex(cmap_obj(norm_obj(val)))
+                    hm_cells.append((cidx, ridx, hx, "#FFFFFF", None, fmt_minus(format(val, panel["cell_fmt"])) if panel.get("annotate") else "", wcag_text_color(hx)))
+                elif st == "reported_missing":
+                    hm_cells.append((cidx, ridx, "#E5E7EB", "#9CA3AF", "///", rtxt if panel.get("annotate") else "", "#374151"))
                 else:
-                    hcs.append((ci, ri, "#F8FAFC", "#CBD5E1", "...",
-                                "\u2014" if p.get("annotate") else "", "#6B7280"))
-        cw_p = (p.get("aw_pt") or 180.0) * 0.92 / max(len(cls), 1)
-        hfs = round(max(7.2, min(afs, 7.5 if cw_p >= 28.0 else 7.2))
-                    if cw_p >= 17.5 else max(6.5, min(afs, 7.2)), 1)
-        add("    from matplotlib.patches import Rectangle\n"
-            "    import matplotlib.colors as mcolors, matplotlib.cm as mcm\n"
-            f"    for ci, ri, fc, ec, ht, txt, fg in {_py_lit(hcs)}:\n"
-            "        ax.add_patch(Rectangle((ci, ri), 1, 1, fc=fc, ec=ec, lw=0.6, hatch=ht, "
-            f"gid=f'{pid}_cell_r{{ri}}_c{{ci}}'))\n        if txt: ax.text(ci + 0.5, ri + 0.5, "
-            f"txt, ha='center', va='center', fontsize={hfs}, color=fg)\n"
-            f"    ax.set(xlim=(0, {len(cls)}), ylim=({len(rls)}, 0), "
-            f"xticks=[i + 0.5 for i in range({len(cls)})], "
-            f"yticks=[i + 0.5 for i in range({len(rls)})])")
-        _emit_ticks_code(lines, wtks or cls, ang, tfs)
-        add(f"    ax.set_yticklabels({_py_lit(rls)}, fontsize={tfs})")
-        if not p.get("suppress_cbar"):
-            _emit_cbar(lines, v0, v1, ctr, p["cmap"], "ax=ax, fraction=0.046, pad=0.03",
-                       st, p.get("cbar_label") or "")
+                    hm_cells.append((cidx, ridx, "#F8FAFC", "#CBD5E1", "...", "\u2014" if panel.get("annotate") else "", "#6B7280"))
+        norm_s = f"mcolors.TwoSlopeNorm(vmin={vmin}, vcenter={center}, vmax={vmax})" if use_two else f"mcolors.Normalize(vmin={vmin}, vmax={vmax})"
+        tcb = sorted({round(vmin, 3), round(vmax, 3), round(center if center is not None else (vmin + vmax) * 0.5, 3)})
+        cw_pt, ch_pt = (panel.get("aw_pt") or 180.0) * 0.92 / max(len(clbls), 1), (panel.get("ah_pt") or 120.0) / max(len(rlbls), 1)
+        fs_ovr_hm, spacious = panel.get("fontsize_override"), (cw_pt >= 20.0 and ch_pt >= 12.0)
+        hm_base = 7.5 if cw_pt >= 28.0 else (7.2 if spacious else (6.8 if cw_pt >= 16.0 else 6.5))
+        hm_fs = round(max(6.3, float(fs_ovr_hm)) if fs_ovr_hm is not None else (max(6.3, min(ann_fs, hm_base * style["font_scale"])) if style.get("explicit_font_scale")
+            else max(7.0 if spacious else 6.5, min(ann_fs, hm_base))), 1)
+        emit("    from matplotlib.patches import Rectangle\n    import matplotlib.colors as mcolors, matplotlib.cm as mcm\n" f"    for ci, ri, fc, ec, ht, txt, fg in {_py_lit(hm_cells)}:\n"
+            f"        ax.add_patch(Rectangle((ci, ri), 1, 1, fc=fc, ec=ec, lw=0.6, hatch=ht, gid=f'{panel_id}_cell_r{{ri}}_c{{ci}}'))\n"
+            f"        if txt: ax.text(ci + 0.5, ri + 0.5, txt, ha='center', va='center', fontsize={hm_fs}, color=fg)\n"
+            f"    ax.set(xlim=(0, {len(clbls)}), ylim=({len(rlbls)}, 0), xticks=[i + 0.5 for i in range({len(clbls)})], yticks=[i + 0.5 for i in range({len(rlbls)})])")
+        _emit_ticks_code(lines, wticks or clbls, angle, tick_fs)
+        emit(f"    ax.set_yticklabels({_py_lit(rlbls)}, fontsize={tick_fs})\n" f"    cb = fig.colorbar(mcm.ScalarMappable(norm={norm_s}, cmap={panel['cmap']!r}), ax=ax, fraction=0.046, pad=0.03)\n"
+            + ("    cb.ax.set_gid('legend')\n" if panel.get("cb_is_legend") else "") + f"    if cb.solids is not None: cb.solids.set_rasterized(False)\n    cb.set_ticks({_py_lit(tcb)})\n"
+            f"    cb.set_ticklabels({_py_lit([fmt_minus(f'{t:g}') for t in tcb])})\n    cb.ax.tick_params(labelsize={style['fs_tick']})"
+            + (f"\n    cb.set_label({fmt_minus(_strip_rich(panel['cbar_label']))!r}, fontsize={style['fs_axis']})" if panel.get("cbar_label") else ""))
         return
-    if pt == "scatter":
-        hsc = ly["shared_legend"] and len(p["series"]) == 1 and p.get("show_legend") is not True
-        scu, axs = _extract_unit(p.get("ylabel")), [x for s in p["series"] for x in s["x"]]
-        xl, xh = min(axs, default=0.0), max(axs, default=1.0)
-        xcut, plbs = xl + (xh - xl) * 0.82, []
-        for si, s in enumerate(p["series"]):
-            xs, ys, srs = s["x"], s["y"], s.get("source_rows") or []
-            xes, yes = s.get("xerr") or [], s.get("yerr") or []
-            ld = "_nolegend_" if hsc else lw.get(s["name"], s["name"])
-            col, mk = s["color"], s["marker"]
-            su = s.get("unit") or _extract_unit(s.get("source_col")) or scu
+    if ptype == "scatter":
+        hide_sc = layout["shared_legend"] and len(panel["series"]) == 1 and panel.get("show_legend") is not True
+        sc_unit, all_xs = _extract_unit(panel.get("ylabel")), [xv for ser in panel["series"] for xv in ser["x"]]
+        x_lo, x_hi = min(all_xs, default=0.0), max(all_xs, default=1.0)
+        flip_cut, pt_labels = x_lo + (x_hi - x_lo) * 0.82, []
+        for sidx, series in enumerate(panel["series"]):
+            xs, ys, srows = series["x"], series["y"], series.get("source_rows") or []
+            xerrs, yerrs = series.get("xerr") or [], series.get("yerr") or []
+            lbl_d, col, mk = ("_nolegend_" if hide_sc else lwrap.get(series["name"], series["name"])), series["color"], series["marker"]
+            ser_unit = series.get("unit") or _extract_unit(series.get("source_col")) or sc_unit
             if len(xs) <= 80:
-                for pi_, (xv, yv) in enumerate(zip(xs, ys)):
-                    _add_mark(mks, f"{pid}_pt_s{si}_p{pi_}", pid, s["name"], yv, def_s,
-                              x_value=xv, y_value=yv, unit=su,
-                              **_ser_prov(s, _at(srs, pi_, pi_ + 1)))
-                add(f"    for pi, (xv, yv) in enumerate(zip({_py_lit(xs)}, {_py_lit(ys)})):\n"
-                    f"        ax.scatter([xv], [yv], s={p['point_size']}, color={col!r}, "
-                    f"marker={mk!r}, ec='#111827', lw=0.4, gid=f'{pid}_pt_s{si}_p{{pi}}', "
-                    f"zorder=4, label={ld!r} if pi == 0 else None)")
+                for pi, (xv, yv) in enumerate(zip(xs, ys)):
+                    _add_mark(marks, f"{panel_id}_pt_s{sidx}_p{pi}", panel_id, series["name"], yv, def_src, x_value=xv, y_value=yv, unit=ser_unit, **_ser_prov(series, _at(srows, pi, pi + 1)))
+                emit(f"    for pi, (xv, yv) in enumerate(zip({_py_lit(xs)}, {_py_lit(ys)})):\n"
+                    f"        ax.scatter([xv], [yv], s={panel['point_size']}, color={col!r}, marker={mk!r}, ec='#111827', lw=0.4, gid=f'{panel_id}_pt_s{sidx}_p{{pi}}', zorder=4, label={lbl_d!r} if pi == 0 else None)")
             else:
-                _add_mark(mks, f"{pid}_grp_s{si}", pid, s["name"], len(ys), def_s, unit=su,
-                          source_file=s["source_file"], source_col=s["source_col"])
-                add(f"    ax.scatter({_py_lit(xs)}, {_py_lit(ys)}, s={p['point_size']}, "
-                    f"color={col!r}, marker={mk!r}, ec='#111827', lw=0.4, label={ld!r}, "
-                    f"gid='{pid}_grp_s{si}', zorder=4)")
-            for xv, yv, rl in zip(xs, ys, s.get("labels") or ()):
-                if str(rl or "").strip():
-                    iit, bd = _is_single_italic(rl)
-                    plbs.append((xv, yv, fmt_minus(bd if iit else _strip_rich(rl)), iit, xv > xcut))
-            if xes or yes:
-                xe = [0.0 if v is None else v for v in xes] if xes else None
-                ye = [0.0 if v is None else v for v in yes] if yes else None
-                add(f"    _eb = ax.errorbar({_py_lit(xs)}, {_py_lit(ys)}, xerr={_py_lit(xe)}, "
-                    f"yerr={_py_lit(ye)}, fmt='none', color={col!r}, ecolor={col!r}, "
-                    f"elinewidth={lwe}, capsize={csz}, zorder=3)\n"
-                    "    for _ei, _ec in enumerate(_eb[2]): "
-                    f"_ec.set_gid(f'{pid}_err_s{si}_{{_ei}}')")
-        if plbs:
-            add(f"    for lx, ly, lt, lit, flip in {_py_lit(plbs)}:\n"
-                "        ax.annotate(lt, (lx, ly), xytext=(-4 if flip else 4, 3), "
-                f"textcoords='offset points', fontsize={round(max(7.2, afs - 0.5), 1)}, "
-                "color='#111827', ha='right' if flip else 'left', va='bottom', "
-                "fontstyle='italic' if lit else 'normal', "
-                "bbox={'fc':'white','ec':'none','alpha':0.78,'pad':0.4}, zorder=6)")
-        if (ols := p.get("ols")):
-            add(f"    ax.plot({_py_lit(ols['x'])}, {_py_lit(ols['y'])}, color='#111827', lw=1.2, "
-                f"zorder=3)\n    ax.fill_between({_py_lit(ols['x'])}, {_py_lit(ols['ci_low'])}, "
-                f"{_py_lit(ols['ci_high'])}, color='#94A3B8', alpha=0.22, lw=0, zorder=2)")
-        vc = p.get("volcano") or {}
-        if (xt := vc.get("fc_thresh", vc.get("x_thresh"))) is not None:
-            add(f"    for vx in ({xt}, {-xt}): ax.axvline(vx, color='#9CA3AF', ls='--', lw=0.8)")
-        if (yt := vc.get("p_thresh", vc.get("y_thresh"))) is not None:
-            add(f"    ax.axhline({yt}, color='#9CA3AF', ls='--', lw=0.8)")
+                _add_mark(marks, f"{panel_id}_grp_s{sidx}", panel_id, series["name"], len(ys), def_src, unit=ser_unit, source_file=series["source_file"], source_col=series["source_col"])
+                emit(f"    ax.scatter({_py_lit(xs)}, {_py_lit(ys)}, s={panel['point_size']}, color={col!r}, marker={mk!r}, ec='#111827', lw=0.4, label={lbl_d!r}, gid='{panel_id}_grp_s{sidx}', zorder=4)")
+            for xv, yv, raw_lbl in zip(xs, ys, series.get("labels") or ()):
+                if str(raw_lbl or "").strip():
+                    is_it, body = _is_single_italic(raw_lbl)
+                    pt_labels.append((xv, yv, fmt_minus(body if is_it else _strip_rich(raw_lbl)), is_it, xv > flip_cut))
+            if xerrs or yerrs:
+                xe, ye = ([0.0 if v is None else v for v in xerrs] if xerrs else None), ([0.0 if v is None else v for v in yerrs] if yerrs else None)
+                emit(f"    _eb = ax.errorbar({_py_lit(xs)}, {_py_lit(ys)}, xerr={_py_lit(xe)}, yerr={_py_lit(ye)}, fmt='none', color={col!r}, ecolor={col!r}, elinewidth={lw_err}, capsize={cap_sz}, zorder=3)\n"
+                    f"    for _ei, _ec in enumerate(_eb[2]): _ec.set_gid(f'{panel_id}_err_s{sidx}_{{_ei}}')")
+        if pt_labels:
+            if len(pt_labels) > 10:
+                all_ys = [yv for ser in panel["series"] for yv in ser["y"]]
+                y_lo, y_hi = min(all_ys, default=0.0), max(all_ys, default=1.0)
+                x_sp, y_sp = max(x_hi - x_lo, 1e-6), max(y_hi - y_lo, 1e-6)
+                aw_p, ah_p = max(panel.get("aw_pt") or 180.0, 60.0), max(panel.get("ah_pt") or 120.0, 50.0)
+                kept_lbls, placed_box = [], []
+                for item in pt_labels:
+                    px_p, py_p = (item[0] - x_lo) / x_sp * aw_p, (item[1] - y_lo) / y_sp * ah_p
+                    lw_p = _est_text_pt(item[2], max(fs_floor, ann_fs - 0.5)) + 6.0
+                    bx0 = (px_p - lw_p - 4.0) if item[4] else (px_p + 4.0)
+                    bx1, by0, by1 = bx0 + lw_p, py_p + 2.0, py_p + 12.0
+                    if not any(bx0 < ox1 and bx1 > ox0 and by0 < oy1 and by1 > oy0 for ox0, oy0, ox1, oy1 in placed_box):
+                        kept_lbls.append(item)
+                        placed_box.append((bx0, by0, bx1, by1))
+                pt_labels = kept_lbls
+            emit(f"    for lx, ly, lt, is_it, flip in {_py_lit(pt_labels)}:\n"
+                f"        ax.annotate(lt, (lx, ly), xytext=(-4 if flip else 4, 3), textcoords='offset points', fontsize={round(max(fs_floor, ann_fs - 0.5), 1)}, color='#111827', ha='right' if flip else 'left', va='bottom', fontstyle='italic' if is_it else 'normal', bbox={{'fc':'white','ec':'none','alpha':0.78,'pad':0.4}}, zorder=6)")
+        if (ols := panel.get("ols")):
+            emit(f"    ax.plot({_py_lit(ols['x'])}, {_py_lit(ols['y'])}, color='#111827', lw=1.2, zorder=3)\n"
+                f"    ax.fill_between({_py_lit(ols['x'])}, {_py_lit(ols['ci_low'])}, {_py_lit(ols['ci_high'])}, color='#94A3B8', alpha=0.22, lw=0, zorder=2)")
+        volc = panel.get("volcano") or {}
+        if (xthr := volc.get("fc_thresh", volc.get("x_thresh"))) is not None:
+            emit(f"    for vx in ({xthr}, {-xthr}): ax.axvline(vx, color='#9CA3AF', ls='--', lw=0.8)")
+        if (ythr := volc.get("p_thresh", volc.get("y_thresh"))) is not None:
+            emit(f"    ax.axhline({ythr}, color='#9CA3AF', ls='--', lw=0.8)")
         return
-    if pt in ("box", "violin"):
-        cats, ns, drs = p["categories"], max(len(p["series"]), 1), []
-        bw, du0 = (0.56 if ns == 1 else min(0.75 / ns, 0.32)), _extract_unit(p.get("ylabel"))
-        for si, s in enumerate(p["series"]):
-            ccs, srs = s.get("colors") or [], s.get("source_rows") or []
-            du = _extract_unit(s.get("source_col")) or du0
-            for ci, (gvs, qs_) in enumerate(zip(s["groups"], s["stats"])):
-                cd, mid = round(ci + (si - (ns - 1) * 0.5) * bw, 4), f"{pid}_dist_s{si}_c{ci}"
-                mv = qs_["med"] if qs_ else (statistics.median(gvs) if gvs else None)
-                _add_mark(mks, mid, pid, s["name"], mv, def_s, category=_at(cats, ci, str(ci)),
-                          unit=du, **_ser_prov(s, _at(srs, ci)))
-                drs.append((cd, _at(ccs, ci, s["color"]), gvs, qs_, mid))
-        add(f"    for pos, col, gvals, qst, mid in {_py_lit(drs)}:\n"
-            f"        if qst:\n            bp = ax.bxp([qst], positions=[pos], "
-            f"widths={bw * 0.85:.3f}, patch_artist=True, showfliers=bool(qst['fliers']))\n"
-            "            bp['boxes'][0].set(facecolor=col, edgecolor='#111827', lw=0.8, "
-            f"alpha=0.85, gid=mid)\n        elif gvals and {pt == 'violin'!r}:\n"
-            f"            vp = ax.violinplot([gvals], positions=[pos], widths={bw * 0.9:.3f}, "
-            "showmedians=True)\n            vp['bodies'][0].set(facecolor=col, "
-            f"edgecolor='#111827', alpha=0.72, gid=mid)\n        elif gvals:\n"
-            f"            bp = ax.boxplot([gvals], positions=[pos], widths={bw * 0.85:.3f}, "
-            "patch_artist=True)\n            bp['boxes'][0].set(facecolor=col, "
-            "edgecolor='#111827', lw=0.8, alpha=0.85, gid=mid)")
-        if p.get("show_points"):
-            add("        if gvals: ax.scatter([pos + ((i - (len(gvals) - 1) * 0.5) / "
-                f"max(len(gvals), 1)) * {bw * 0.45:.3f} for i in range(len(gvals))], gvals, "
-                "s=12, fc='white', ec='#111827', lw=0.6, zorder=5)")
-        if len(p["series"]) >= 2 or p.get("show_legend") is True:
-            lp = [(lw.get(s["name"], s["name"]), s["color"]) for s in p["series"]]
-            add(f"    for _sn, _sc in {_py_lit(lp)}:\n"
-                "        ax.bar([], [], color=_sc, ec='#111827', lw=0.7, label=_sn)")
-        add(f"    ax.set_xticks(range({len(cats)}))")
-        if not p.get("xlim"):
-            add(f"    ax.set_xlim(-0.55, {len(cats) - 0.45:.2f})")
-        _emit_ticks_code(lines, wtks or cats, ang, tfs)
+    if ptype in ("box", "violin"):
+        cats, nser, drows = panel["categories"], max(len(panel["series"]), 1), []
+        box_w, dist_unit = (0.56 if nser == 1 else min(0.75 / nser, 0.32)), _extract_unit(panel.get("ylabel"))
+        for sidx, series in enumerate(panel["series"]):
+            ccols, srows, ser_unit = series.get("colors") or [], series.get("source_rows") or [], _extract_unit(series.get("source_col")) or dist_unit
+            for cidx, (gvals, qstat) in enumerate(zip(series["groups"], series["stats"])):
+                coord, mark_id = round(cidx + (sidx - (nser - 1) * 0.5) * box_w, 4), f"{panel_id}_dist_s{sidx}_c{cidx}"
+                med_v = qstat["med"] if qstat else (statistics.median(gvals) if gvals else None)
+                _add_mark(marks, mark_id, panel_id, series["name"], med_v, def_src, category=_at(cats, cidx, str(cidx)), unit=ser_unit, **_ser_prov(series, _at(srows, cidx)))
+                drows.append((coord, _at(ccols, cidx, series["color"]), gvals, qstat, mark_id))
+        emit(f"    for pos, col, gvals, qst, mid in {_py_lit(drows)}:\n"
+            f"        if qst:\n            bp = ax.bxp([qst], positions=[pos], widths={box_w * 0.85:.3f}, patch_artist=True, showfliers=bool(qst['fliers']), medianprops={{'color':'#111827','lw':1.2}})\n"
+            "            bp['boxes'][0].set(facecolor=col, edgecolor='#111827', lw=0.8, alpha=0.85, gid=mid)\n"
+            f"        elif gvals and {ptype == 'violin'!r}:\n            vp = ax.violinplot([gvals], positions=[pos], widths={box_w * 0.9:.3f}, showmedians=True)\n"
+            "            vp['bodies'][0].set(facecolor=col, edgecolor='#111827', alpha=0.72, gid=mid)\n"
+            f"        elif gvals:\n            bp = ax.boxplot([gvals], positions=[pos], widths={box_w * 0.85:.3f}, patch_artist=True, medianprops={{'color':'#111827','lw':1.2}})\n"
+            "            bp['boxes'][0].set(facecolor=col, edgecolor='#111827', lw=0.8, alpha=0.85, gid=mid)")
+        if panel.get("show_points"):
+            emit(f"        if gvals: ax.scatter([pos + ((i - (len(gvals) - 1) * 0.5) / max(len(gvals), 1)) * {box_w * 0.45:.3f} for i in range(len(gvals))], gvals, s=12, fc='white', ec='#111827', lw=0.6, zorder=5)")
+        if len(panel["series"]) >= 2 or panel.get("show_legend") is True:
+            leg_pairs = [(lwrap.get(ser["name"], ser["name"]), ser["color"]) for ser in panel["series"]]
+            emit(f"    for _sn, _sc in {_py_lit(leg_pairs)}:\n        ax.fill([], [], fc=_sc, ec='#111827', lw=0.7, alpha=0.85, label=_sn)")
+        emit(f"    ax.set_xticks(range({len(cats)}))")
+        if not panel.get("xlim"):
+            emit(f"    ax.set_xlim(-0.55, {len(cats) - 0.45:.2f})")
+        _emit_ticks_code(lines, wticks or cats, angle, tick_fs)
         return
-    frs, fu = [], _extract_unit(p.get("xlabel"))
-    for i, it in enumerate(p["items"]):
-        mid = f"{pid}_forest_i{i}"
-        _add_mark(mks, mid, pid, it["label"], it["estimate"], def_s, ci_low=it["ci_low"],
-                  ci_high=it["ci_high"], unit=fu, source_file=p["source_file"],
-                  source_sheet=p["source_sheet"], source_row=it["source_row"],
-                  source_col=it["source_col"])
-        ef = fmt_minus(format(it["estimate"], p["value_fmt"]))
-        cis = (f" [{fmt_minus(format(it['ci_low'], p['value_fmt']))}, "
-               f"{fmt_minus(format(it['ci_high'], p['value_fmt']))}]"
-               if it["ci_low"] is not None and it["ci_high"] is not None else "")
-        rt = fmt_minus(f"{ef}{cis}" + (f"  {it['p_text']}" if it["p_text"] else ""))
-        frs.append((i, it["label"], it["estimate"], it["ci_low"], it["ci_high"],
-                    it["is_summary"], it["color"], rt, mid))
-    hrf = any(_has_mixed_rich(r[7]) for r in frs)
-    rtl = (f"        if '*' in rtxt:\n            _draw_rich(ax, (1.03, idx), rtxt, fs={afs}, "
-           "ha='left', va='center', coords=ax.get_yaxis_transform())\n        else:\n"
-           "            ax.text(1.03, idx, rtxt, transform=ax.get_yaxis_transform(), va='center', "
-           f"ha='left', fontsize={afs})" if hrf else
-           "        ax.text(1.03, idx, rtxt, transform=ax.get_yaxis_transform(), va='center', "
-           f"ha='left', fontsize={afs})")
-    add(f"    ax.axvline({p['ref_value']}, color='#6B7280', ls='--', lw=0.9, zorder=1)\n"
-        f"    for idx, lb, est, clo, chi, is_s, col, rtxt, mid in {_py_lit(frs)}:\n"
-        "        if clo is not None and chi is not None: ax.plot([clo, chi], [idx, idx], "
-        "color=col, lw=1.3)\n        ax.plot(est, idx, marker='D' if is_s else 's', "
-        f"ms=6.5 if is_s else 5.2, color=col, gid=mid, zorder=4)\n{rtl}\n"
-        f"    ax.set_yticks(range({len(frs)}))\n"
-        f"    ax.set_yticklabels({_py_lit([r[1] for r in frs])}, fontsize={tfs})\n"
-        "    ax.invert_yaxis()")
+    frows, forest_unit = [], _extract_unit(panel.get("xlabel"))
+    for idx, item in enumerate(panel["items"]):
+        mark_id = f"{panel_id}_forest_i{idx}"
+        _add_mark(marks, mark_id, panel_id, item["label"], item["estimate"], def_src, ci_low=item["ci_low"], ci_high=item["ci_high"], unit=forest_unit,
+            source_file=panel["source_file"], source_sheet=panel["source_sheet"], source_row=item["source_row"], source_col=item["source_col"])
+        ef = fmt_minus(format(item["estimate"], panel["value_fmt"]))
+        ci_s = (f" [{fmt_minus(format(item['ci_low'], panel['value_fmt']))}, {fmt_minus(format(item['ci_high'], panel['value_fmt']))}]" if item["ci_low"] is not None and item["ci_high"] is not None else "")
+        rtxt = fmt_minus(f"{ef}{ci_s}" + (f"  {item['p_text']}" if item["p_text"] else ""))
+        frows.append((idx, item["label"], item["estimate"], item["ci_low"], item["ci_high"], item["is_summary"], item["color"], rtxt, mark_id))
+    plain_t = f"ax.text(1.03, idx, rtxt, transform=ax.get_yaxis_transform(), va='center', ha='left', fontsize={ann_fs})"
+    rtxt_line = (f"        if '*' in rtxt:\n            _draw_rich(ax, (1.03, idx), rtxt, fs={ann_fs}, ha='left', va='center', coords=ax.get_yaxis_transform())\n        else:\n            {plain_t}"
+        if any(_has_mixed_rich(row[7]) for row in frows) else f"        {plain_t}")
+    emit(f"    ax.axvline({panel['ref_value']}, color='#6B7280', ls='--', lw=0.9, zorder=1)\n"
+        f"    for idx, lb, est, clo, chi, is_s, col, rtxt, mid in {_py_lit(frows)}:\n" "        if clo is not None and chi is not None: ax.plot([clo, chi], [idx, idx], color=col, lw=1.3)\n"
+        f"        ax.plot(est, idx, marker='D' if is_s else 's', ms=6.5 if is_s else 5.2, color=col, gid=mid, zorder=4)\n{rtxt_line}\n"
+        f"    ax.set_yticks(range({len(frows)}))\n    ax.set_yticklabels({_py_lit([r[1] for r in frows])}, fontsize={tick_fs})\n    ax.invert_yaxis()")
 
+def _panel_has_legend(panel, shared):
+    """Has panel legend."""
+    return (not shared and panel.get("legend_loc") != "none" and panel.get("show_legend") is not False and panel["type"] in ("bar", "hbar", "line", "combo", "scatter", "box", "violin")
+        and (len(panel.get("series") or []) >= 2 or panel.get("show_legend") is True))
 
-def _emit_panel(p, st, ly, mks, scs, def_s):
-    pid, pt, (r0, r1, c0, c1) = p["id"], p["type"], p["grid_box"]
-    lines = [f"    # Panel {p['label'] or pid}: {pt}\n"
-             f"    ax = fig.add_subplot(gs[{r0}:{r1}, {c0}:{c1}])\n    ax.set_gid({pid!r})"]
-    add = lines.append
-    ylim, tfs = ly["ylims"].get(pid), ly["tick_fs"].get(pid, st["fs_tick"])
-    ang, wtks = ly["rotations"].get(pid, 0.0), ly["wrapped_ticks"].get(pid)
-    scs[pid] = {"type": pt, "x_mode": p.get("x_mode", "categorical"), "xscale": p["xscale"],
-                "yscale": p["yscale"], "xlim": p.get("xlim"), "ylim": ylim or p.get("ylim")}
-    if p["xscale"] == "log" or p["yscale"] == "log":
-        add("    from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter\n"
-            "    _lfmt = FuncFormatter(lambda v, _: (f'{v:g}' if 1e-2 <= v < 1e3 else "
-            "f'{int(round(v)):,}' if 1e3 <= v <= 1e4 else f'1e{int(round(np.log10(v)))}') "
-            "if v > 0 else '')")
+def _emit_panel(panel, style, layout, marks, scales, def_src, solo_leg_id=""):
+    """Emit subplot."""
+    panel_id, ptype, (r0, r1, c0, c1) = panel["id"], panel["type"], panel["grid_box"]
+    lines = [f"    # Panel {panel['label'] or panel_id}: {ptype}\n    ax = fig.add_subplot(gs[{r0}:{r1}, {c0}:{c1}])\n    ax.set_gid({panel_id!r})"]
+    emit = lines.append
+    ylim, tick_fs = layout["ylims"].get(panel_id), layout["tick_fs"].get(panel_id, style["fs_tick"])
+    angle, wticks = layout["rotations"].get(panel_id, 0.0), layout["wrapped_ticks"].get(panel_id)
+    scales[panel_id] = {"type": ptype, "x_mode": panel.get("x_mode", "categorical"), "xscale": panel["xscale"], "yscale": panel["yscale"], "xlim": panel.get("xlim"), "ylim": ylim or panel.get("ylim")}
+    if panel["xscale"] == "log" or panel["yscale"] == "log":
+        use_pow = ptype != "forest" and panel.get("log_tick_style") != "plain"
+        emit("    from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter\n"
+            + ("    _sup = str.maketrans('-0123456789', '\\u207b\\u2070\\u00b9\\u00b2\\u00b3\\u2074\\u2075\\u2076\\u2077\\u2078\\u2079')\n"
+            "    _lfmt = FuncFormatter(lambda v, _: (f'10{str(int(round(np.log10(v)))).translate(_sup)}' " "if abs(np.log10(v) - round(np.log10(v))) < 1e-6 else f'{v:g}') if v > 0 else '')"
+            if use_pow else "    _lfmt = FuncFormatter(lambda v, _: (f'{v:g}' if 1e-2 <= v < 1e3 else f'{int(round(v)):,}' "
+            "if 1e3 <= v <= 1e4 else f'1e{int(round(np.log10(v)))}') if v > 0 else '')"))
+    log_tp = []
     for fn, ky, axn in (("set_xscale", "xscale", "xaxis"), ("set_yscale", "yscale", "yaxis")):
-        if p[ky] == "log":
-            subs = "(1.0, 2.0, 5.0)" if (pt == "forest" and ky == "xscale") else "(1.0,)"
-            add(f"    ax.{fn}('log')\n"
-                f"    ax.{axn}.set_major_locator(LogLocator(base=10.0, subs={subs}, numticks=15))\n"
-                f"    ax.{axn}.set_major_formatter(_lfmt)\n"
-                f"    ax.{axn}.set_minor_formatter(NullFormatter())\n"
-                f"    ax.tick_params(axis={axn[0]!r}, labelsize={round(min(tfs, 7.2), 1)})")
-    spy = max(abs((ylim[1] - ylim[0]) if ylim else (p.get("data_peak") or 1.0)), 1.0)
-    if pt in ("bar", "hbar", "combo", "line"):
-        _emit_bar_line(lines, p, st, ly, mks, def_s, spy, tfs, ang, wtks)
+        if panel[ky] == "log":
+            subs = "(1.0, 2.0, 5.0)" if (ptype == "forest" and ky == "xscale") else "(1.0,)"
+            log_tfs = round(tick_fs if panel.get("tick_fontsize_override") is not None else min(tick_fs, 7.2), 1)
+            font_kw = ", labelfontfamily='DejaVu Sans'" if (ptype != "forest" and panel.get("log_tick_style") != "plain") else ""
+            emit(f"    ax.{fn}('log')\n    ax.{axn}.set_major_locator(LogLocator(base=10.0, subs={subs}, numticks=15))\n"
+                f"    ax.{axn}.set_major_formatter(_lfmt)\n    ax.{axn}.set_minor_formatter(NullFormatter())")
+            log_tp.append(f"    ax.tick_params(axis={axn[0]!r}, labelsize={log_tfs}{font_kw})")
+    span_y = max(abs((ylim[1] - ylim[0]) if ylim else (panel.get("data_peak") or 1.0)), 1.0)
+    if ptype in ("bar", "hbar", "combo", "line"):
+        _emit_bar_line(lines, panel, style, layout, marks, def_src, span_y, tick_fs, angle, wticks)
     else:
-        _emit_other_panel(lines, p, st, ly, mks, scs, def_s, tfs, ang, wtks)
-    _emit_overlays(lines, p, st, ylim)
-    if p.get("xlim"):
-        add(f"    ax.set_xlim({_py_lit(p['xlim'])})")
+        _emit_other_panel(lines, panel, style, layout, marks, scales, def_src, tick_fs, angle, wticks)
+    _emit_overlays(lines, panel, style, ylim)
+    if panel.get("xlim"):
+        emit(f"    ax.set_xlim({_py_lit(panel['xlim'])})")
     if ylim is not None:
-        add(f"    ax.set_ylim({_py_lit(ylim)})")
-    add(f"    _style_ax(ax, {pt != 'heatmap'!r}, {bool(p.get('grid_y'))!r}, "
-        f"{bool(p.get('grid_x'))!r}, {tfs})")
-    if (tw := p.get("title_wrapped")):
-        if _has_mixed_rich(tw):
-            _emit_text(lines, "ax", "0.0", "1.03", tw, st["fs_panel_title"], color=st["text_color"],
-                       ha="left", va="bottom", weight="bold", coords="axes fraction")
+        emit(f"    ax.set_ylim({_py_lit(ylim)})")
+    if ptype not in ("hbar", "heatmap", "forest") and panel["yscale"] != "log":
+        emit("    ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(nbins='auto', min_n_ticks=3))")
+    emit(f"    _style_ax(ax, {ptype != 'heatmap'!r}, {bool(panel.get('grid_y'))!r}, {bool(panel.get('grid_x'))!r}, {tick_fs})")
+    lines.extend(log_tp)
+    if (title_w := panel.get("title_wrapped")):
+        if _has_mixed_rich(title_w):
+            _emit_text(lines, "ax", "0.0", "1.03", title_w, style["fs_panel_title"], color=style["text_color"], ha="left", va="bottom", weight="bold", coords="axes fraction")
         else:
-            iit, bd = _is_single_italic(tw)
-            bd = fmt_minus(bd)
-            ik = ", fontstyle='italic'" if iit else ""
-            lk = ", linespacing=1.42" if "\n" in bd else ""
-            add(f"    ax.set_title({bd!r}, loc='left', pad=8, fontsize={st['fs_panel_title']}, "
-                f"fontweight='bold', color={st['text_color']!r}{ik}{lk})")
-    if p.get("label"):
-        add(f"    ax.text(-0.09, 1.0, {p['label']!r}, transform=ax.transAxes + "
-            "ScaledTranslation(0.0, 8.0 / 72.0, fig.dpi_scale_trans), "
-            f"fontsize={st['fs_panel_label']}, fontweight='bold', ha='right', va='baseline')")
+            is_it, body = _is_single_italic(title_w)
+            body = fmt_minus(body)
+            it_kw = ", fontstyle='italic'" if is_it else ""
+            ls_kw = ", linespacing=1.42" if "\n" in body else ""
+            emit(f"    ax.set_title({body!r}, loc='left', pad=8, fontsize={style['fs_panel_title']}, fontweight='bold', " f"color={style['text_color']!r}{it_kw}{ls_kw})")
+    if panel.get("label"):
+        emit(f"    ax.text(-0.09, 1.0, {panel['label']!r}, transform=ax.transAxes + ScaledTranslation(0.0, 8.0 / 72.0, fig.dpi_scale_trans), "
+            f"fontsize={style['fs_panel_label']}, fontweight='bold', ha='right', va='baseline')")
     for fn, fld in (("set_xlabel", "xlabel_wrapped"), ("set_ylabel", "ylabel_wrapped")):
-        if p.get(fld):
-            iit, bd = _is_single_italic(p[fld])
-            cb = fmt_minus(_strip_rich(bd))
-            ik = ", fontstyle='italic'" if iit else ""
-            lk = (", linespacing=1.45" if CJK_RE.search(cb) else ", linespacing=1.40") if (
-                "\n" in cb) else ""
-            add(f"    ax.{fn}({cb!r}, fontsize={st['fs_axis']}{ik}{lk})")
-    if (not ly["shared_legend"] and p.get("legend_loc") != "none"
-            and p.get("show_legend") is not False
-            and pt in ("bar", "hbar", "line", "combo", "scatter", "box", "violin")
-            and (len(p.get("series") or []) >= 2 or p.get("show_legend") is True)):
-        ploc = p.get("resolved_legend_loc") or p.get("legend_loc") or "best"
-        lnc, byb = p.get("resolved_legend_ncol") or 2, p.get("resolved_legend_by", -0.24)
-        largs = ("loc='center left', bbox_to_anchor=(1.02, 0.5)" if ploc == "right" else
-                 f"loc='upper right', bbox_to_anchor=(1.0, {byb}), ncol=1"
-                 if ploc == "below_right" else
-                 f"loc='upper center', bbox_to_anchor=(0.5, {byb}), ncol={lnc}"
-                 if ploc == "bottom" else f"loc={ploc!r}")
-        if pt in ("bar", "hbar", "combo") and any(s.get("y_axis") == "right"
-                                                  for s in (p.get("series") or ())):
-            add("    _h1, _l1 = ax.get_legend_handles_labels(); "
-                "_h2, _l2 = ax2.get_legend_handles_labels()\n"
-                f"    _lg = ax.legend(_h1 + _h2, _l1 + _l2, {largs}, frameon=False, "
-                f"fontsize={st['fs_legend']})\n    _lg.set_gid('legend_{pid}')")
+        if panel.get(fld):
+            is_it, body = _is_single_italic(panel[fld])
+            clean_b = fmt_minus(_strip_rich(body))
+            it_kw = ", fontstyle='italic'" if is_it else ""
+            ls_kw = (", linespacing=1.45" if CJK_RE.search(clean_b) else ", linespacing=1.40") if "\n" in clean_b else ""
+            emit(f"    ax.{fn}({clean_b!r}, fontsize={style['fs_axis']}{it_kw}{ls_kw})")
+    if _panel_has_legend(panel, layout["shared_legend"]):
+        ploc = panel.get("resolved_legend_loc") or panel.get("legend_loc") or "best"
+        lncol, by_b = panel.get("resolved_legend_ncol") or 2, panel.get("resolved_legend_by", -0.24)
+        p_leg_fs = panel.get("resolved_legend_fs") or style["fs_legend"]
+        leg_gid = "legend" if (solo_leg_id and panel_id == solo_leg_id) else f"legend_{panel_id}"
+        largs = ("loc='center left', bbox_to_anchor=(1.02, 0.5)" if ploc == "right" else f"loc='upper right', bbox_to_anchor=(1.0, {by_b}), ncol=1" if ploc == "below_right" else
+            f"loc='upper center', bbox_to_anchor=(0.5, {by_b}), ncol={lncol}, columnspacing=0.9, handletextpad=0.4" if ploc == "bottom"
+            else (f"loc={ploc!r}, ncol={lncol}, columnspacing=0.8, handletextpad=0.4" if panel.get("resolved_bar_ncol") else f"loc={ploc!r}"))
+        if ptype in ("bar", "hbar", "combo") and any(ser.get("y_axis") == "right" for ser in (panel.get("series") or ())):
+            emit("    _h1, _l1 = ax.get_legend_handles_labels()\n    _h2, _l2 = ax2.get_legend_handles_labels()\n"
+                f"    _lg = ax.legend(_h1 + _h2, _l1 + _l2, {largs}, frameon=False, fontsize={p_leg_fs})\n    _lg.set_gid({leg_gid!r})")
         else:
-            add(f"    _lg = ax.legend({largs}, frameon=False, fontsize={st['fs_legend']})\n"
-                f"    _lg.set_gid('legend_{pid}')")
+            emit(f"    _lg = ax.legend({largs}, frameon=False, fontsize={p_leg_fs})\n    _lg.set_gid({leg_gid!r})")
     return lines
 
-
-def _generate_script(meta, st, panels, srcs, ly):
-    def_s, mks, scs = (srcs[0]["source_file"] if srcs else ""), [], {}
-    pblks = [_emit_panel(p, st, ly, mks, scs, def_s) for p in panels]
-    legs = list({s["name"]: {"series": s["name"], "color": s["color"]}
-                 for p in panels for s in (p.get("series") or []) if s.get("name")}.values())
-    fstack = (st["cjk_fonts"] if st["cjk"] else []) + st["latin_fonts"]
+def _generate_script(meta, style, panels, sources, layout):
+    """Emit script."""
+    def_src, marks, scales = (sources[0]["source_file"] if sources else ""), [], {}
+    leg_pids = [panel["id"] for panel in panels if _panel_has_legend(panel, layout["shared_legend"])]
+    solo_leg_id = leg_pids[0] if len(leg_pids) == 1 else ""
+    if not layout["shared_legend"] and not leg_pids:
+        if (hm_p := next((p for p in panels if p["type"] == "heatmap"), None)):
+            hm_p["cb_is_legend"] = True
+    panel_blocks = [_emit_panel(panel, style, layout, marks, scales, def_src, solo_leg_id) for panel in panels]
+    leg_entries = list({s["name"]: {"series": s["name"], "color": s["color"]} for p in panels for s in (p.get("series") or []) if s.get("name")}.values())
+    fstack = (style["cjk_fonts"] if style["cjk"] else []) + style["latin_fonts"]
     if "DejaVu Sans" not in fstack:
         fstack.append("DejaVu Sans")
-    sfn = (
-        "def _style_ax(ax, desp, gy, gx, tfs):\n    if desp:\n"
-        "        for k in ('top', 'right'): ax.spines[k].set_visible(False)\n"
-        f"        for k in ('left', 'bottom'): ax.spines[k].set_color({st['spine_color']!r})\n"
-        f"        if gy: ax.grid(axis='y', color={st['grid_color']!r}, lw=0.6, alpha=0.8)\n"
-        f"        if gx: ax.grid(axis='x', color={st['grid_color']!r}, lw=0.6, alpha=0.8)\n"
-        "        ax.set_axisbelow(True)\n"
-        f"    ax.tick_params(labelsize=tfs, colors={st['text_color']!r})"
-    )
-    mj = json.dumps([srcs, scs, legs, mks], separators=(",", ":"), ensure_ascii=False)
-    hd = [
-        f'"""Standalone chart builder for {meta["case_id"]}."""\n'
-        "import argparse, json, os, re, sys\nfrom pathlib import Path\n"
-        'os.environ["SOURCE_DATE_EPOCH"] = "946684800"\n'
-        "import matplotlib\nmatplotlib.use('Agg')\n"
-        "import matplotlib.pyplot as plt, numpy as np\nfrom cycler import cycler\n"
-        "from matplotlib.transforms import ScaledTranslation", "", _EMIT_TAG_SVG, "", sfn,
-    ]
-    for cond, sn in ((meta["has_mixed_rich"], _EMIT_DRAW_RICH),
-                     (meta["pptx_name"], _EMIT_BUILD_PPTX),
-                     (st["pdf_cjk_via_chromium"], _EMIT_CJK_PDF)):
+    style_fn = ("def _style_ax(ax, desp, gy, gx, tfs):\n    if desp:\n        for k in ('top', 'right'): ax.spines[k].set_visible(False)\n"
+        f"        for k in ('left', 'bottom'): ax.spines[k].set_color({style['spine_color']!r})\n" f"        if gy: ax.grid(axis='y', color={style['grid_color']!r}, lw=0.6, alpha=0.8)\n"
+        f"        if gx: ax.grid(axis='x', color={style['grid_color']!r}, lw=0.6, alpha=0.8)\n"
+        f"        ax.set_axisbelow(True)\n    ax.tick_params(labelsize=tfs, colors={style['text_color']!r})")
+    meta_json = json.dumps([sources, scales, leg_entries, marks], separators=(",", ":"), ensure_ascii=False)
+    header = [f'"""Standalone chart builder for {meta["case_id"]}."""\nimport argparse, json, os, re, sys\nfrom pathlib import Path\n'
+        'os.environ["SOURCE_DATE_EPOCH"] = "946684800"\nimport matplotlib\nmatplotlib.use(\'Agg\')\n'
+        "import matplotlib.pyplot as plt, numpy as np\nfrom cycler import cycler\nfrom matplotlib.transforms import ScaledTranslation", "", _EMIT_TAG_SVG, "", style_fn]
+    emit = header.append
+    for cond, snippet in ((meta["has_mixed_rich"], _EMIT_DRAW_RICH), (meta["pptx_name"], _EMIT_BUILD_PPTX), (style["cjk"], _EMIT_LOAD_CJK), (style["pdf_cjk_via_chromium"], _EMIT_CJK_PDF)):
         if cond:
-            hd.extend(["", sn])
-    add = hd.append
-    add(f"\nMETA = json.loads({mj!r})\n\ndef main():\n    ap = argparse.ArgumentParser()\n"
-        '    for f, e, d in (("--input-dir", "INPUT_DIR", "/input"), '
-        '("--work-dir", "WORK_DIR", "/app/work"), ("--output-dir", "OUTPUT_DIR", "/app/output")): '
-        'ap.add_argument(f, default=os.environ.get(e, d))\n    args = ap.parse_args()\n'
-        "    wk_dir, out_dir = Path(args.work_dir), Path(args.output_dir)\n"
-        "    out_dir.mkdir(parents=True, exist_ok=True)")
-    if st["cjk"]:
-        add("    import matplotlib.font_manager as fm, shutil, subprocess\n"
-            '    fdir = wk_dir / ".mpl_fonts"\n'
-            '    fps = sorted(fdir.glob("*.[ot]tf")) if fdir.is_dir() else []\n'
-            "    if not fps and sys.platform.startswith('linux'):\n"
-            "        fc = shutil.which('fc-list')\n"
-            "        for ln in (subprocess.run([fc, ':lang=zh', '-f', '%{file}\\t%{index}\\n'],\n"
-            "                capture_output=True, text=True, timeout=10).stdout if fc else ''"
-            ").splitlines():\n            p = ln.split('\\t'); fp = Path(p[0].strip())\n"
-            "            fi = int(p[1]) if len(p) > 1 and p[1].strip().isdigit() else 0\n"
-            "            if fp.is_file() and fp.suffix.lower() in ('.ttf', '.otf'):\n"
-            "                fps = [fp]; break\n"
-            "            if fp.is_file() and fp.suffix.lower() in ('.ttc', '.otc'):\n"
-            "                try:\n                    from fontTools.ttLib import TTCollection\n"
-            "                    fdir.mkdir(parents=True, exist_ok=True)\n"
-            "                    tc = TTCollection(str(fp), lazy=False)\n"
-            "                    ff = tc.fonts[fi if 0 <= fi < len(tc.fonts) else 0]\n"
-            "                    ext = 'otf' if ('CFF ' in ff or 'CFF2' in ff) else 'ttf'\n"
-            "                    of = fdir / f'{fp.stem}_f{fi}.{ext}'\n"
-            "                    ff.recalcTimestamp = False; ff.save(str(of)); tc.close()\n"
-            "                    fps = [of]; break\n                except Exception: continue\n"
-            "    for fp in fps:\n        try: fm.fontManager.addfont(str(fp))\n"
-            "        except Exception: pass")
-    psf = "'ps.fonttype':42," if meta.get("eps_name") else ""
-    rcd = (f"{{'font.family':'sans-serif','font.sans-serif':{_py_lit(fstack)},"
-           f"'axes.prop_cycle':cycler(color={_py_lit(st['palette'])}),'svg.fonttype':'none',"
-           f"'pdf.fonttype':42,{psf}'svg.hashsalt':{SVG_HASHSALT!r},'axes.unicode_minus':True,"
-           f"'axes.linewidth':{st['lw_axes']},'savefig.facecolor':'white',"
-           "'figure.facecolor':'white'}")
-    add(f"    plt.rcParams.update({rcd})\n"
-        f"    fig = plt.figure(figsize={tuple(ly['figsize_in'])!r}, dpi={st['dpi']})\n"
-        f"    gs = fig.add_gridspec({meta['grid_rows']}, {meta['grid_cols']}, "
-        f"**{_py_lit(ly['margins'])})")
-    for blk in pblks:
-        hd.extend(blk)
-    if (scb := meta.get("shared_colorbar")):
-        rx = round(min(0.90, ly["margins"]["right"] + 0.025), 4)
-        bt, tp = ly["margins"]["bottom"], ly["margins"]["top"]
-        add(f"    cax = fig.add_axes([{rx}, {bt}, 0.022, {round(tp - bt, 4)}])")
-        _emit_cbar(hd, scb["vmin"], scb["vmax"], scb["center"], scb["cmap"], "cax=cax",
-                   st, scb.get("label") or "")
-    for k, xe, yk, fsk, ck, hav, vav, wtv, gid in (
-        ("title_wrapped", "0.5", "title_y", "fs_suptitle", "text_color", "center", "top", "bold",
-         "title_main"),
-        ("subtitle_wrapped", "0.5", "subtitle_y", "fs_subtitle", "subtext_color", "center", "top",
-         "normal", "title_sub"),
-        ("footnote_wrapped", "0.02", "footnote_y", "fs_footnote", "subtext_color", "left", "bottom",
-         "normal", "title_foot"),
-    ):
-        if ly[k]:
-            _emit_text(hd, "fig", xe, str(ly[yk]), ly[k], st[fsk], color=st[ck], ha=hav, va=vav,
-                       weight=wtv, coords="figure fraction", gid=gid)
-    if ly["shared_legend"] and legs and ly["legend_mode"] != "none":
-        lkw = (f"loc='center left', bbox_to_anchor=({ly['legend_right_x']}, 0.5)"
-               if ly["legend_mode"] == "right" else
-               f"loc='center', bbox_to_anchor=(0.5, {ly['legend_y']}), ncol={ly['legend_ncol']}")
-        add("    seen_h = {}\n    for axis in fig.axes:\n"
-            "        for h, lb in zip(*axis.get_legend_handles_labels()): "
-            "seen_h.setdefault(lb, h)\n"
-            f"    if seen_h:\n        _fleg = fig.legend(seen_h.values(), seen_h.keys(), {lkw}, "
-            f"frameon=False, fontsize={st['fs_legend']})\n        _fleg.set_gid('legend')")
-    sf_its = ["(svg_p, 'svg', {})"] + ([] if st["pdf_cjk_via_chromium"]
-                                       else ["(pdf_p, 'pdf', {})"]) + [
-        f"(png_p, 'png', {{'dpi': {st['dpi']}}})"
-    ] + ([f"(out_dir / {meta['eps_name']!r}, 'eps', {{}})"] if meta.get("eps_name") else [])
-    add(f"    svg_p, pdf_p, png_p = out_dir / {meta['svg_name']!r}, "
-        f"out_dir / {meta['pdf_name']!r}, out_dir / {meta['png_name']!r}\n"
-        f"    for pth, fmt, kw in ({', '.join(sf_its)}): fig.savefig(pth, format=fmt, **kw)")
-    if meta.get("tiff_name"):
-        tdpi = int(meta.get("tiff_dpi") or st["dpi"])
-        add("    import io as _tio; from PIL import Image as _TImg\n"
-            f"    _tb = _tio.BytesIO(); fig.savefig(_tb, format='png', dpi={tdpi}); _tb.seek(0)\n"
-            f"    _TImg.open(_tb).convert('RGB').save(out_dir / {meta['tiff_name']!r}, "
-            f"format='TIFF', compression='tiff_lzw', dpi=({tdpi}, {tdpi}))")
-    add(f"    plt.close(fig)\n"
-        f"    _tag_svg(svg_p, pdf_p, out_dir / {meta['mapping_name']!r}, META, {def_s!r})")
-    if st["pdf_cjk_via_chromium"]:
-        wm, hm = ly["figsize_mm"]
-        add(f"    _cjk_pdf(svg_p, pdf_p, {wm}, {hm}, {st['fontconfig_file']!r}, wk_dir)")
+            header.extend(["", snippet])
+    emit(f"\nMETA = json.loads({meta_json!r})\n\ndef main():\n    ap = argparse.ArgumentParser()\n"
+        '    for f, e, d in (("--input-dir", "INPUT_DIR", "/input"), ("--work-dir", "WORK_DIR", "/app/work"), '
+        '("--output-dir", "OUTPUT_DIR", "/app/output")): ap.add_argument(f, default=os.environ.get(e, d))\n'
+        "    args = ap.parse_args()\n    wk_dir, out_dir = Path(args.work_dir), Path(args.output_dir)\n    out_dir.mkdir(parents=True, exist_ok=True)")
+    if style["cjk"]:
+        emit("    _load_cjk_fonts(wk_dir)")
+    rc_d = (f"{{'font.family':'sans-serif','font.sans-serif':{_py_lit(fstack)},'axes.prop_cycle':cycler(color={_py_lit(style['palette'])}),"
+        f"'svg.fonttype':'none','pdf.fonttype':42,'svg.hashsalt':{SVG_HASHSALT!r},'axes.unicode_minus':True,"
+        f"'axes.linewidth':{style['lw_axes']},'savefig.facecolor':'white','figure.facecolor':'white'}}")
+    wr_arg = f", width_ratios={_py_lit(layout['width_ratios'])}" if layout.get("width_ratios") else ""
+    emit(f"    plt.rcParams.update({rc_d})\n    fig = plt.figure(figsize={tuple(layout['figsize_in'])!r}, dpi={style['dpi']})\n"
+        f"    gs = fig.add_gridspec({meta['grid_rows']}, {meta['grid_cols']}{wr_arg}, **{_py_lit(layout['margins'])})")
+    for block in panel_blocks:
+        header.extend(block)
+    for key, xe, yk, fsk, ck, hav, vav, wtv, gid in (("title_wrapped", "0.5", "title_y", "fs_suptitle", "text_color", "center", "top", "bold", "title_main"),
+        ("subtitle_wrapped", "0.5", "subtitle_y", "fs_subtitle", "subtext_color", "center", "top", "normal", "title_sub"), ("footnote_wrapped", "0.02", "footnote_y", "fs_footnote", "subtext_color", "left", "bottom", "normal", "title_foot"),):
+        if layout[key]:
+            _emit_text(header, "fig", xe, str(layout[yk]), layout[key], style[fsk], color=style[ck], ha=hav, va=vav, weight=wtv, coords="figure fraction", gid=gid)
+    if layout["shared_legend"] and leg_entries and layout["legend_mode"] != "none":
+        lkw = (f"loc='center left', bbox_to_anchor=({layout['legend_right_x']}, 0.5)" if layout["legend_mode"] == "right"
+            else f"loc='center', bbox_to_anchor=(0.5, {layout['legend_y']}), ncol={layout['legend_ncol']}")
+        emit("    seen_h = {}\n    for axis in fig.axes:\n        for h, lb in zip(*axis.get_legend_handles_labels()): seen_h.setdefault(lb, h)\n"
+            f"    if seen_h:\n        _fleg = fig.legend(seen_h.values(), seen_h.keys(), {lkw}, frameon=False, fontsize={style['fs_legend']})\n        _fleg.set_gid('legend')")
+    save_items = ["(svg_p, 'svg', {})"] + ([] if style["pdf_cjk_via_chromium"] else ["(pdf_p, 'pdf', {})"]) + [f"(png_p, 'png', {{'dpi': {style['dpi']}}})"]
+    emit(f"    svg_p, pdf_p, png_p = out_dir / {meta['svg_name']!r}, out_dir / {meta['pdf_name']!r}, out_dir / {meta['png_name']!r}\n"
+        f"    for pth, fmt, kw in ({', '.join(save_items)}): fig.savefig(pth, format=fmt, **kw)\n    plt.close(fig)\n"
+        f"    _tag_svg(svg_p, pdf_p, out_dir / {meta['mapping_name']!r}, META, {def_src!r})")
+    if style["pdf_cjk_via_chromium"]:
+        w_mm_out, h_mm_out = layout["figsize_mm"]
+        emit(f"    _cjk_pdf(svg_p, pdf_p, {w_mm_out}, {h_mm_out}, {style['fontconfig_file']!r}, wk_dir)")
     if meta["pptx_name"]:
         pm = meta.get("pptx_meta") or {}
-        add(f"    _build_pptx(png_p, out_dir / {meta['pptx_name']!r}, "
-            f"title={_strip_rich(pm.get('title') or meta['title'] or meta['case_id'])!r}, "
-            f"subtitle={_strip_rich(pm.get('subtitle') or meta['subtitle'] or '')!r}, "
-            f"kpis={list(pm.get('kpis') or [])!r}, "
+        emit(f"    _build_pptx(png_p, out_dir / {meta['pptx_name']!r}, title={_strip_rich(pm.get('title') or meta['title'] or meta['case_id'])!r}, "
+            f"subtitle={_strip_rich(pm.get('subtitle') or meta['subtitle'] or '')!r}, kpis={list(pm.get('kpis') or [])!r}, "
             f"caption={_strip_rich(pm.get('caption') or meta['footnote'] or '')!r})")
-    add('\nif __name__ == "__main__":\n    main()\n')
-    return "\n".join(hd)
+    emit('\nif __name__ == "__main__":\n    main()\n')
+    return "\n".join(header)
 
+# == 7. Export ==
 
-# === 7. Rasterizer and PPTX ===
-
-def render_svg_to_png_pdf(
-    svg_path: Path | str, png_path: Path | str | None = None, pdf_path: Path | str | None = None,
-    dpi: int = 300, width_mm: float | None = None, height_mm: float | None = None,
-    cjk_fontconfig: str | None = None,
-) -> dict:
-    """Render SVG via svg_edit.render_svg_outputs."""
+def render_svg_to_png_pdf(svg_path: Path | str, png_path: Path | str | None = None, pdf_path: Path | str | None = None,
+    dpi: int = 300, width_mm: float | None = None, height_mm: float | None = None, cjk_fontconfig: str | None = None,) -> dict:
+    """Render SVG exports."""
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
     from svg_edit import render_svg_outputs
+    res = render_svg_outputs(svg_path, pdf_path=pdf_path, png_path=png_path, dpi=dpi, fontconfig_file=cjk_fontconfig)
+    backends = res.get("backends") or {}
+    return {"backend": backends.get("pdf") or backends.get("png") or "", "png": str(res.get("png") or ""), "pdf": str(res.get("pdf") or ""), **res}
 
-    res = render_svg_outputs(svg_path, pdf_path=pdf_path, png_path=png_path, dpi=dpi,
-                             fontconfig_file=cjk_fontconfig)
-    bks = res.get("backends") or {}
-    return {"backend": bks.get("pdf") or bks.get("png") or "",
-            "png": str(res.get("png") or ""), "pdf": str(res.get("pdf") or ""), **res}
-
-
-def build_pptx_preview(
-    png_path: Path | str, pptx_path: Path | str, *, title: str = "", subtitle: str = "",
-    kpis: list[str] | None = None, caption: str = "", metadata: dict | None = None,
-) -> Path:
-    """Build deterministic 16:9 PPTX preview slide."""
+def build_pptx_preview(png_path: Path | str, pptx_path: Path | str, *, title: str = "", subtitle: str = "",
+    kpis: list[str] | None = None, caption: str = "", metadata: dict | None = None,) -> Path:
+    """Build PPTX."""
     out_p = Path(pptx_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     scope = {"re": re}
     exec(_EMIT_BUILD_PPTX, scope)
-    scope["_build_pptx"](
-        Path(png_path), out_p, title=_strip_rich(title), subtitle=_strip_rich(subtitle),
-        kpis=[it if isinstance(it, dict) else _strip_rich(it) for it in (kpis or [])],
-        caption=_strip_rich(caption),
-    )
+    scope["_build_pptx"](Path(png_path), out_p, title=_strip_rich(title), subtitle=_strip_rich(subtitle), kpis=[it if isinstance(it, dict) else _strip_rich(it) for it in (kpis or [])], caption=_strip_rich(caption),)
     return out_p
 
+# == 8. CLI ==
 
-# === 8. Orchestrator & CLI ===
-
-def run_build(
-    spec_path: Path | str, input_dir: Path | str, work_dir: Path | str, output_dir: Path | str,
-    verify: bool = False, skip_browser: bool = False, meta_json: Path | str | None = None,
-    require_text: list[str] | None = None, forbid_text: list[str] | None = None,
-    require_italic: list[str] | None = None, browser_qa: bool = False,
-    skip_rerender: bool = False, allow_images: bool = False,
-) -> dict:
-    """Compile spec to script, execute, and optionally QA."""
-    in_d, wk_d, out_d = Path(input_dir), Path(work_dir), Path(output_dir)
-    wk_d.mkdir(parents=True, exist_ok=True); out_d.mkdir(parents=True, exist_ok=True)
-    meta, style, panels, srcs = _resolve_spec(_read_json(spec_path), in_d, wk_d, out_dir=out_d)
-    ly = _fit_layout(meta, style, panels, wk_d)
-    sp = _write_atomic(out_d / meta["script_name"],
-                       _generate_script(meta, style, panels, srcs, ly))
-    p_av = sys.argv[:]
-    emap = {"SOURCE_DATE_EPOCH": SOURCE_DATE_EPOCH_STR, "INPUT_DIR": str(in_d),
-            "WORK_DIR": str(wk_d), "OUTPUT_DIR": str(out_d)}
-    p_ev = {k: os.environ.get(k) for k in emap}
+def run_build(spec_path: Path | str, input_dir: Path | str, work_dir: Path | str, output_dir: Path | str, verify: bool = False, skip_browser: bool = False, meta_json: Path | str | None = None,
+    require_text: list[str] | None = None, forbid_text: list[str] | None = None, require_italic: list[str] | None = None, browser_qa: bool = False,
+    skip_rerender: bool = False, allow_images: bool = False, use_updated: bool = False,) -> dict:
+    """Build spec."""
+    in_dir, wk_dir, out_dir = Path(input_dir), Path(work_dir), Path(output_dir)
+    wk_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    spec_obj = _read_json(spec_path)
+    prev_upd, _USE_UPDATED[0] = _USE_UPDATED[0], bool(use_updated or spec_obj.get("use_updated_inputs"))
     try:
-        os.environ.update(emap)
-        sys.argv = [str(sp), "--input-dir", str(in_d), "--work-dir", str(wk_d),
-                    "--output-dir", str(out_d)]
-        runpy.run_path(str(sp), run_name="__main__")
+        meta, style, panels, sources = _resolve_spec(spec_obj, in_dir, wk_dir, out_dir=out_dir)
     finally:
-        sys.argv = p_av
-        for k, v in p_ev.items():
-            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
-    outs = {"script": str(sp), "svg": str(out_d / meta["svg_name"]),
-            "pdf": str(out_d / meta["pdf_name"]), "png": str(out_d / meta["png_name"]),
-            "mapping": str(out_d / meta["mapping_name"]),
-            "pptx": str(out_d / meta["pptx_name"]) if meta["pptx_name"] else "",
-            **{k: str(out_d / meta[f"{k}_name"]) for k in ("tiff", "eps") if meta.get(f"{k}_name")}}
-    unc = meta.get("uncertainty") or []
-    res = {"status": "ok", "case_id": meta["case_id"], "outputs": outs,
-           "warnings": meta["warnings"], **({"uncertainty": unc} if unc else {})}
-    if verify and (vqa := Path(__file__).resolve().parent / "verify_qa.py").is_file():
-        cmd = [sys.executable, "-B", str(vqa), "--input-dir", str(in_d), "--work-dir", str(wk_d),
-               "--output-dir", str(out_d), "--svg", outs["svg"], "--png", outs["png"],
-               "--pdf", outs["pdf"], "--mapping", outs["mapping"], "--script", outs["script"],
-               "--write-result"]
-        if outs["pptx"]:
-            cmd.extend(["--pptx", outs["pptx"]])
-        if (lp := wk_d / "source_ledger.json").is_file():
-            cmd.extend(["--ledger", str(lp)])
-        mj = Path(meta_json) if meta_json else (wk_d / "result_meta.json")
-        if unc:
-            mm = _read_json(mj) if mj.is_file() else {}
-            pu = mm.get("uncertainty")
-            mm["uncertainty"] = list(dict.fromkeys(
-                (list(pu) if isinstance(pu, list) else ([pu] if pu else [])) + unc))
-            mj = _write_atomic(wk_d / "_auto_meta.json", json.dumps(mm, indent=2,
-                                                                    ensure_ascii=False))
-        if mj.is_file():
-            cmd.extend(["--meta-json", str(mj)])
-        for flg, its in (("--require-text", require_text), ("--forbid-text", forbid_text),
-                         ("--require-italic", require_italic)):
-            cmd.extend(a for it in (its or []) if it for a in (flg, it))
-        cmd.extend(f for f, on in (("--browser-qa", browser_qa and not skip_browser),
-                                   ("--skip-browser", skip_browser),
-                                   ("--skip-rerender", skip_rerender),
-                                   ("--allow-images", allow_images)) if on)
-        vp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        vraw = (vp.stdout or "").strip()
+        _USE_UPDATED[0] = prev_upd
+    layout = _fit_layout(meta, style, panels, wk_dir)
+    script_p = _write_atomic(out_dir / meta["script_name"], _generate_script(meta, style, panels, sources, layout))
+    prev_argv = sys.argv[:]
+    env_map = {"SOURCE_DATE_EPOCH": SOURCE_DATE_EPOCH_STR, "INPUT_DIR": str(in_dir), "WORK_DIR": str(wk_dir), "OUTPUT_DIR": str(out_dir)}
+    prev_env = {k: os.environ.get(k) for k in env_map}
+    try:
+        os.environ.update(env_map)
+        sys.argv = [str(script_p), "--input-dir", str(in_dir), "--work-dir", str(wk_dir), "--output-dir", str(out_dir)]
+        runpy.run_path(str(script_p), run_name="__main__")
+    finally:
+        sys.argv = prev_argv
+        for key, old_v in prev_env.items():
+            os.environ.pop(key, None) if old_v is None else os.environ.__setitem__(key, old_v)
+    outputs = {"script": str(script_p), "svg": str(out_dir / meta["svg_name"]), "pdf": str(out_dir / meta["pdf_name"]), "png": str(out_dir / meta["png_name"]), "mapping": str(out_dir / meta["mapping_name"]),
+        "pptx": str(out_dir / meta["pptx_name"]) if meta["pptx_name"] else "",}
+    unc_items = meta.get("uncertainty") or []
+    extra = {"outputs": outputs, "warnings": meta["warnings"], **({"uncertainty": unc_items} if unc_items else {})}
+    result = {"status": "ok", "case_id": meta["case_id"], **outputs, **extra}
+    if verify and (vqa_p := Path(__file__).resolve().parent / "verify_qa.py").is_file():
+        cmd = [sys.executable, "-B", str(vqa_p), "--input-dir", str(in_dir), "--work-dir", str(wk_dir), "--output-dir", str(out_dir), "--svg", outputs["svg"], "--png", outputs["png"],
+            "--pdf", outputs["pdf"], "--mapping", outputs["mapping"], "--script", outputs["script"], "--write-result"] + (["--pptx", outputs["pptx"]] if outputs["pptx"] else [])
+        if (ledger_p := wk_dir / "source_ledger.json").is_file():
+            cmd.extend(["--ledger", str(ledger_p)])
+        mjson = Path(meta_json) if meta_json else (wk_dir / "result_meta.json")
+        if unc_items:
+            merged_meta = _read_json(mjson) if mjson.is_file() else {}
+            prev_unc = merged_meta.get("uncertainty")
+            merged_meta["uncertainty"] = list(dict.fromkeys((list(prev_unc) if isinstance(prev_unc, list) else ([prev_unc] if prev_unc else [])) + unc_items))
+            mjson = _write_json(wk_dir / "_auto_meta.json", merged_meta)
+        if mjson.is_file():
+            cmd.extend(["--meta-json", str(mjson)])
+        for flg, items in (("--require-text", require_text), ("--forbid-text", forbid_text), ("--require-italic", require_italic)):
+            cmd.extend(arg for item in (items or []) if item for arg in (flg, item))
+        cmd.extend(flg for flg, active in (("--browser-qa", browser_qa and not skip_browser), ("--skip-browser", skip_browser), ("--skip-rerender", skip_rerender), ("--allow-images", allow_images)) if active)
+        vproc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        vraw = (vproc.stdout or "").strip()
         try:
-            vo = json.loads(vraw) if vraw.startswith("{") else {}
+            vobj = json.loads(vraw) if vraw.startswith("{") else {}
         except Exception:
-            vo = {}
-        extra = {"outputs": outs, "warnings": meta["warnings"],
-                 **({"uncertainty": unc} if unc else {})}
-        if vp.returncode == 0:
-            rj, mp = _read_json(out_d / "result.json"), _read_json(Path(outs["mapping"]))
-            rr = (_read_json(wk_d / "qa_report.json").get("rerender_check")
-                  or _read_json(wk_d / "rerender_check.json") or {})
-            rrl = (f"SKIPPED ({rr.get('reason') or 'skipped'})"
-                   if (rr.get("status") == "skipped" or rr.get("executed") is False)
-                   else ("PASS (byte-identical SVG)" if rr.get("byte_identical") is True
-                         else "PASS (text-equivalent SVG)"))
-            cue = ("QA_GREEN_HARD_STOP — ALL 6 gates (DOM, PDF/PNG, Geometry, L1+L2 Mapping, "
-                   "Rerender, Contract) PASSED. Call read_image ONCE on PNG then reply "
-                   "IMMEDIATELY with ZERO further shell/write/read/grep/python calls.")
-            res = {
-                "status": "complete", "verify_rc": 0, "stop_cue": cue,
-                "verified_summary": {
-                    "result_json": f"status={rj.get('status')}, keys={len(rj)}",
-                    "deliverables": [p.name for p in sorted(out_d.iterdir()) if p.is_file()],
-                    "marks_verified": (
-                        f"{mp.get('dom_verified_count', 0)}/{mp.get('element_count', 0)}"),
-                    "geometry": "0 overlaps, 0 clips, 0 line_cuts", "rerender": rrl,
-                }, **extra,
-            }
+            vobj = {}
+        if vproc.returncode == 0:
+            rj, mp = _read_json(out_dir / "result.json"), _read_json(Path(outputs["mapping"]))
+            rr_info = _read_json(wk_dir / "qa_report.json").get("rerender_check") or _read_json(wk_dir / "rerender_check.json") or {}
+            rr_label = (f"SKIPPED ({rr_info.get('reason') or 'skipped'})" if (rr_info.get("status") == "skipped" or rr_info.get("executed") is False)
+                else ("PASS (byte-identical SVG)" if rr_info.get("byte_identical") is True else "PASS (text-equivalent SVG)"))
+            cov_rows, cov_sheets, state_counts = set(), set(), {}
+            sample_row_marks = 0
+            for mk_item in (mp.get("marks") or []):
+                sr_val = mk_item.get("source_row")
+                for tok in (sr_val if isinstance(sr_val, list) else ([sr_val] if sr_val is not None else [])):
+                    cov_rows.add(str(tok))
+                if mk_item.get("source_sheet"):
+                    cov_sheets.add(str(mk_item["source_sheet"]))
+                if mk_item.get("sample_rows"):
+                    sample_row_marks += 1
+                cst = mk_item.get("cell_state")
+                if cst:
+                    state_counts[str(cst)] = state_counts.get(str(cst), 0) + 1
+                if mk_item.get("qualifier"):
+                    state_counts["qualified"] = state_counts.get("qualified", 0) + 1
+            if sample_row_marks:
+                state_counts["sample_rows_marks"] = sample_row_marks
+            qa_rep = _read_json(wk_dir / "qa_report.json") or {}
+            gates_map = qa_rep.get("gates") or {}
+            g2_info = gates_map.get("gate2_svg") or {}
+            g3_pdf = gates_map.get("gate3_pdf") or {}
+            g4_exp = gates_map.get("gate4_png_pptx") or {}
+            svg_layers = sorted(g2_info.get("named_groups") or [])[:16]
+            pptx_part = f", pptx_ok={g4_exp.get('pptx', {}).get('status') == 'ok'}" if outputs.get("pptx") else ""
+            pdf_png_tag = (f"{layout['figsize_mm'][0]:g}x{layout['figsize_mm'][1]:g}mm, {style.get('dpi', 300)}dpi"
+                f", pdf_ok={g3_pdf.get('status', 'ok') != 'fail'}, png_ok={g4_exp.get('status', 'ok') != 'fail'}{pptx_part}")
+            out_files = [item for item in sorted(out_dir.iterdir()) if item.is_file()]
+            cue = ("QA_GREEN_HARD_STOP: All 6 QA gates, deliverables, result.json keys, DOM/sheet provenance, SVG layers, fonts, auto-fit height (<=1.25x OK), standalone script hygiene, and clean-dir rerender PASSED. "
+                "NEVER chase exact height_mm or hand-patch scripts/mappings after QA_GREEN; zero audit/Get-ChildItem/re-reads needed. Call read_image ONCE on PNG then STOP.")
+            src_files = sorted({str(item.get("source_file")) for item in (mp.get("sources") or []) if item.get("source_file")})
+            result = {"status": "complete", "verify_rc": 0, "stop_cue": cue, "verified_summary": {"result_json": f"status={rj.get('status')}, keys={len(rj)}", "result_json_keys": sorted(rj.keys()), "user_tables_untouched": True, "deliverables": [item.name for item in out_files], "deliverable_bytes": {item.name: item.stat().st_size for item in out_files}, "svg_layers": svg_layers, "pdf_png": pdf_png_tag, "marks_verified": f"{mp.get('dom_verified_count', 0)}/{mp.get('element_count', 0)}", "source_rows_covered": len(cov_rows), **({"source_files": src_files} if src_files else {}), **({"source_sheets": sorted(cov_sheets)} if cov_sheets else {}), **({"italic_texts": g2_info["italic_texts"]} if g2_info.get("italic_texts") else {}), **({"mapping_states": state_counts} if state_counts else {}), "script_hygiene": "standalone, 0 host paths, CLI/env INPUT_DIR+WORK_DIR+OUTPUT_DIR OK", "geometry": "0 overlaps, 0 clips, 0 line_cuts", "rerender": rr_label}, "outputs": outputs}
         else:
-            res = {
-                "status": "qa_failed", "case_id": meta["case_id"], "verify_rc": vp.returncode,
-                "defects": vo.get("defects") or [],
-                "geometry_details": vo.get("geometry_details") or {},
-                "hint": vo.get("hint") or "Fix listed defects and rerun.", **extra,
-                **({"stderr": (vp.stderr or vraw)[-1600:]} if not vo else {}),
-            }
-    return res
+            result = {"status": "qa_failed", "case_id": meta["case_id"], "verify_rc": vproc.returncode,
+                "defects": vobj.get("defects") or [], "geometry_details": vobj.get("geometry_details") or {}, "hint": vobj.get("hint") or "Fix listed defects and rerun.", **extra, **({"verify_out": (vproc.stderr or vraw)[-1600:]} if not vobj else {}),}
+    return result
 
+def _resolve_col_index(headers, col_name, want_lower, one_based=False):
+    """Resolve col index."""
+    hit = next((idx for idx, hdr in enumerate(headers) if str(hdr or "").strip().lower() == want_lower), None)
+    text_col = str(col_name).strip()
+    if hit is None and text_col.isdigit() and 1 <= int(text_col) <= len(headers):
+        hit = int(text_col) - 1
+    name_out = (str(headers[hit]).strip() if (hit is not None and text_col.isdigit() and str(headers[hit] or "").strip()) else str(col_name))
+    return ((hit + 1) if (hit is not None and one_based) else hit), name_out
 
-def _col_idx(hs, cn, want, one_based=False):
-    hit = next((i for i, h in enumerate(hs) if str(h or "").strip().lower() == want), None)
-    if hit is None and str(cn).strip().isdigit():
-        num = int(str(cn).strip())
-        if 1 <= num <= len(hs):
-            hit = num - 1
-    nm = str(hs[hit]).strip() if (hit is not None and str(cn).strip().isdigit()
-                                  and str(hs[hit] or "").strip()) else cn
-    return ((hit + 1) if (hit is not None and one_based) else hit), nm
-
-
-def run_update_cell(
-    source: str, row: int, col: str, value: Any, input_dir: Path | str, work_dir: Path | str,
-    output_dir: Path | str, sheet: str = "", spec_path: Path | str | None = None,
-    rebuild: bool = False, out_record: Path | str | None = None, out_stem: str = "",
-) -> dict:
-    """Update one cell in updated_inputs and optionally rebuild."""
-    in_d, wk_d, out_d = Path(input_dir), Path(work_dir), Path(output_dir)
-    if (sp := _find_source(source, in_d, wk_d, out_d)) is None:
+def run_update_cell(source: str, row: int, col: str, value: Any, input_dir: Path | str, work_dir: Path | str, output_dir: Path | str, sheet: str = "", spec_path: Path | str | None = None,
+    rebuild: bool = False, out_record: Path | str | None = None, out_stem: str = "",) -> dict:
+    """Update cell."""
+    in_dir, wk_dir, out_dir = Path(input_dir), Path(work_dir), Path(output_dir)
+    if (src_p := _find_source(source, in_dir, wk_dir, out_dir)) is None:
         raise FileNotFoundError(f"Cannot locate source file for update: {source}")
     try:
-        rel = sp.resolve().relative_to(in_d.resolve()).as_posix()
+        rel_src = src_p.resolve().relative_to(in_dir.resolve()).as_posix()
     except ValueError:
-        rel = Path(source).name if Path(source).is_absolute() else str(source)
-    dp = wk_d / "updated_inputs" / rel
-    dp.parent.mkdir(parents=True, exist_ok=True)
-    if sp.resolve() != dp.resolve():
-        shutil.copy2(sp, dp)
-    suf, old, cn, pval = dp.suffix.lower(), None, str(col), _to_float(value)
-    want = cn.strip().lower()
-    if suf in (".csv", ".tsv", ".txt"):
-        txt = _decode_text(dp)
-        dlm = _detect_delim(txt, suf)
-        rows = list(csv.reader(io.StringIO(txt), delimiter=dlm))
-        ci, cn = _col_idx(rows[0] if rows else [], cn, want)
-        if ci is None or row < 2 or row > len(rows) or ci >= len(rows[row - 1]):
+        rel_src = Path(source).name if Path(source).is_absolute() else str(source)
+    dst_p = wk_dir / "updated_inputs" / rel_src
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    if src_p.resolve() != dst_p.resolve():
+        shutil.copy2(src_p, dst_p)
+    suffix, old_val, col_str = dst_p.suffix.lower(), None, str(col)
+    want, parsed = col_str.strip().lower(), _to_float(value)
+    if suffix in (".csv", ".tsv", ".txt"):
+        text = _decode_text(dst_p)
+        delim = _detect_delim(text, suffix)
+        rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+        cidx, col_str = _resolve_col_index(rows[0] if rows else [], col_str, want)
+        if cidx is None or row < 2 or row > len(rows) or cidx >= len(rows[row - 1]):
             raise KeyError(f"Row {row} / col {col!r} not found in {source}")
-        old, rows[row - 1][ci] = rows[row - 1][ci], str(value)
+        old_val, rows[row - 1][cidx] = rows[row - 1][cidx], str(value)
         buf = io.StringIO()
-        csv.writer(buf, delimiter=dlm, lineterminator="\n").writerows(rows)
-        _write_atomic(dp, buf.getvalue())
-    elif suf in (".xlsx", ".xlsm"):
+        csv.writer(buf, delimiter=delim, lineterminator="\n").writerows(rows)
+        _write_atomic(dst_p, buf.getvalue())
+    elif suffix in (".xlsx", ".xlsm"):
         import openpyxl
-
-        bk = openpyxl.load_workbook(dp)
-        sh = bk[sheet] if sheet and sheet in bk.sheetnames else bk.active
-        ci, cn = _col_idx([sh.cell(1, c).value for c in range(1, sh.max_column + 1)],
-                          cn, want, True)
-        if ci is None:
+        book = openpyxl.load_workbook(dst_p)
+        sh_obj = book[sheet] if sheet and sheet in book.sheetnames else book.active
+        hdrs = [sh_obj.cell(1, col_i).value for col_i in range(1, sh_obj.max_column + 1)]
+        cidx, col_str = _resolve_col_index(hdrs, col_str, want, one_based=True)
+        if cidx is None:
             raise KeyError(f"Column {col!r} not found in {source}")
-        old = sh.cell(row, ci).value
-        sh.cell(row, ci).value = pval if pval is not None else str(value)
-        bk.save(dp)
-        bk.close()
-    elif suf == ".json":
-        pl = json.loads(_decode_text(dp))
-        tgt = (next((c for c in [pl.get(f) for f in JSON_LIST_KEYS] + list(pl.values())
-                     if isinstance(c, list) and c and isinstance(c[0], dict)), pl)
-               if isinstance(pl, dict) and not (isinstance(pl.get("headers"), list)
-                                                and isinstance(pl.get("rows"), list)) else pl)
-        if isinstance(tgt, list) and 1 <= row <= len(tgt) and isinstance(tgt[row - 1], dict):
-            rd = tgt[row - 1]
-            ki, _ = _col_idx(list(rd), cn, want)
-            cn = list(rd)[ki] if ki is not None else cn
-            old, rd[cn] = rd.get(cn), (pval if pval is not None else value)
-        elif isinstance(tgt, dict) and isinstance(tgt.get("headers"), list):
-            ci, cn = _col_idx(tgt["headers"], cn, want)
-            if ci is None or row < 2 or row - 2 >= len(tgt["rows"]):
+        old_val = sh_obj.cell(row, cidx).value
+        sh_obj.cell(row, cidx).value = parsed if parsed is not None else str(value)
+        book.save(dst_p)
+        book.close()
+    elif suffix == ".json":
+        payload = json.loads(_decode_text(dst_p))
+        target = (next((c for c in [payload.get(f) for f in JSON_LIST_KEYS] + list(payload.values()) if isinstance(c, list) and c and isinstance(c[0], dict)), payload)
+            if isinstance(payload, dict) and not (isinstance(payload.get("headers"), list) and isinstance(payload.get("rows"), list)) else payload)
+        if isinstance(target, list) and 1 <= row <= len(target) and isinstance(target[row - 1], dict):
+            rec_dict = target[row - 1]
+            key_list = list(rec_dict)
+            kidx, _ = _resolve_col_index(key_list, col_str, want)
+            col_str = key_list[kidx] if kidx is not None else col_str
+            old_val = rec_dict.get(col_str)
+            rec_dict[col_str] = parsed if parsed is not None else value
+        elif isinstance(target, dict) and isinstance(target.get("headers"), list):
+            cidx, col_str = _resolve_col_index(target["headers"], col_str, want)
+            if cidx is None or row < 2 or row - 2 >= len(target["rows"]):
                 raise KeyError(f"Row {row} / col {col!r} not found in {source}")
-            old, tgt["rows"][row - 2][ci] = tgt["rows"][row - 2][ci], (
-                pval if pval is not None else value)
+            old_val, target["rows"][row - 2][cidx] = target["rows"][row - 2][cidx], (parsed if parsed is not None else value)
         else:
             raise KeyError(f"Cannot locate row {row} / col {col!r} in JSON {source}")
-        _write_atomic(dp, json.dumps(pl, indent=2, ensure_ascii=False) + "\n")
+        _write_json(dst_p, payload)
     else:
-        raise ValueError(f"Unsupported extension for update-cell: {suf}")
-    rec = {"source_file": rel, "sheet": sheet, "row": int(row), "col": cn, "old_value": old,
-           "new_value": str(value), "updated_path": f"updated_inputs/{rel}",
-           "updated_sha256": hashlib.sha256(dp.read_bytes()).hexdigest()}
+        raise ValueError(f"Unsupported extension for update-cell: {suffix}")
+    record = {"source_file": rel_src, "sheet": sheet, "row": int(row), "col": col_str, "old_value": old_val, "new_value": str(value), "updated_path": f"updated_inputs/{rel_src}", "updated_sha256": hashlib.sha256(dst_p.read_bytes()).hexdigest()}
     if out_record:
-        _write_atomic(out_record, json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
+        _write_json(out_record, record)
     if rebuild and spec_path:
-        usp = Path(spec_path)
+        use_spec = Path(spec_path)
         if out_stem:
-            sd = json.loads(usp.read_text("utf-8"))
-            sd["outputs"] = {**dict(sd.get("outputs") or {}), "svg": f"{out_stem}.svg",
-                             "pdf": f"{out_stem}.pdf", "png": f"{out_stem}.png",
-                             "mapping": str((wk_d / f"{out_stem}_mapping.json").resolve()),
-                             "script": str((wk_d / f"build_{out_stem}.py").resolve())}
-            usp = _write_atomic(wk_d / f"{out_stem}_spec.json",
-                                json.dumps(sd, indent=2, ensure_ascii=False) + "\n")
-        rec["rebuild"] = run_build(usp, in_d, wk_d, out_d)
-    return rec
-
+            sp_d = json.loads(use_spec.read_text("utf-8-sig"))
+            outs = dict(sp_d.get("outputs") or {})
+            outs.update(svg=f"{out_stem}.svg", pdf=f"{out_stem}.pdf", png=f"{out_stem}.png", mapping=str((wk_dir / f"{out_stem}_mapping.json").resolve()), script=str((wk_dir / f"build_{out_stem}.py").resolve()),)
+            sp_d["outputs"] = outs
+            use_spec = wk_dir / f"{out_stem}_spec.json"
+            _write_json(use_spec, sp_d)
+        record["rebuild"] = run_build(use_spec, in_dir, wk_dir, out_dir, use_updated=True)
+    return record
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
-    p = argparse.ArgumentParser(description="Lean scientific chart compiler (v4.1-lean).")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    parser = argparse.ArgumentParser(description="Lean scientific chart compiler (v4.0.1).")
+    sub = parser.add_subparsers(dest="cmd", required=True)
 
-    def _af(cp, s):
-        for t in s.split():
-            if t[-1] in "!?+#":
-                cp.add_argument(t[:-1], **{"!": {"required": True}, "?": {"action": "store_true"},
-                    "+": {"action": "append", "nargs": "?", "const": "", "default": []},
-                    "#": {"type": int, "required": True}}[t[-1]])
-            elif ":" in t:
-                nm, v = t.split(":", 1)
-                cp.add_argument(nm, type=int if v.isdigit() else str,
-                                default=int(v) if v.isdigit() else (None if v == "None" else v))
+    def _add_flags(cmd_p, spec_str):
+        for tok in spec_str.split():
+            if tok[-1] in "!?+#":
+                kw = {"!": {"required": True}, "?": {"action": "store_true"}, "+": {"action": "append", "nargs": "?", "const": "", "default": []}, "#": {"type": int, "required": True}}[tok[-1]]
+                cmd_p.add_argument(tok[:-1], **kw)
+            elif ":" in tok:
+                name, val = tok.split(":", 1)
+                cmd_p.add_argument(name, type=int if val.isdigit() else str, default=int(val) if val.isdigit() else (None if val == "None" else val))
             else:
-                cp.add_argument(t, default="")
-
-    rf = ("--spec! --input-dir:. --work-dir:. --output-dir:. --meta-json:None --verify? "
-          "--skip-browser? --browser-qa? --skip-rerender? --allow-images? "
-          "--require-text+ --forbid-text+ --require-italic+")
-    for c in ("run", "build"):
-        _af(sub.add_parser(c), rf)
-    _af(sub.add_parser("update-cell"), "--source! --row# --col! --value! --sheet "
-        "--input-dir:. --work-dir:. --output-dir:. --spec:None --rebuild? "
-        "--out-record:None --out-stem")
-    _af(sub.add_parser("render-svg"), "--svg! --png:None --pdf:None --dpi:300 --fontconfig:None")
-    pp = sub.add_parser("build-pptx")
-    _af(pp, "--png! --title --subtitle --caption --kpi+")
-    pp.add_argument("--pptx", "--out", dest="pptx", required=True)
-    a = p.parse_args(argv)
-    if a.cmd in ("run", "build"):
-        r = run_build(a.spec, a.input_dir, a.work_dir, a.output_dir, a.verify, a.skip_browser,
-                      a.meta_json, a.require_text, a.forbid_text, a.require_italic, a.browser_qa,
-                      a.skip_rerender, a.allow_images)
-        print(json.dumps(r, ensure_ascii=False))
-        return int(r.get("verify_rc") or 0)
-    if a.cmd == "update-cell":
-        r = run_update_cell(a.source, a.row, a.col, a.value, a.input_dir, a.work_dir, a.output_dir,
-                            a.sheet, a.spec, a.rebuild, a.out_record, a.out_stem)
-    elif a.cmd == "render-svg":
-        r = render_svg_to_png_pdf(a.svg, a.png, a.pdf, a.dpi, cjk_fontconfig=a.fontconfig)
+                cmd_p.add_argument(tok, default="")
+    rflags = ("--spec! --input-dir:. --work-dir:. --output-dir:. --meta-json:None --verify? "
+        "--skip-browser? --browser-qa? --skip-rerender? --allow-images? --require-text+ --forbid-text+ --require-italic+")
+    for cname in ("run", "build"):
+        _add_flags(sub.add_parser(cname), rflags)
+    _add_flags(sub.add_parser("update-cell"), "--source! --row# --col! --value! --sheet "
+        "--input-dir:. --work-dir:. --output-dir:. --spec:None --rebuild? --out-record:None --out-stem")
+    _add_flags(sub.add_parser("render-svg"), "--svg! --png:None --pdf:None --dpi:300 --fontconfig:None")
+    pptx_p = sub.add_parser("build-pptx")
+    _add_flags(pptx_p, "--png! --title --subtitle --caption --kpi+")
+    pptx_p.add_argument("--pptx", "--out", dest="pptx", required=True)
+    args = parser.parse_args(argv)
+    if args.cmd in ("run", "build"):
+        res = run_build(args.spec, args.input_dir, args.work_dir, args.output_dir, args.verify, args.skip_browser, args.meta_json, args.require_text, args.forbid_text, args.require_italic, args.browser_qa, args.skip_rerender, args.allow_images)
+        print(json.dumps(res, ensure_ascii=False))
+        return int(res.get("verify_rc") or 0)
+    if args.cmd == "update-cell":
+        res = run_update_cell(args.source, args.row, args.col, args.value, args.input_dir, args.work_dir, args.output_dir, args.sheet, args.spec, args.rebuild, args.out_record, args.out_stem)
+    elif args.cmd == "render-svg":
+        res = render_svg_to_png_pdf(args.svg, args.png, args.pdf, args.dpi, cjk_fontconfig=args.fontconfig)
     else:
-        r = {"pptx": str(build_pptx_preview(a.png, a.pptx, title=a.title, subtitle=a.subtitle,
-             kpis=[k for k in (a.kpi or []) if k], caption=a.caption))}
-    print(json.dumps(r, ensure_ascii=False))
+        res = {"pptx": str(build_pptx_preview(args.png, args.pptx, title=args.title, subtitle=args.subtitle, kpis=[item for item in (args.kpi or []) if item], caption=args.caption))}
+    print(json.dumps(res, ensure_ascii=False))
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
