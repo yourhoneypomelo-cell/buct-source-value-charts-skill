@@ -67,6 +67,11 @@ _CENS = re.compile(r"^(?:[<>≤≥]=?\s*\d|n\.?s\.?$|bdl$|lod$)", re.I)
 _UNIT = re.compile(r"(\d+(?:\.\d+)?\s*)([mu])(M|g/mL|L|g|m)\b")
 _CAP = re.compile(r"^(?:Table|Figure|Fig\.?|Supplementary|表|图)\s*\d+", re.I)
 _FOOT = re.compile(r"^(?:Notes?|Abbrev|Data\s+are|Values\s+are|[*†‡§#]|注[：:])", re.I)
+_OFFICE_STAT = re.compile(
+    r"log-?rank|median\s+os|overall\s+hr|i\^?2|i²|auc\b|p\s*[=<>≤≥]|ci\b|lod\b|"
+    r"footnote|note[s:]|forbidden|required|must|never|italic|heterogeneit|table\s*\d",
+    re.I,
+)
 _PUA = str.maketrans("\uf06d\uf0b1\uf0b4\uf0a3\uf0b3\uf061\uf062\uf067\uf064\uf044", "μ±×≤≥αβγδΔ")
 _ASC = str.maketrans("mabgdD\xa3\xb3\xb4\xb0", "μαβγδΔ≤≥×°")
 _LIG = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi"})
@@ -325,13 +330,15 @@ def probe_fonts(work_dir: Path) -> dict[str, Any]:
     work, font_env, found, latin = Path(work_dir), {}, [], "DejaVu Sans"
     work.mkdir(parents=True, exist_ok=True)
     if sys.platform.startswith("linux"):
-        for folder in (".fonts", ".fc-cache"):
+        for folder in (".fonts", ".mpl_fonts", ".fc-cache"):
             (work / folder).mkdir(exist_ok=True)
         conf = work / ".fonts.conf"
         conf.write_text(
             '<?xml version="1.0"?><fontconfig><include ignore_missing="yes">/etc/fonts/fonts.conf'
             f"</include><cachedir>{(work / '.fc-cache').resolve().as_posix()}</cachedir>"
-            f"<dir>{(work / '.fonts').resolve().as_posix()}</dir></fontconfig>\n", "utf-8",
+            f"<dir>{(work / '.fonts').resolve().as_posix()}</dir>"
+            f"<dir>{(work / '.mpl_fonts').resolve().as_posix()}</dir></fontconfig>\n",
+            "utf-8",
         )
         font_env["FONTCONFIG_FILE"] = conf.resolve().as_posix()
     if shutil.which("fc-list"):
@@ -1226,6 +1233,22 @@ def _ingest_office(path, suffix):
                 (number if number is not None else (raw_bytes or None)) if is_num else raw_bytes)
         return [pts.get(idx) for idx in range(max(pts, default=-1) + 1)]
 
+    def _non_tbl_paras(node):
+        """Extract non-table paragraph texts in document order."""
+        found_lines, stack = [], [node]
+        while stack:
+            elem = stack.pop()
+            local = _xml_tag(elem)
+            if local == "tbl":
+                continue
+            if local == "p":
+                ptext = _text(elem)
+                if ptext:
+                    found_lines.append(ptext)
+                continue
+            stack.extend(reversed(list(elem)))
+        return found_lines
+
     paras, tables, notes, charts = [], [], [], []
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
@@ -1236,20 +1259,37 @@ def _ingest_office(path, suffix):
             ))
         for member in members:
             root = ElementTree.fromstring(archive.read(member))
-            scope = _xml_child(root, "body") or root if is_doc else list(root.iter())
-            lines = [
-                text for node in scope if _xml_tag(node) == "p" for text in (_text(node),) if text
-            ]
+            scope = _xml_child(root, "body") or root if is_doc else root
+            lines = _non_tbl_paras(scope)
             paras.extend(lines
                 if is_doc
                 else ([f"[{Path(member).stem}] {' | '.join(lines)[:500]}"] if lines else []))
-            for tnode in (node for node in scope if _xml_tag(node) == "tbl"):
+            tbl_nodes = (
+                [node for node in scope if _xml_tag(node) == "tbl"]
+                if is_doc else [node for node in root.iter() if _xml_tag(node) == "tbl"]
+            )
+            for tnode in tbl_nodes:
                 rows = [[_text(cell) for cell in row_data if _xml_tag(cell) == "tc"]
                         for row_data in tnode if _xml_tag(row_data) == "tr"]
                 if rows:
-                    tables.append(
-                        _summarize_table(_dedup(rows[0]), rows[1:], list(range(2, len(rows) + 1)))
+                    hdr_idx = 1 if (len(rows) >= 2 and len(rows[0]) < len(rows[1])) else 0
+                    tables.append(_summarize_table(
+                        _dedup(rows[hdr_idx]), rows[hdr_idx + 1:],
+                        list(range(hdr_idx + 2, len(rows) + 1)),
+                    ))
+        if is_doc and "word/footnotes.xml" in names:
+            try:
+                froot = ElementTree.fromstring(archive.read("word/footnotes.xml"))
+                for fnode in froot:
+                    fid = next(
+                        (val for attr, val in fnode.attrib.items() if attr.endswith("id")), ""
                     )
+                    if _xml_tag(fnode) == "footnote" and fid not in ("-1", "0"):
+                        ftext = _text(fnode)
+                        if ftext:
+                            paras.append(f"[footnote] {ftext}")
+            except Exception:
+                pass
         if not is_doc:
             rel_map = {}
             for rname in names:
@@ -1477,6 +1517,39 @@ def _fmt_table(label, summary, limit, max_grp, prefix=""):
     return output
 
 
+def _select_office_paras(paras, max_count, max_chars, line_cap):
+    """Select concise office paragraphs preserving lead text and statistical/footnote rules."""
+    if len(paras) <= max_count:
+        ordered = list(paras)
+    else:
+        lead_n = min(3, max_count)
+        picked = list(range(lead_n))
+        seen = set(picked)
+        for index in range(lead_n, len(paras)):
+            if len(picked) >= max_count:
+                break
+            if _OFFICE_STAT.search(paras[index]):
+                picked.append(index)
+                seen.add(index)
+        for index in range(lead_n, len(paras)):
+            if len(picked) >= max_count:
+                break
+            if index not in seen:
+                picked.append(index)
+        ordered = [paras[index] for index in sorted(picked)]
+    selected, used = [], 0
+    for para in ordered:
+        snippet = para[:line_cap]
+        if selected and used + len(snippet) > max_chars:
+            remain = max_chars - used
+            if remain >= 80:
+                selected.append(para[:remain - 1] + "…")
+            break
+        selected.append(snippet)
+        used += len(snippet)
+    return selected
+
+
 def format_compact_stdout(
     env_profile: dict[str, Any], ledger: dict[str, Any], max_bytes: int = 6144, ) -> str:
     """Format actionable environment, workorder, and source facts within `max_bytes`."""
@@ -1580,9 +1653,17 @@ def format_compact_stdout(
                 charts, notes = off.get("charts") or [], off.get("notes") or []
                 lines.append(f"## {rel_path} ({len(off['paragraphs'])}p, {len(off['tables'])}t"
                              + (f", {len(charts)}ch, {len(notes)}n)" if kind == "pptx" else ")"))
-                lines.extend("  " + para[:tlim] for para in off["paragraphs"][:5])
+                para_max = 16 if tlim >= 600 else (10 if tlim >= 300 else 6)
+                para_chars = 2200 if tlim >= 600 else (1200 if tlim >= 300 else 650)
+                note_cap = 1100 if tlim >= 600 else (560 if tlim >= 300 else 280)
+                chosen = _select_office_paras(
+                    off["paragraphs"], para_max, para_chars, max(tlim, 180)
+                )
+                lines.extend("  " + para for para in chosen)
                 lines.extend(
-                    f"  [note s{note.get('slide')}] {note['text'][:tlim]}" for note in notes[:4])
+                    f"  [note s{note.get('slide')}] {note['text'][:note_cap]}"
+                    for note in notes[:8]
+                )
                 for index, summary in enumerate(off["tables"], 1):
                     tlabel = f"{rel_path}#{summary.get('chart_title') or f'T{index}'}"
                     lines.extend(_fmt_table(tlabel, summary, limit, groups))

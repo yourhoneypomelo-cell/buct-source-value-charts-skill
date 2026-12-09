@@ -31,6 +31,7 @@ class PublicSkillSmokeTests(unittest.TestCase):
             "LICENSE.txt",
             "scripts/ingest.py",
             "scripts/chart_tool.py",
+            "scripts/codegen.py",
             "scripts/svg_edit.py",
             "scripts/verify_qa.py",
             "references/journal_styles.json",
@@ -48,7 +49,7 @@ class PublicSkillSmokeTests(unittest.TestCase):
         )
         self.assertIsNotNone(mm, "SKILL.md missing Bundled Files Manifest section")
         manifest_paths = re.findall(r"^\|\s*`([^`]+)`\s*\|", mm.group(1), re.MULTILINE)
-        self.assertEqual(len(manifest_paths), 12, f"Unexpected manifest: {manifest_paths}")
+        self.assertEqual(len(manifest_paths), 13, f"Unexpected manifest: {manifest_paths}")
         for mrel in manifest_paths:
             self.assertTrue((SKILL_ROOT / mrel).is_file(), f"Missing manifest file {mrel}")
 

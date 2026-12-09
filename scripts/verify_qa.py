@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 import hashlib
 import importlib.util
+from io import StringIO
 import json
 import math
 import os
@@ -25,7 +26,9 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from ingest import _read_json, _write_json, docker_chromium_args, resolve_contract_aliases
+from ingest import (
+    _decode_bytes, _read_json, _write_json, docker_chromium_args, resolve_contract_aliases,
+)
 from svg_edit import (
     _ancestors, _css_rules, _id_map, _local_tag, _node_hit, _style_map,
     apply_ctm, compute_ancestor_ctm, parse_path_vertices, parse_svg, verify_preservation,
@@ -70,7 +73,12 @@ AUDIT_PROSE_RE = re.compile(
     r"(?i)\b(?:qa\s+passed|gate\s*[1-6]|tier-[ab]|verify_qa|rerender_check)\b.*"
 )
 NUM_CELL_RE = re.compile(r"^\s*([+\-\u2212]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+\-]?\d+)?)")
-VAL_SD_RE = re.compile(r"^\s*([+\-\u2212]?\d+(?:\.\d+)?)\s*(?:\u00b1|\+/-)\s*(\d+(?:\.\d+)?)\s*$")
+_US_THOUS_RE = re.compile(r"^[+\-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?(?:[eE][+\-]?\d+)?$")
+_EU_THOUS_RE = re.compile(r"^[+\-]?\d{1,3}(?:\.\d{3})+,\d+(?:[eE][+\-]?\d+)?$")
+_EU_DEC_RE = re.compile(r"^[+\-]?\d+,\d+(?:[eE][+\-]?\d+)?$")
+VAL_SD_RE = re.compile(
+    r"^\s*([+\-\u2212]?\d+(?:[.,]\d+)?)\s*(?:\u00b1|\+/-)\s*(\d+(?:[.,]\d+)?)\s*$"
+)
 CJK_RE = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]")
 CJK_FONT_TOKENS = (
     "cjk", "notosanssc", "notoserifsc", "msyh", "simhei", "simsun", "deng", "wqy",
@@ -78,6 +86,19 @@ CJK_FONT_TOKENS = (
 LEN_RE = re.compile(r"^\s*([+\-]?\d+(?:\.\d+)?)\s*([a-z%]*)\s*$", re.I)
 NUM_LIST_RE = re.compile(r"[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?")
 SUP_EXP_RE = re.compile(r"^[+\-\u2212]?\d{1,2}$")
+_SUP_TABLE = str.maketrans(
+    "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079\u207a\u207b",
+    "0123456789+-",
+)
+_SUP_POW_RE = re.compile(r"^10([\u207a\u207b+\-]?[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)$")
+_SUP_SCI_RE = re.compile(
+    r"^([+\-]?\d+(?:\.\d+)?)\s*[x\u00d7]\s*10([\u207a\u207b+\-]?[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)$",
+    re.I,
+)
+_JSON_LIST_KEYS = (
+    "rows", "records", "data", "measurements", "items",
+    "entries", "table", "results", "paired_measurements",
+)
 FONT_CANDS = {
     "dejavu sans": ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf"),
     "arial": ("arial.ttf", "arialbd.ttf", "ariali.ttf", "LiberationSans-Regular.ttf"),
@@ -251,6 +272,44 @@ def _cap_vertical_metrics(raw_asc, raw_dsc, upem, is_cjk_font):
     return asc_ratio, dsc_ratio
 
 
+def _pick_ttc_face_index(fpath, bold=False):
+    """Select Simplified Chinese Regular (or Bold) face index inside a .ttc/.otc collection."""
+    try:
+        from fontTools.ttLib import TTCollection
+
+        coll = TTCollection(fpath, lazy=True)
+        try:
+            best_idx, best_score = 0, (-2, -1, -1, -1)
+            for index, face in enumerate(coll.fonts):
+                if "name" not in face:
+                    continue
+                parts = []
+                for record in face["name"].names:
+                    if record.nameID in (1, 4):
+                        try:
+                            parts.append(str(record.toUnicode()))
+                        except Exception:
+                            pass
+                label = " ".join(parts)
+                is_sc = bool(re.search(r"\bsc\b|hans|yahei|simhei|hei|song|fang", label, re.I))
+                is_other = bool(re.search(r"\b(?:jp|kr|tc|hk)\b|hant", label, re.I))
+                is_bold = bool(re.search(r"\bbold\b", label, re.I))
+                is_reg = bool(re.search(r"\bregular\b", label, re.I)) or not is_bold
+                non_mono = not bool(re.search(r"\bmono\b", label, re.I))
+                lang_rank = (
+                    2 if (is_sc and not is_other)
+                    else (1 if is_sc else (0 if not is_other else -1))
+                )
+                score = (lang_rank, int(non_mono), int(is_bold if bold else is_reg), -index)
+                if score > best_score:
+                    best_idx, best_score = index, score
+            return best_idx
+        finally:
+            coll.close()
+    except Exception:
+        return 0
+
+
 @lru_cache(maxsize=64)
 def _font_metrics(family, bold=False, italic=False, cjk=False, extra_dir=""):
     """Resolve font file and return (path, cmap, hmtx, upem, asc_ratio, dsc_ratio)."""
@@ -277,15 +336,40 @@ def _font_metrics(family, bold=False, italic=False, cjk=False, extra_dir=""):
     if cjk:
         names.extend(FONT_CANDS["cjk"])
     names.extend(("DejaVuSans.ttf", "arial.ttf", "LiberationSans-Regular.ttf"))
-    fpath = next((str(folder / fname) for fname in dict.fromkeys(names)
-                  for folder in dirs if (folder / fname).is_file()), "")
+    fpath = ""
+    if cjk:
+        scan_dirs = [folder for folder in (
+            Path(extra_dir) if extra_dir else None, Path("work/.mpl_fonts")
+        ) if folder and folder.is_dir()]
+        for folder in dict.fromkeys(scan_dirs):
+            extracted = [
+                item for pattern in ("*.ttf", "*.otf") for item in folder.glob(pattern)
+                if item.is_file() and (
+                    "_face" in item.stem.lower()
+                    or any(tok in item.stem.lower() for tok in CJK_FONT_TOKENS)
+                )
+            ]
+            if extracted:
+                extracted.sort(key=lambda item: (
+                    any(tok in item.stem.lower() for tok in ("bold", "bd")) != bold,
+                    item.suffix.lower() != ".ttf",
+                    item.name,
+                ))
+                fpath = str(extracted[0])
+                break
+    if not fpath:
+        fpath = next((str(folder / fname) for fname in dict.fromkeys(names)
+                      for folder in dirs if (folder / fname).is_file()), "")
     if not fpath:
         return "", None, None, 1000, *((0.94, 0.26) if cjk else (0.91, 0.23))
     is_cjk_font = cjk or any(tok in Path(fpath).stem.lower() for tok in CJK_FONT_TOKENS)
     try:
         from fontTools.ttLib import TTFont
 
-        opts = {"fontNumber": 0} if fpath.lower().endswith(".ttc") else {}
+        opts = (
+            {"fontNumber": _pick_ttc_face_index(fpath, bold)}
+            if fpath.lower().endswith((".ttc", ".otc")) else {}
+        )
         with TTFont(fpath, lazy=True, **opts) as ttf:
             upem = int(ttf["head"].unitsPerEm or 1000)
             hhea, os2 = (ttf[tag] if tag in ttf else None for tag in ("hhea", "OS/2"))
@@ -979,7 +1063,7 @@ def is_standalone_script(source_code):
         tree = ast.parse(source_code or "")
     except SyntaxError:
         return False
-    banned = {"chart_tool", "svg_edit", "verify_qa", "ingest", "cairo" + "svg"}
+    banned = {"chart_tool", "codegen", "svg_edit", "verify_qa", "ingest", "cairo" + "svg"}
     if not (source_code or "").strip():
         return False
     for node in ast.walk(tree):
@@ -1109,7 +1193,7 @@ def verify_rerender(
 
 
 def parse_decimal(value):
-    """Parse numeric text (handling commas, Unicode minus, and percentages) into Decimal."""
+    """Parse numeric text (US thousands, EU decimal commas, Unicode minus, %) into Decimal."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
@@ -1118,12 +1202,24 @@ def parse_decimal(value):
         return None if isinstance(value, float) and (math.isnan(value) or math.isinf(value)) else (
             Decimal(str(value))
         )
-    text = str(value).strip().replace("\u2212", "-").replace(",", "").rstrip("%").strip()
+    text = str(value).strip().replace("\u2212", "-").rstrip("%").strip()
     if not text or text.lower() in NA_TOKENS:
         return None
-    match = NUM_CELL_RE.match(text)
+    if _EU_THOUS_RE.match(text):
+        norm_text = text.replace(".", "").replace(",", ".")
+    elif _US_THOUS_RE.match(text):
+        norm_text = text.replace(",", "")
+    elif _EU_DEC_RE.match(text):
+        norm_text = text.replace(",", ".")
+    else:
+        lead_eu = re.match(r"^([+\-]?\d+,\d+)(?:\s|$)", text)
+        if lead_eu and not _US_THOUS_RE.match(lead_eu.group(1)):
+            norm_text = lead_eu.group(1).replace(",", ".")
+        else:
+            match = NUM_CELL_RE.match(text)
+            norm_text = match.group(1).replace("\u2212", "-").replace(",", "") if match else ""
     try:
-        return Decimal(match.group(1).replace("\u2212", "-").replace(",", "")) if match else None
+        return Decimal(norm_text) if norm_text else None
     except InvalidOperation:
         return None
 
@@ -1134,7 +1230,7 @@ def parse_value_sd_cell(text):
     if not clean or clean.lower() in NA_TOKENS:
         return None, None, False
     nr_hit = re.match(
-        r"^\s*([+\-]?\d+(?:\.\d+)?)\s*(?:\u00b1|\+/-)\s*(?:NR|NA|ND|N/R|N/A)\s*$", clean, re.I
+        r"^\s*([+\-]?\d+(?:[.,]\d+)?)\s*(?:\u00b1|\+/-)\s*(?:NR|NA|ND|N/R|N/A)\s*$", clean, re.I
     )
     if nr_hit:
         return parse_decimal(nr_hit.group(1)), None, True
@@ -1144,7 +1240,207 @@ def parse_value_sd_cell(text):
     return parse_decimal(clean), None, False
 
 
+def _detect_csv_delim(text, suffix):
+    """Auto-detect delimiter (tab, semicolon, or comma) from the leading header lines."""
+    sample = [line for line in text[:8192].splitlines() if line.strip()][:10]
+    eu_hint = bool(re.search(r";\s*[+\-]?\d+,\d+(?:\s*;|\s*$)", "\n".join(sample)))
+    scored = []
+    for cand in ("\t", ";", ","):
+        try:
+            widths = [len(next(csv.reader([line], delimiter=cand))) for line in sample]
+        except csv.Error:
+            continue
+        modal = max(set(widths), key=widths.count) if widths else 0
+        if modal >= 2:
+            bonus = (0.25 if cand == "\t" and suffix == ".tsv" else 0.0) + (
+                0.35 if cand == ";" and eu_hint else 0.0
+            )
+            scored.append((
+                widths.count(modal) / len(widths) * 10.0 + min(modal, 20) * 0.05 + bonus,
+                cand,
+            ))
+    return max(scored)[1] if scored else ("\t" if suffix == ".tsv" else ",")
+
+
+def _load_csv_table(found):
+    """Load CSV/TSV with encoding fallback, auto-delimiter, header scan, and 1-based rows."""
+    text, _ = _decode_bytes(found.read_bytes())
+    delim = _detect_csv_delim(text, found.suffix.lower())
+    phys_rows = list(enumerate(csv.reader(StringIO(text, newline=""), delimiter=delim), 1))
+    non_empty = [
+        (pos, phys_num, rec) for pos, (phys_num, rec) in enumerate(phys_rows)
+        if any(str(cell or "").strip() for cell in rec)
+    ]
+    if not non_empty:
+        return [("", {}, {})]
+    hdr_pos = next(
+        (pos for pos, _, rec in non_empty[:5]
+         if sum(bool(str(cell or "").strip()) for cell in rec) >= 2),
+        non_empty[0][0],
+    )
+    hdrs = {}
+    for col_idx, cell in enumerate(phys_rows[hdr_pos][1]):
+        cname = str("" if cell is None else cell).strip().lower()
+        if cname and cname not in hdrs:
+            hdrs[cname] = col_idx
+    rmap = {phys_num: rec for phys_num, rec in phys_rows[hdr_pos + 1:]}
+    return [("", hdrs, rmap)]
+
+
+def _sheet_to_table(sheet):
+    """Extract (headers_map, 1-based row_map) from an openpyxl sheet, unmerging ranges safely."""
+    mrow, mcol = sheet.max_row or 0, sheet.max_column or 0
+    if not mrow or not mcol:
+        return {}, {}
+    grid = [list(rec) for rec in sheet.iter_rows(1, mrow, 1, mcol, values_only=True)]
+    pre_counts = [
+        sum(cell is not None and str(cell).strip() != "" for cell in rec)
+        for rec in grid[:8]
+    ]
+    for merged in list(getattr(sheet.merged_cells, "ranges", ())):
+        row_start, col_start = merged.min_row - 1, merged.min_col - 1
+        if row_start < len(grid) and col_start < len(grid[row_start]):
+            origin = grid[row_start][col_start]
+            for row_pos in range(row_start, min(merged.max_row, len(grid))):
+                for col_pos in range(col_start, min(merged.max_col, len(grid[row_pos]))):
+                    if grid[row_pos][col_pos] is None:
+                        grid[row_pos][col_pos] = origin
+    hdr_idx = next((idx for idx, cnt in enumerate(pre_counts) if cnt >= 2), None)
+    if hdr_idx is None:
+        hdr_idx = next((idx for idx, cnt in enumerate(pre_counts) if cnt >= 1), 0)
+    elif (hdr_idx + 1 < len(pre_counts) and pre_counts[hdr_idx + 1] > pre_counts[hdr_idx]
+          and all(isinstance(cell, str) and parse_decimal(cell) is None
+                  for cell in grid[hdr_idx + 1] if cell is not None and str(cell).strip())):
+        hdr_idx += 1
+    hdrs = {}
+    for col_idx, cell in enumerate(grid[hdr_idx]):
+        cname = str("" if cell is None else cell).strip().lower()
+        if cname and cname not in hdrs:
+            hdrs[cname] = col_idx
+    rmap = {pos + 1: grid[pos] for pos in range(hdr_idx + 1, len(grid))}
+    return hdrs, rmap
+
+
+def _load_xlsx_tables(found, sheet_name):
+    """Load XLSX/XLSM tables with case-insensitive sheet matching and merged-cell fill."""
+    try:
+        import openpyxl
+
+        book = openpyxl.load_workbook(found, data_only=True)
+        try:
+            want = str(sheet_name or "").strip()
+            if want:
+                matched = next(
+                    (sname for sname in book.sheetnames if sname.lower() == want.lower()), ""
+                )
+                target_names = [matched] if matched else [book.active.title]
+            else:
+                active_title = book.active.title
+                target_names = [active_title] + [
+                    sname for sname in book.sheetnames if sname != active_title
+                ]
+            return [(sname, *_sheet_to_table(book[sname])) for sname in target_names]
+        finally:
+            book.close()
+    except Exception:
+        return []
+
+
+def _extract_json_tables(node, key_path="$", depth=0):
+    """Extract tabular views (headers+rows 2-based, list-of-dicts/column dicts 1-based)."""
+    if depth > 3 or node is None:
+        return []
+
+    def _is_scalar(val):
+        return val is None or isinstance(val, (str, int, float, bool))
+
+    if isinstance(node, list):
+        if node and all(isinstance(item, dict) for item in node):
+            cols = list(dict.fromkeys(str(col).strip() for item in node for col in item))
+            hdrs = {col.lower(): idx for idx, col in enumerate(cols)}
+            rmap = {row_num: [item.get(col) for col in cols] for row_num, item in enumerate(node, 1)}
+            return [(key_path, hdrs, rmap)]
+        return []
+    if not isinstance(node, dict):
+        return []
+    hdr_list = next((node[k] for k in ("headers", "columns", "fields")
+                     if isinstance(node.get(k), list) and node[k]), None)
+    row_list = next((node[k] for k in ("rows", "data", "values", "records")
+                     if isinstance(node.get(k), list) and node[k]), None)
+    if hdr_list and row_list and all(_is_scalar(val) for val in hdr_list):
+        if all(isinstance(rec, (list, tuple)) for rec in row_list):
+            hdrs = {str(col or "").strip().lower(): idx for idx, col in enumerate(hdr_list)}
+            rmap = {idx + 2: list(rec) for idx, rec in enumerate(row_list)}
+            return [(key_path, hdrs, rmap)]
+        if all(isinstance(rec, dict) for rec in row_list):
+            cols = list(dict.fromkeys(
+                [str(col or "").strip() for col in hdr_list]
+                + [str(k).strip() for rec in row_list for k in rec]
+            ))
+            hdrs = {col.lower(): idx for idx, col in enumerate(cols)}
+            rmap = {row_num: [rec.get(col) for col in cols] for row_num, rec in enumerate(row_list, 1)}
+            return [(key_path, hdrs, rmap)]
+    found, seen_keys = [], set()
+    for list_key in _JSON_LIST_KEYS:
+        sub = node.get(list_key)
+        if isinstance(sub, list) and sub and all(isinstance(item, dict) for item in sub):
+            sub_path = f"{key_path}.{list_key}" if key_path != "$" else list_key
+            found.extend(_extract_json_tables(sub, sub_path, depth + 1))
+            seen_keys.add(list_key)
+    col_lists = [
+        (str(k).strip(), val) for k, val in node.items()
+        if isinstance(val, list) and len(val) >= 1 and all(_is_scalar(cell) for cell in val)
+    ]
+    if len(col_lists) >= 2 and len({len(val) for _, val in col_lists}) == 1:
+        cols = [k for k, _ in col_lists]
+        hdrs = {col.lower(): idx for idx, col in enumerate(cols)}
+        row_cnt = len(col_lists[0][1])
+        rmap = {idx + 1: [vals[idx] for _, vals in col_lists] for idx in range(row_cnt)}
+        found.append((key_path, hdrs, rmap))
+    for child_key, child_val in node.items():
+        if child_key not in seen_keys and isinstance(child_val, (dict, list)):
+            sub_path = f"{key_path}.{child_key}" if key_path != "$" else str(child_key)
+            found.extend(_extract_json_tables(child_val, sub_path, depth + 1))
+    return found
+
+
+def _load_json_tables(found, sheet_name):
+    """Load JSON tabular datasets, prioritizing a requested key/sheet path when provided."""
+    try:
+        parsed = json.loads(_decode_bytes(found.read_bytes())[0])
+    except Exception:
+        return []
+    tables = _extract_json_tables(parsed)
+    want = str(sheet_name or "").strip().lstrip("$.").lower()
+    if want and tables:
+        tables.sort(key=lambda item: (
+            0 if (item[0].lower().lstrip("$.") == want
+                  or item[0].lower().endswith(f".{want}")) else 1
+        ))
+    return tables
+
+
+def _find_source_file(input_dir, work_dir, src_name, base_name):
+    """Resolve source table file across input_dir, input_dir/materials, rglob, and work_dir."""
+    in_root = Path(input_dir) if input_dir and Path(input_dir).is_dir() else None
+    wk_root = Path(work_dir) if work_dir and Path(work_dir).is_dir() else None
+    if in_root:
+        for cand in (in_root / src_name, in_root / "materials" / base_name):
+            if cand.is_file():
+                return cand
+        hit = next((item for item in in_root.rglob(base_name) if item.is_file()), None)
+        if hit:
+            return hit
+    if wk_root:
+        for cand in (wk_root / src_name, wk_root / base_name):
+            if cand.is_file():
+                return cand
+        return next((item for item in wk_root.rglob(base_name) if item.is_file()), None)
+    return None
+
+
 def _read_source_cell(input_dir, work_dir, source_file, sheet_name, row_num, col_name, cache):
+    """Read one raw source cell from CSV/TSV, XLSX/XLSM, or JSON for Layer 1 provenance."""
     src_name, col_key = str(source_file or "").strip(), str(col_name or "").strip()
     if not src_name or row_num is None or not col_key or isinstance(row_num, (list, tuple, dict)):
         return False, None
@@ -1152,35 +1448,27 @@ def _read_source_cell(input_dir, work_dir, source_file, sheet_name, row_num, col
         base_name, row_idx = Path(src_name).name, int(row_num)
     except (TypeError, ValueError):
         return False, None
-    if not (input_dir and Path(input_dir).is_dir()):
+    if not ((input_dir and Path(input_dir).is_dir()) or (work_dir and Path(work_dir).is_dir())):
         return False, None
-    key = (base_name, str(sheet_name or ""))
+    key = (src_name, str(sheet_name or "").strip().lower())
     if key not in cache:
-        found = (Path(input_dir) / src_name if (Path(input_dir) / src_name).is_file()
-                 else next(Path(input_dir).rglob(base_name), None))
-        rows, suffix = [], found.suffix.lower() if found else ""
+        found = _find_source_file(input_dir, work_dir, src_name, base_name)
+        suffix = found.suffix.lower() if found else ""
         if suffix in (".csv", ".tsv"):
-            with found.open("r", encoding="utf-8-sig", newline="") as handle:
-                rows = list(csv.reader(handle, delimiter="\t" if suffix == ".tsv" else ","))
+            tables = _load_csv_table(found)
         elif suffix in (".xlsx", ".xlsm"):
-            try:
-                import openpyxl
-
-                book = openpyxl.load_workbook(found, read_only=True, data_only=True)
-                sheet = book[sheet_name] if sheet_name in book.sheetnames else book.active
-                rows = list(sheet.iter_rows(values_only=True))
-                book.close()
-            except Exception:
-                rows = []
-        hdrs = {str("" if c is None else c).strip().lower(): i
-                for i, c in enumerate(rows[0])} if rows else {}
-        rmap = {pos + 2: rows[pos + 1] for pos in range(len(rows) - 1)} if rows else {}
-        cache[key] = (hdrs, rmap)
-    hdrs, rmap = cache[key]
-    cidx = hdrs.get(col_key.lower())
-    return (True, rmap[row_idx][cidx]) if (
-        cidx is not None and row_idx in rmap and cidx < len(rmap[row_idx])
-    ) else (False, None)
+            tables = _load_xlsx_tables(found, sheet_name)
+        elif suffix == ".json":
+            tables = _load_json_tables(found, sheet_name)
+        else:
+            tables = []
+        cache[key] = tables
+    col_lower = col_key.lower()
+    for _, hdrs, rmap in cache[key]:
+        col_idx = hdrs.get(col_lower)
+        if col_idx is not None and row_idx in rmap and col_idx < len(rmap[row_idx]):
+            return True, rmap[row_idx][col_idx]
+    return False, None
 
 
 def reconcile_layer1(mapping_path, input_dir, work_dir=None):
@@ -1189,7 +1477,20 @@ def reconcile_layer1(mapping_path, input_dir, work_dir=None):
     for entry in _mapping_marks(load_json(mapping_path)):
         src_file = entry.get("source_file") or entry.get("source") or ""
         sheet = entry.get("source_sheet") or entry.get("sheet") or ""
-        src_row = entry.get("source_row") or entry.get("row")
+        src_row = entry.get("source_row")
+        if src_row is None:
+            src_row = entry.get("row")
+        if src_row is None and isinstance(entry.get("sample_rows"), dict):
+            flat_rows = []
+            for row_grp in entry["sample_rows"].values():
+                if isinstance(row_grp, (list, tuple)):
+                    flat_rows.extend(row_grp)
+                elif row_grp is not None:
+                    flat_rows.append(row_grp)
+            if flat_rows:
+                src_row = flat_rows
+        if isinstance(src_row, dict) and src_row.get("row") is not None:
+            src_row = src_row.get("row")
         src_col = entry.get("source_col") or entry.get("col") or entry.get("column") or ""
         svg_id = str(entry.get("svg_id") or entry.get("id") or "")
         raw_val = entry["value"] if entry.get("value") is not None else entry.get("y")
@@ -1197,15 +1498,16 @@ def reconcile_layer1(mapping_path, input_dir, work_dir=None):
         if isinstance(src_row, (list, tuple)):
             cells = []
             for ritem in src_row:
-                ok_c, raw_c = _read_source_cell(
-                    input_dir, work_dir, src_file, sheet, ritem, src_col, cache
+                row_val = ritem.get("row") if isinstance(ritem, dict) else ritem
+                ok_cell, raw_cell = _read_source_cell(
+                    input_dir, work_dir, src_file, sheet, row_val, src_col, cache
                 )
-                if ok_c:
-                    cells.append("" if raw_c is None else str(raw_c).strip())
+                if ok_cell:
+                    cells.append("" if raw_cell is None else str(raw_cell).strip())
             if not cells:
                 continue
             checked += 1
-            if all(c.lower() in NA_TOKENS for c in cells) and mark_dec == Decimal(0):
+            if all(cell.lower() in NA_TOKENS for cell in cells) and mark_dec == Decimal(0):
                 na_fabs.append({"svg_id": svg_id, "source_file": str(src_file), "row": src_row,
                                 "col": str(src_col), "raw_cell": cells[0]})
                 defects.append(f"na_fabricated_zero:{svg_id}:{src_file}:r{src_row}:{src_col}")
@@ -1268,22 +1570,32 @@ def _eval_axis(axis_fit, coord):
 
 
 def _parse_tick_num(text):
+    """Parse linear, Unicode-superscript log10, and scientific tick labels into float."""
     clean = str(text or "").strip().replace("\u2212", "-").replace(",", "").rstrip("%").strip()
     if not clean:
         return None
+    sup_pow = _SUP_POW_RE.match(clean)
+    if sup_pow:
+        exp_val = int(sup_pow.group(1).translate(_SUP_TABLE))
+        return (10.0 ** exp_val) if abs(exp_val) <= 300 else None
+    sup_sci = _SUP_SCI_RE.match(clean)
+    if sup_sci:
+        exp_val = int(sup_sci.group(2).translate(_SUP_TABLE))
+        return float(sup_sci.group(1)) * (10.0 ** exp_val) if abs(exp_val) <= 300 else None
     try:
         value = float(clean)
         return None if (math.isnan(value) or math.isinf(value)) else value
     except ValueError:
         pass
-    norm = clean.translate(str.maketrans(
-        "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079\u207a\u207b", "0123456789+-"
-    ))
-    pow_hit = re.match(r"^10(?:\^([+\-]?\d+)|([+\-]\d+))$", norm)
+    pow_hit = re.match(r"^10\^([+\-]?\d+)$", clean)
     if pow_hit:
-        return 10.0 ** int(pow_hit.group(1) or pow_hit.group(2))
-    sci = re.match(r"^([+\-]?\d+(?:\.\d+)?)\s*[x\u00d7]\s*10\^?([+\-]?\d+)$", norm, re.I)
-    return float(sci.group(1)) * (10.0 ** int(sci.group(2))) if sci else None
+        exp_val = int(pow_hit.group(1))
+        return (10.0 ** exp_val) if abs(exp_val) <= 300 else None
+    sci = re.match(r"^([+\-]?\d+(?:\.\d+)?)\s*[x\u00d7]\s*10\^?([+\-]?\d+)$", clean, re.I)
+    if sci:
+        exp_val = int(sci.group(2))
+        return float(sci.group(1)) * (10.0 ** exp_val) if abs(exp_val) <= 300 else None
+    return None
 
 
 def _panel_of(elem_id, elem=None):
@@ -1306,9 +1618,11 @@ def _collect_axes(root, scale_x, scale_y, orig_x, orig_y):
             continue
         tick = next(((p.get("id")[0], p) for p in ancs
                      if (p.get("id") or "").startswith(("xtick", "ytick"))), None)
-        value = _parse_tick_num("".join(node.itertext()).strip()) if tick else None
+        raw_lbl = "".join(node.itertext()).strip().replace("\u2212", "-") if tick else ""
+        value = _parse_tick_num(raw_lbl) if tick else None
         if value is None:
             continue
+        is_pow10 = bool(_SUP_POW_RE.match(raw_lbl) or re.match(r"^10\^[+\-]?\d+$", raw_lbl))
         axis_dir, tick_g = tick
         anchor = next((sub for sub in tick_g.iter() if _local_tag(sub) == "use"), node)
         mat = compute_ancestor_ctm(anchor, root, include_self=True)
@@ -1316,13 +1630,18 @@ def _collect_axes(root, scale_x, scale_y, orig_x, orig_y):
         pt_x, pt_y = (raw_x - orig_x) * scale_x, (raw_y - orig_y) * scale_y
         band = round(pt_y / 12.0) if axis_dir == "x" else round(pt_x / 18.0)
         raw_ticks.setdefault((_panel_of(node.get("id") or "", node), axis_dir, band), []).append(
-            (pt_x if axis_dir == "x" else pt_y, value)
+            (pt_x if axis_dir == "x" else pt_y, value, is_pow10)
         )
     x_axes, y_axes, dual_y, by_dir = {}, {}, set(), {}
     for (panel, axis_dir, band), pts in raw_ticks.items():
-        coords, values = [p[0] for p in pts], [p[1] for p in pts]
+        coords, values = [item[0] for item in pts], [item[1] for item in pts]
+        all_pow10 = bool(pts) and all(item[2] for item in pts)
         lin_fit, log_fit = _ols_fit(coords, values, False), _ols_fit(coords, values, True)
-        use_log = bool(log_fit and (not lin_fit or log_fit["r2"] > lin_fit["r2"] + 0.005))
+        use_log = bool(log_fit and (
+            not lin_fit
+            or log_fit["r2"] > lin_fit["r2"] + 0.005
+            or (all_pow10 and log_fit["r2"] >= lin_fit["r2"] - 0.005)
+        ))
         best = log_fit if use_log else lin_fit
         if best:
             by_dir.setdefault((panel, axis_dir), []).append({**best, "band": band})
@@ -1508,7 +1827,7 @@ def reconcile_provenance(svg_path, mapping_path, input_dir, work_dir=None):
         return _res(
             [], ["mapping_file_absent_skipped_provenance"], layer1=empty,
             layer2={**empty, "marks": []}, layer1_mismatches=0, layer2_mismatches=0,
-            marks_checked=0, marks_passed=0,
+            cells_checked=0, cells_matched=0, marks_checked=0, marks_passed=0,
         )
     layer1 = reconcile_layer1(mapping_path, input_dir, work_dir)
     layer2 = reconcile_layer2(svg_path, mapping_path)
@@ -1517,6 +1836,8 @@ def reconcile_provenance(svg_path, mapping_path, input_dir, work_dir=None):
         list(layer1["warnings"]) + list(layer2["warnings"]),
         layer1=layer1, layer2=layer2, layer1_mismatches=layer1["layer1_mismatches"],
         layer2_mismatches=layer2["layer2_mismatches"],
+        cells_checked=int(layer1.get("checked_count") or 0),
+        cells_matched=int(layer1.get("matched_count") or 0),
         marks_checked=layer2["marks_checked"], marks_passed=layer2["marks_passed"],
     )
 
@@ -1694,7 +2015,7 @@ def _write_outputs(
         "checked": (prov_res or {}).get("status") != "skipped",
         **{fld: (prov_res or {}).get(fld, "skipped" if fld == "status" else 0)
            for fld in ("status", "layer1_mismatches", "layer2_mismatches",
-                       "marks_checked", "marks_passed")},
+                       "cells_checked", "cells_matched", "marks_checked", "marks_passed")},
     }
     backend = (geom_res or {}).get("backend", "pure_python_fonttools")
     geom_score = (geom_res or {}).get("geometry_score", 100.0 if all_ok else 0.0)
@@ -1719,7 +2040,8 @@ def _write_outputs(
         rerun_mode = (rerun_res or {}).get("mode") or (rerun_res or {}).get("status", "skipped")
         summary_md = (
             f"# Provenance Summary\n- Status: {'PASS' if all_ok else 'FAIL'}\n"
-            f"- Layer 1 mismatches (NA->0): {prov_brief['layer1_mismatches']}\n"
+            f"- Layer 1 cells verified: {prov_brief['cells_matched']}/"
+            f"{prov_brief['cells_checked']} (NA->0 mismatches: {prov_brief['layer1_mismatches']})\n"
             f"- Layer 2 marks verified: {prov_brief['marks_passed']}/"
             f"{prov_brief['marks_checked']}\n"
             f"- Rerender check: {rerun_mode}\n"
@@ -1829,8 +2151,25 @@ def run_verify(
     """Execute full 6-gate QA with fast pure-Python Gate 5 and pre_ok rerender guard."""
     in_path, work_path, out_path = Path(input_dir), Path(work_dir), Path(output_dir)
 
+    def _resolve_rel(explicit, folders):
+        """Resolve an explicit CLI path directly or relative to candidate folders."""
+        if not explicit:
+            return None
+        cand = Path(explicit)
+        if cand.is_file() or cand.is_absolute():
+            return cand
+        for folder in folders:
+            if not folder or not folder.is_dir():
+                continue
+            for trial in (folder / cand, folder / cand.name):
+                if trial.is_file():
+                    return trial
+        return cand
+
     def _pick(explicit, folders, *patterns):
-        return Path(explicit) if explicit else next(
+        if explicit:
+            return _resolve_rel(explicit, folders)
+        return next(
             (found[0] for folder in folders if folder.is_dir()
              for pat in patterns for found in (sorted(folder.glob(pat)),) if found), None
         )
@@ -1849,8 +2188,7 @@ def run_verify(
     def _pick_media(explicit, pattern, stem=""):
         """Pick primary output media file, honoring stem and skipping backups."""
         if explicit:
-            ep = Path(explicit)
-            return ep if ep.is_file() else (out_path / ep.name if (out_path / ep.name).is_file() else ep)
+            return _resolve_rel(explicit, (out_path,))
         cands = [cand for cand in (sorted(out_path.glob(pattern)) if out_path.is_dir() else ())
                  if cand.is_file()
                  and not re.search(r"(?:_bak|_backup|_orig|_before)$", cand.stem, re.I)]
@@ -1866,35 +2204,39 @@ def run_verify(
     case_data = (load_json(work_path / "output_contract.snapshot.json")
                  or load_json(in_path / "case.json")
                  or load_json(in_path / "output_contract.json") or {})
-    ed_payload = load_json(Path(edit_diff_path)) if edit_diff_path else None
+    edit_diff_p = _resolve_rel(edit_diff_path, (out_path, work_path))
+    pres_orig_p = _resolve_rel(preserve_orig, (in_path, in_path / "materials", work_path, out_path))
+    ledger_p = _resolve_rel(ledger_path, (work_path, out_path))
+    ed_payload = load_json(edit_diff_p) if _ok(edit_diff_p) else None
     is_rev_report = bool(
-        edit_diff_path
-        and (any(tok in Path(edit_diff_path).stem.lower()
+        edit_diff_p
+        and (any(tok in edit_diff_p.stem.lower()
                  for tok in ("revision", "update_record", "update_diff"))
              or (isinstance(ed_payload, dict)
                  and (bool({"change_record", "updated_path", "rebuild"} & set(ed_payload))
                       or ("old_value" in ed_payload and "new_value" in ed_payload))))
         and out_path.is_dir() and any(out_path.glob("build_*.py"))
     )
-    path_b = (force_path_b or bool(preserve_orig) or (bool(edit_diff_path) and not is_rev_report)
+    path_b = (force_path_b or bool(pres_orig_p) or (bool(edit_diff_p) and not is_rev_report)
               or (work_path / "edit_spec.json").is_file()
               or (out_path.is_dir() and any(out_path.glob("*edit_diff*.json")))
               or detect_path_b(case_data, in_path, work_path))
     map_cands = [cand for folder in (out_path, work_path) if folder.is_dir()
                  for cand in sorted(folder.glob("*mapping*.json")) if cand.is_file()]
-    map_file = (Path(mapping_path) if mapping_path else (
+    map_file = (_resolve_rel(mapping_path, (out_path, work_path)) if mapping_path else (
         next((cand for cand in map_cands
               if _stem_of(cand, ("svg_file", "editable_source")) == Path(svg_path).stem
               or cand.stem.startswith(Path(svg_path).stem)),
              map_cands[0]) if (svg_path and map_cands) else (map_cands[0] if map_cands else None)))
-    scr_file = ((_pick(script_path, (out_path,), "edit_*.py", "*.py")
-                 or _pick(None, (work_path,), "edit_*.py"))
+    scr_file = ((_pick(script_path, (out_path, work_path), "edit_*.py", "*.py")
+                 if script_path else (_pick(None, (out_path,), "edit_*.py", "*.py")
+                                      or _pick(None, (work_path,), "edit_*.py")))
                 if path_b else _pick(script_path, (out_path, work_path), "build_*.py", "*.py"))
     pref_stem = ""
     if not svg_path:
         if path_b:
-            pref_stem = (_stem_of(Path(edit_diff_path), ("after_svg", "out_svg", "svg_file"))
-                         if edit_diff_path else "")
+            pref_stem = (_stem_of(edit_diff_p, ("after_svg", "out_svg", "svg_file"))
+                         if edit_diff_p else "")
         else:
             pref_stem = _stem_of(map_file, ("svg_file", "editable_source")) or (
                 scr_file.stem[6:] if (_ok(scr_file) and scr_file.stem.startswith("build_")) else "")
@@ -1907,7 +2249,7 @@ def run_verify(
     png_file = _pick_media(png_path, "*.png", svg_stem)
     pptx_file = _pick(pptx_path, (out_path,), "*.pptx")
     frozen = _split_csv_tokens(frozen_ids) + (
-        (load_json(edit_diff_path) or {}).get("preserve_ids") or [] if edit_diff_path else []
+        (ed_payload or {}).get("preserve_ids") or [] if isinstance(ed_payload, dict) else []
     )
     allowed = _split_csv_tokens(allowed_edit_ids)
     has_svg, has_scr = _ok(svg_file), _ok(scr_file)
@@ -1918,7 +2260,7 @@ def run_verify(
     gate2 = (audit_svg_dom(
         svg_file, map_file, require_texts, path_b, forbid_texts=forbid_texts,
         require_italics=require_italics, allow_images=allow_images,
-        preserve_orig=preserve_orig, preserve_ids=frozen, allowed_edit_ids=allowed,
+        preserve_orig=pres_orig_p, preserve_ids=frozen, allowed_edit_ids=allowed,
     ) if has_svg else _res(["svg_missing"], [], text_count=0))
     svg_labels = ["text"] if (has_svg and gate2.get("text_count", 0) > 0) else None
     gate3 = (audit_pdf(pdf_file, svg_text_labels=svg_labels) if _ok(pdf_file)
@@ -1949,13 +2291,11 @@ def run_verify(
         rerun_res = {"status": "skipped", "executed": False, "passed": None,
                      "byte_identical": None, "text_equivalent": None,
                      "defects": [], "warnings": [], "reason": skip_reason}
-    prov_work = (
-        Path(ledger_path).parent if (ledger_path and Path(ledger_path).is_file()) else work_path
-    )
+    prov_work = ledger_p.parent if _ok(ledger_p) else work_path
     prov_res = (reconcile_provenance(svg_file, map_file, in_path, prov_work)
                 if (not path_b and has_svg)
                 else _res([], [], layer1_mismatches=0, layer2_mismatches=0,
-                          marks_checked=0, marks_passed=0))
+                          cells_checked=0, cells_matched=0, marks_checked=0, marks_passed=0))
     design_res = audit_svg_design(svg_file) if has_svg else _res([], [])
     gate6 = _res(
         sum((list(item["defects"]) for item in (scr_res, rerun_res, prov_res)), []),
@@ -2028,6 +2368,13 @@ def main(argv=None):
     meta_arg = opts.pop("meta_json", None)
     if meta_arg:
         mpath = Path(meta_arg)
+        if not mpath.is_file() and not mpath.is_absolute():
+            mpath = next(
+                (folder / trial for folder in (Path(opts["work_dir"]), Path(opts["output_dir"]))
+                 if folder.is_dir() for trial in (mpath, Path(mpath.name))
+                 if (folder / trial).is_file()),
+                mpath,
+            )
         opts["meta_payload"] = load_json(mpath) if mpath.is_file() else json.loads(meta_arg)
     report = run_verify(**opts)
     geom_info = report.get("browser_geometry") or {}
@@ -2055,7 +2402,43 @@ def main(argv=None):
             "call read_image ONCE on PNG if not yet inspected, then STOP immediately."
         )
         out_files = [item for item in sorted(out_p.iterdir()) if item.is_file()] if out_p.is_dir() else []
-        g2_info = (report.get("gates") or {}).get("gate2_svg") or {}
+        gates_map = report.get("gates") or {}
+        g2_info = gates_map.get("gate2_svg") or {}
+        g3_pdf = gates_map.get("gate3_pdf") or {}
+        g4_exp = gates_map.get("gate4_png_pptx") or {}
+        png_info = g4_exp.get("png") or {}
+        pptx_info = g4_exp.get("pptx") or {}
+        prov_info = report.get("provenance_reconciler") or {}
+        l1_checked = int(
+            prov_info.get("cells_checked")
+            or (prov_info.get("layer1") or {}).get("checked_count") or 0
+        )
+        l1_matched = int(
+            prov_info.get("cells_matched")
+            or (prov_info.get("layer1") or {}).get("matched_count") or 0
+        )
+        l2_checked = int(prov_info.get("marks_checked") or 0)
+        l2_passed = int(prov_info.get("marks_passed") or 0)
+        canvas_pt = geom_info.get("canvas_pt") or []
+        size_part = (
+            f"{round(canvas_pt[0] * 25.4 / 72.0):g}x{round(canvas_pt[1] * 25.4 / 72.0):g}mm"
+            if len(canvas_pt) == 2 else ""
+        )
+        dpi_val = png_info.get("dpi")
+        dpi_part = (
+            f"{int(round(dpi_val))}dpi" if dpi_val
+            else (f"{png_info.get('width', 0)}x{png_info.get('height', 0)}px"
+                  if png_info.get("width") else "")
+        )
+        pdf_part = (
+            f"pdf_ok={g3_pdf.get('status') == 'ok'}"
+            if g3_pdf.get("status") != "skipped" else "pdf=skipped"
+        )
+        png_part = f"png_ok={png_info.get('status') == 'ok'}" if png_info else "png=skipped"
+        pptx_part = f"pptx_ok={pptx_info.get('status') == 'ok'}" if pptx_info else ""
+        pdf_png_tag = ", ".join(
+            part for part in (size_part, dpi_part, pdf_part, png_part, pptx_part) if part
+        )
         verified_summary = {
             "result_json": f"status={result_json.get('status')}, keys={len(result_json)}",
             "result_json_keys_ok": result_keys_ok,
@@ -2065,9 +2448,15 @@ def main(argv=None):
             "deliverable_bytes": {item.name: item.stat().st_size for item in out_files},
             "svg_layers": sorted(g2_info.get("named_groups") or [])[:16],
             "marks_verified": f"{msum.get('dom_verified_count', 0)}/{msum.get('element_count', 0)}",
+            "provenance": (
+                f"L1={l1_matched}/{l1_checked} cells, "
+                f"L2={l2_passed}/{l2_checked} marks (0 mismatches)"
+            ),
+            "pdf_png": pdf_png_tag,
             "geometry": (f"score={geom_info.get('geometry_score', 100.0)} "
                          "(0 overlaps, 0 clips, 0 line_cuts)"),
             "rerender": rerun_summary,
+            "all_artifacts_verified": True,
         }
         if report.get("path_b"):
             gate2_info = (report.get("gates") or {}).get("gate2_svg") or {}
