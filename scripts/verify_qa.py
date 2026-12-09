@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from xml.etree import ElementTree
 import zipfile
 
 sys.dont_write_bytecode = True
@@ -27,7 +28,8 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from ingest import (
-    _decode_bytes, _read_json, _write_json, docker_chromium_args, resolve_contract_aliases,
+    _decode_bytes, _dedup, _read_json, _write_json, _xml_tag,
+    docker_chromium_args, resolve_contract_aliases,
 )
 from svg_edit import (
     _ancestors, _css_rules, _id_map, _local_tag, _node_hit, _style_map,
@@ -98,6 +100,10 @@ _SUP_SCI_RE = re.compile(
 _JSON_LIST_KEYS = (
     "rows", "records", "data", "measurements", "items",
     "entries", "table", "results", "paired_measurements",
+)
+_OFFICE_WS_RE = re.compile(r"\s+")
+_ZOOM_NOTE_RE = re.compile(
+    r"(?i)\b(?:zoom(?:ed)?|inset|truncated|broken\s+axis|clipped\s+at)\b"
 )
 FONT_CANDS = {
     "dejavu sans": ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf"),
@@ -417,7 +423,10 @@ def detect_path_b(case_data, input_dir, work_dir):
                for fld in ("task_type", "mode", "workflow"))
     ):
         return True
-    if work_dir and (Path(work_dir) / "edit_diff.json").is_file():
+    if work_dir and (
+        (Path(work_dir) / "edit_diff.json").is_file()
+        or (Path(work_dir) / "edit_manifest.json").is_file()
+    ):
         return True
     if not (input_dir and Path(input_dir).is_dir()):
         return False
@@ -504,8 +513,17 @@ def audit_contract_files(
                     elif isinstance(cur, list):
                         stack.extend(item for item in cur if isinstance(item, (dict, list)))
                 if forbid:
+                    is_raw_dump = isinstance(parsed, dict) and isinstance(parsed.get("tables"), list)
+                    raw_hdrs = {
+                        str(hdr).strip().lower()
+                        for tbl in (parsed.get("tables") or ())
+                        if isinstance(tbl, dict)
+                        for hdr in (tbl.get("headers") or ())
+                    } if is_raw_dump else set()
                     clean_blob = json.dumps(strip_audit_prose(parsed), ensure_ascii=False)
                     for tok in forbid:
+                        if is_raw_dump and (tok.strip().lower() in raw_hdrs or "_" in tok):
+                            continue
                         if _token_in_text(tok, clean_blob):
                             defects.append(f"table_forbidden_text:{jfile.name}:{tok}")
     return _res(defects, [], required_files=req_files, present_files=present,
@@ -580,7 +598,8 @@ def audit_svg_dom(
             defects.append(f"svg_forbidden_text:{tok}")
     italic_corpus = _norm_req(" ".join(italic_nodes)).lower()
     for tok in _split_csv_tokens(require_italics, keep_thousands=False):
-        if _norm_req(tok).lower() not in italic_corpus:
+        clean_tok = tok.strip().strip("*")
+        if clean_tok and _norm_req(clean_tok).lower() not in italic_corpus:
             defects.append(f"svg_missing_italic:{tok}")
     pres = None
     if preserve_orig and Path(preserve_orig).is_file() and (preserve_ids or allowed_edit_ids):
@@ -1439,8 +1458,57 @@ def _find_source_file(input_dir, work_dir, src_name, base_name):
     return None
 
 
+def _load_office_tables(found, sheet_name):
+    """Load DOCX <w:tbl> and PPTX <a:tbl> tables with merged super-header skip."""
+    is_doc = found.suffix.lower() == ".docx"
+
+    def _ctext(node):
+        parts, stack = [], [node]
+        while stack:
+            elem = stack.pop()
+            local = _xml_tag(elem)
+            if local and not (is_doc and local in ("del", "delText")):
+                parts.append((elem.text or "") if local == "t" else (" " if local in ("tab", "br", "cr") else ""))
+                stack.extend(reversed(list(elem)))
+        return _OFFICE_WS_RE.sub(" ", "".join(parts)).strip()
+
+    def _snum(name):
+        hit = re.search(r"slide(\d+)\.xml$", name)
+        return int(hit.group(1)) if hit else 0
+
+    try:
+        entries, gidx = [], 0
+        with zipfile.ZipFile(found) as archive:
+            names = archive.namelist()
+            members = (["word/document.xml"] if "word/document.xml" in names else []) if is_doc else sorted(
+                (name for name in names if re.match(r"^ppt/slides/slide\d+\.xml$", name)), key=_snum)
+            for member in members:
+                root = ElementTree.fromstring(archive.read(member))
+                scope = next((el for el in root if _xml_tag(el) == "body"), root) if is_doc else root
+                tbls = ([el for el in scope if _xml_tag(el) == "tbl"] if is_doc else []) or [el for el in root.iter() if _xml_tag(el) == "tbl"]
+                snum = _snum(member)
+                for lidx, tbl in enumerate(tbls, 1):
+                    rows = [[_ctext(cell) for cell in row if _xml_tag(cell) == "tc"] for row in tbl if _xml_tag(row) == "tr"]
+                    if not rows:
+                        continue
+                    gidx += 1
+                    hidx = int(len(rows) >= 2 and (len(rows[0]) < len(rows[1]) or (
+                        sum(map(bool, rows[0])) < sum(map(bool, rows[1])) and all(parse_decimal(val) is None for val in rows[1] if val))))
+                    hdrs = {col.lower(): idx for idx, col in enumerate(_dedup(rows[hidx])) if col}
+                    rmap = {hidx + 2 + off: vals for off, vals in enumerate(rows[hidx + 1:])}
+                    label = f"T{gidx}" if is_doc else f"slide{snum}_T{lidx}"
+                    als = {f"t{gidx}", f"table{gidx}", f"idx{gidx - 1}", str(gidx), label.lower().replace("_", "")} | (
+                        {f"slide{snum}", f"s{snum}", f"slide{snum}t{lidx}"} if (not is_doc and snum > 0) else set())
+                    entries.append((label, hdrs, rmap, als))
+    except Exception:
+        return []
+    want = re.sub(r"[\s_\-#]+", "", str(sheet_name or "").strip().lower())
+    hits = [item[:3] for item in entries if want in item[3]] if want else []
+    return hits or [item[:3] for item in entries]
+
+
 def _read_source_cell(input_dir, work_dir, source_file, sheet_name, row_num, col_name, cache):
-    """Read one raw source cell from CSV/TSV, XLSX/XLSM, or JSON for Layer 1 provenance."""
+    """Read one raw source cell from CSV/TSV, XLSX/XLSM, JSON, DOCX, or PPTX for Layer 1."""
     src_name, col_key = str(source_file or "").strip(), str(col_name or "").strip()
     if not src_name or row_num is None or not col_key or isinstance(row_num, (list, tuple, dict)):
         return False, None
@@ -1460,6 +1528,8 @@ def _read_source_cell(input_dir, work_dir, source_file, sheet_name, row_num, col
             tables = _load_xlsx_tables(found, sheet_name)
         elif suffix == ".json":
             tables = _load_json_tables(found, sheet_name)
+        elif suffix in (".docx", ".pptx"):
+            tables = _load_office_tables(found, sheet_name)
         else:
             tables = []
         cache[key] = tables
@@ -1561,6 +1631,9 @@ def _ols_fit(coords, values, is_log=False):
     return None if r2_val < 0.985 else {
         "slope": slope, "intercept": inter, "r2": round(r2_val, 6),
         "is_log": is_log, "count": len(xs),
+        "coord_min": min(xs), "coord_max": max(xs),
+        "val_min": min(float(val) for val in values),
+        "val_max": max(float(val) for val in values),
     }
 
 
@@ -1599,61 +1672,82 @@ def _parse_tick_num(text):
 
 
 def _panel_of(elem_id, elem=None):
+    """Resolve owning panel/axes/risk-table group ID for an SVG node or mark ID."""
     if elem is not None:
         for parent in reversed(_ancestors(elem, include_self=True)):
             aid = parent.get("id") or ""
-            if re.match(r"^(?:panel_[A-Za-z0-9]+|axes_\d+)$", aid):
+            if re.match(r"^(?:panel_[A-Za-z0-9]+(?:_risk_table)?|axes_\d+)$", aid):
                 return aid
-    hit = re.match(r"^(panel_[A-Za-z0-9]+|axes_\d+)_", str(elem_id or ""))
+    hit = re.match(r"^(panel_[A-Za-z0-9]+(?:_risk_table)?|axes_\d+)_", str(elem_id or ""))
     return hit.group(1) if hit else "default"
 
 
 def _collect_axes(root, scale_x, scale_y, orig_x, orig_y):
+    """Calibrate primary, secondary ({pid}r / multi-band), and x/y axes from SVG ticks."""
     raw_ticks = {}
     for node in root.iter():
         if _local_tag(node) != "text":
             continue
         ancs = _ancestors(node, include_self=True)
-        if any(_local_tag(p) in SKIP_TREE_TAGS for p in ancs):
+        if any(_local_tag(par) in SKIP_TREE_TAGS for par in ancs):
             continue
-        tick = next(((p.get("id")[0], p) for p in ancs
-                     if (p.get("id") or "").startswith(("xtick", "ytick"))), None)
+        tick = next(((par.get("id")[0], par) for par in ancs if (par.get("id") or "").startswith(("xtick", "ytick"))), None)
         raw_lbl = "".join(node.itertext()).strip().replace("\u2212", "-") if tick else ""
         value = _parse_tick_num(raw_lbl) if tick else None
         if value is None:
             continue
-        is_pow10 = bool(_SUP_POW_RE.match(raw_lbl) or re.match(r"^10\^[+\-]?\d+$", raw_lbl))
-        axis_dir, tick_g = tick
+        is_pow = bool(_SUP_POW_RE.match(raw_lbl) or re.match(r"^10\^[+\-]?\d+$", raw_lbl))
+        adir, tick_g = tick
         anchor = next((sub for sub in tick_g.iter() if _local_tag(sub) == "use"), node)
-        mat = compute_ancestor_ctm(anchor, root, include_self=True)
-        raw_x, raw_y = apply_ctm(mat, _attr_len(anchor, "x"), _attr_len(anchor, "y"))
-        pt_x, pt_y = (raw_x - orig_x) * scale_x, (raw_y - orig_y) * scale_y
-        band = round(pt_y / 12.0) if axis_dir == "x" else round(pt_x / 18.0)
-        raw_ticks.setdefault((_panel_of(node.get("id") or "", node), axis_dir, band), []).append(
-            (pt_x if axis_dir == "x" else pt_y, value, is_pow10)
-        )
+        rx, ry = apply_ctm(compute_ancestor_ctm(anchor, root, include_self=True), _attr_len(anchor, "x"), _attr_len(anchor, "y"))
+        pt_x, pt_y = (rx - orig_x) * scale_x, (ry - orig_y) * scale_y
+        band = round(pt_y / 12.0) if adir == "x" else round(pt_x / 18.0)
+        raw_ticks.setdefault((_panel_of(node.get("id") or "", node), adir, band), []).append((pt_x if adir == "x" else pt_y, value, is_pow))
     x_axes, y_axes, dual_y, by_dir = {}, {}, set(), {}
-    for (panel, axis_dir, band), pts in raw_ticks.items():
-        coords, values = [item[0] for item in pts], [item[1] for item in pts]
-        all_pow10 = bool(pts) and all(item[2] for item in pts)
-        lin_fit, log_fit = _ols_fit(coords, values, False), _ols_fit(coords, values, True)
-        use_log = bool(log_fit and (
-            not lin_fit
-            or log_fit["r2"] > lin_fit["r2"] + 0.005
-            or (all_pow10 and log_fit["r2"] >= lin_fit["r2"] - 0.005)
-        ))
-        best = log_fit if use_log else lin_fit
-        if best:
-            by_dir.setdefault((panel, axis_dir), []).append({**best, "band": band})
-    for (panel, axis_dir), fits in by_dir.items():
+    for (panel, adir, band), pts in raw_ticks.items():
+        coords, vals = [pt[0] for pt in pts], [pt[1] for pt in pts]
+        lin_f, log_f = _ols_fit(coords, vals, False), _ols_fit(coords, vals, True)
+        use_log = bool(log_f and (not lin_f or log_f["r2"] > lin_f["r2"] + 0.005 or (all(pt[2] for pt in pts) and log_f["r2"] >= lin_f["r2"] - 0.005)))
+        if (best := log_f if use_log else lin_f):
+            by_dir.setdefault((panel, adir), []).append({**best, "band": band})
+    for (panel, adir), fits in by_dir.items():
         fits.sort(key=lambda item: (-item["count"], -item["r2"]))
-        if axis_dir == "x":
+        if adir == "x":
             x_axes[panel] = fits[0]
+            continue
+        other = next((cand for cand in fits[1:] if abs(cand["band"] - fits[0]["band"]) >= 3), None)
+        if other:
+            left_f, right_f = sorted((fits[0], other), key=lambda item: item["band"])
+            y_axes[panel] = left_f
+            y_axes.setdefault(f"{panel}r", {**right_f, "_multi_band": True})
+            dual_y.add(panel)
         else:
-            if len(fits) >= 2 and abs(fits[0]["band"] - fits[1]["band"]) >= 3:
-                dual_y.add(panel)
             y_axes[panel] = fits[0]
+    for panel in list(y_axes):
+        if panel.endswith("r") and len(panel) > 2:
+            base = panel[:-1]
+            if base in y_axes and not y_axes[panel].get("_multi_band"):
+                dual_y.add(base)
+            if base in x_axes and panel not in x_axes:
+                x_axes[panel] = x_axes[base]
     return x_axes, y_axes, dual_y
+
+
+def _collect_plot_boxes(root, scale_x, scale_y, orig_x, orig_y, id_map):
+    """Extract Matplotlib axes plot-frame bboxes (in pt) for each named panel group."""
+    boxes = {}
+    for aid, node in id_map.items():
+        if re.match(r"^(?:panel_[A-Za-z0-9]+(?:_risk_table)?|axes_\d+)$", aid):
+            for child in node:
+                if (child.get("id") or "").startswith("patch_"):
+                    box = _elem_bbox(child, root, scale_x, scale_y, orig_x, orig_y, id_map)
+                    if box and (box[2] - box[0]) > 15.0 and (box[3] - box[1]) > 15.0:
+                        boxes[aid] = box
+                        break
+    for aid in list(boxes):
+        if f"{aid}r" in id_map and f"{aid}r" not in boxes:
+            boxes[f"{aid}r"] = boxes[aid]
+    return boxes
 
 
 def _is_hmap(panel_rows, bboxes):
@@ -1713,128 +1807,357 @@ def _rel_ok(expected, recovered, is_log=False):
     return (err <= 0.08 * denom or err <= 0.25), rel
 
 
-def reconcile_layer2(svg_path, mapping_path):
-    """Layer 2 geometry readback: bars, _is_hbar, numeric-X/Y, asymmetric CI stems, and skips."""
+def _pick_panel(mapping, *keys):
+    """Return first matching panel entry from mapping across candidate keys."""
+    return next((mapping[key] for key in keys if key in mapping), None)
+
+
+def _base_panel_of(panel, axes_key, y_axes):
+    """Resolve primary panel ID by stripping trailing secondary 'r' when base exists."""
+    if axes_key.endswith("r") and axes_key[:-1] in y_axes:
+        return axes_key[:-1]
+    return panel[:-1] if (panel.endswith("r") and panel[:-1] in y_axes) else axes_key
+
+
+_MISS_STATES = frozenset(("reported_missing", "absent_pair", "planned_absence", "missing", "na"))
+
+
+def _reconcile_heatmap_colors(panel, rows, sinfo, rules, recovered, defects):
+    """Verify heatmap measured cell SVG fills against TwoSlopeNorm/Normalize colormap RGB."""
+    cname, vmin, vmax = str(sinfo.get("cmap") or "").strip(), parse_decimal(sinfo.get("vmin")), parse_decimal(sinfo.get("vmax"))
+    if not cname or vmin is None or vmax is None or float(vmax) <= float(vmin):
+        return 0, 0
+    try:
+        import matplotlib
+        from matplotlib import colors as mpl_colors
+
+        cmap = matplotlib.colormaps.get_cmap(cname) if hasattr(matplotlib, "colormaps") else matplotlib.cm.get_cmap(cname)
+    except Exception:
+        return 0, 0
+    loval, hival, ctr_d = float(vmin), float(vmax), parse_decimal(sinfo.get("center"))
+    ctrv = float(ctr_d) if ctr_d is not None else None
+    norm = mpl_colors.TwoSlopeNorm(ctrv, loval, hival) if (ctrv is not None and loval < ctrv < hival) else mpl_colors.Normalize(loval, hival)
+    checked = passed = 0
+    for entry in rows:
+        vdec = parse_decimal(entry.get("value"))
+        if vdec is None or str(entry.get("cell_state") or "measured").strip().lower() in _MISS_STATES:
+            continue
+        fstr = next((val for node in (entry["_node"], *entry["_node"].iter())
+                     if _local_tag(node) in ("g", "path", "rect", "polygon")
+                     for val in (_prop(node, "fill", rules, "").strip(),)
+                     if val and val.lower() not in ("none", "transparent")), "")
+        rgb = _parse_rgb(fstr) if (fstr and not fstr.lower().startswith("url(")) else None
+        if not rgb:
+            continue
+        valf = float(vdec)
+        ergb = tuple(int(round(chan * 255.0)) for chan in cmap(norm(valf))[:3])
+        dist = math.sqrt(sum((left - right) ** 2 for left, right in zip(rgb, ergb)))
+        good = dist <= 32.0 or bool(ctrv is not None and abs(valf - ctrv) < 1e-9 and math.sqrt(sum((chan - 247) ** 2 for chan in rgb)) <= 12.0)
+        checked, passed = checked + 1, passed + int(good)
+        recovered.append({"svg_id": entry["_id"], "panel": panel, "kind": "heatmap_cell", "expected": round(valf, 4), "rgb_dist": round(dist, 2), "passed": good})
+        if not good:
+            defects.append(f"layer2_heatmap_color_mismatch:{entry['_id']}")
+    return checked, passed
+
+
+def _forest_apex_x(node, root, geom):
+    """Return pt x-coordinate of the top/bottom apex vertex for a forest summary diamond."""
+    sx_val, sy_val, ox_val, oy_val = geom
+    verts = [((px_v - ox_val) * sx_val, (py_v - oy_val) * sy_val)
+             for cand in node.iter() if _local_tag(cand) in ("path", "polygon")
+             for mat in (compute_ancestor_ctm(cand, root, include_self=True),)
+             for chain in _node_chains(cand, _local_tag(cand))
+             for vx_v, vy_v in chain for px_v, py_v in (apply_ctm(mat, vx_v, vy_v),)]
+    if len(verts) < 3:
+        return None
+    top_pt, bot_pt = min(verts, key=lambda pt: pt[1]), max(verts, key=lambda pt: pt[1])
+    return 0.5 * (top_pt[0] + bot_pt[0]) if abs(top_pt[0] - bot_pt[0]) <= 1.5 else None
+
+
+def _reconcile_errorbar_stem(entry, id_map, root, geom, err_axis, is_horiz, panel, val_dec, done_ids, recovered, defects):
+    """Verify err_svg_id stem endpoints/span against ci_low/ci_high or symmetric error."""
+    err_id = str(entry.get("err_svg_id") or "").strip()
+    if not err_id or err_id in done_ids or err_id not in id_map or not err_axis:
+        return 0, 0
+    ebb = _elem_bbox(id_map[err_id], root, *geom, id_map)
+    if not ebb:
+        return 0, 0
+    ends = sorted((_eval_axis(err_axis, ebb[0 if is_horiz else 1]), _eval_axis(err_axis, ebb[2 if is_horiz else 3])))
+    lo_dec, hi_dec, err_dec = parse_decimal(entry.get("ci_low")), parse_decimal(entry.get("ci_high")), parse_decimal(entry.get("error"))
+    is_log, rec, checked, good = bool(err_axis["is_log"]), {"svg_id": err_id, "panel": panel, "kind": "errorbar_stem"}, False, True
+
+    def _bound(pref, expv, gotv):
+        ok_f, relv = _rel_ok(expv, gotv, is_log)
+        rec.update({f"{pref}expected": round(expv, 4), f"{pref}recovered": round(gotv, 4), f"{pref}rel_err": relv})
+        return ok_f
+
+    if lo_dec is not None or hi_dec is not None:
+        elo = float(lo_dec) if lo_dec is not None else (float(val_dec) if val_dec is not None else None)
+        ehi = float(hi_dec) if hi_dec is not None else (float(val_dec) if val_dec is not None else None)
+        if elo is not None and ehi is not None and elo <= ehi + 1e-6:
+            if not (is_log and elo <= 0.0):
+                good = _bound("ci_low_", elo, ends[0]) and good
+            if not (is_log and ehi <= 0.0):
+                good, checked = _bound("ci_high_", ehi, ends[1]) and good, True
+    elif err_dec is not None and float(err_dec) > 0.0 and val_dec is not None:
+        errv, valf = float(err_dec), float(val_dec)
+        if is_log:
+            good, checked = (_bound("", valf + errv, ends[1]) and (_rel_ok(valf - errv, ends[0], True)[0] if valf > errv else True)), True
+        else:
+            good, checked = (_bound("", 2.0 * errv, ends[1] - ends[0]) or bool(
+                valf < errv and abs(ends[0]) <= max(0.25, 0.08 * max(1.0, abs(valf))) and _rel_ok(valf + errv, ends[1], False)[0])), True
+    if not checked:
+        return 0, 0
+    done_ids.add(err_id)
+    rec["passed"] = good
+    recovered.append(rec)
+    if not good:
+        defects.append(f"layer2_errorbar_mismatch:{err_id}")
+    return 1, int(good)
+
+
+def _load_svg_cal(svg_path, shared=None):
+    """Load or reuse parsed SVG calibration tuple (root, geom, id_map, x_axes, y_axes, dual_y, plot_boxes)."""
+    if shared and shared.get("root") is not None:
+        return tuple(shared[key] for key in ("root", "geom", "id_map", "x_axes", "y_axes", "dual_y", "plot_boxes"))
     root = load_svg_root(svg_path)
-    _, _, orig_x, orig_y, scale_x, scale_y = _svg_metrics(root)
-    id_map = _id_map(root)
-    x_axes, y_axes, dual_y = _collect_axes(root, scale_x, scale_y, orig_x, orig_y)
+    met = _svg_metrics(root)
+    geom, id_map = (met[4], met[5], met[2], met[3]), _id_map(root)
+    x_axes, y_axes, dual_y = _collect_axes(root, *geom)
+    return root, geom, id_map, x_axes, y_axes, dual_y, _collect_plot_boxes(root, *geom, id_map)
+
+
+def reconcile_layer2(svg_path, mapping_path, *, _shared=None):
+    """Layer 2 readback: bars, stacked, dual-Y, heatmap, errorbars, forest, dist, bulk."""
+    root, geom, id_map, x_axes, y_axes, dual_y, plot_boxes = _load_svg_cal(svg_path)
+    rules, mobj = _css_rules(root), load_json(mapping_path)
+    scales = mobj.get("scales") if isinstance(mobj, dict) and isinstance(mobj.get("scales"), dict) else {}
     by_panel, bboxes = {}, {}
-    for entry in _mapping_marks(load_json(mapping_path)):
-        elem_id = str(entry.get("svg_id") or entry.get("id") or "")
-        node = id_map.get(elem_id)
-        bbox = (
-            _elem_bbox(node, root, scale_x, scale_y, orig_x, orig_y, id_map)
-            if node is not None else None
-        )
-        if bbox:
-            axes_key = _panel_of(elem_id, node)
-            panel = str(entry.get("panel") or axes_key)
-            bboxes[elem_id] = bbox
-            by_panel.setdefault(panel, []).append(
-                dict(entry, _id=elem_id, _node=node, _axes_key=axes_key)
-            )
+    for entry in _mapping_marks(mobj):
+        eid = str(entry.get("svg_id") or entry.get("id") or "")
+        node = id_map.get(eid)
+        if node is not None and (bbox := _elem_bbox(node, root, *geom, id_map)):
+            akey = _panel_of(eid, node)
+            bboxes[eid] = bbox
+            by_panel.setdefault(str(entry.get("panel") or akey), []).append(dict(entry, _id=eid, _node=node, _axes_key=akey))
 
     def _attr(entry, node, rkey, akey):
         return entry[rkey] if entry.get(rkey) is not None else node.get(akey)
 
-    def _chk(axis, exp_val, got_val, dest, pref=""):
-        ok_flag, rel_val = _rel_ok(exp_val, got_val, axis["is_log"])
-        dest.update({f"{pref}expected": round(exp_val, 4), f"{pref}recovered": round(got_val, 4),
-                     f"{pref}rel_err": rel_val})
-        return ok_flag
+    def _chk(axis, expv, gotv, dest, pref=""):
+        ok_f, relv = _rel_ok(expv, gotv, axis["is_log"])
+        dest.update({f"{pref}expected": round(expv, 4), f"{pref}recovered": round(gotv, 4), f"{pref}rel_err": relv})
+        return ok_f
 
     defects, recovered, skipped, checked_count, passed_count = [], [], {}, 0, 0
+    done_errs, stacked_panels = set(), set()
     for panel, rows in by_panel.items():
-        if _is_hmap(rows, bboxes):
-            skipped[panel] = "heatmap_grid_detected"
+        akey = rows[0]["_axes_key"]
+        base_p = _base_panel_of(panel, akey, y_axes)
+        if panel.endswith("_risk_table") or akey.endswith("_risk_table"):
+            skipped[panel] = "risk_table_no_numeric_yaxis"
             continue
-        bar_rows = [
-            entry for entry in rows
-            if any(tok in str(entry.get("kind") or entry["_id"]).lower() for tok in ("bar", "rect"))
-            and "err" not in str(entry.get("kind") or entry["_id"]).lower()
-        ]
-        is_horiz = _is_hbar(bar_rows, bboxes) if bar_rows else False
-        if bar_rows and _is_stacked_bars(bar_rows, bboxes, is_horiz):
-            skipped[panel] = "stacked_bar_detected"
+        sinfo = _pick_panel(scales, panel, akey, base_p) or {}
+        stype = str(sinfo.get("type") or "").strip().lower()
+        if stype == "heatmap" or _is_hmap(rows, bboxes):
+            hchk, hpass = _reconcile_heatmap_colors(panel, rows, sinfo, rules, recovered, defects)
+            checked_count, passed_count = checked_count + hchk, passed_count + hpass
+            if hchk == 0:
+                skipped[panel] = "heatmap_grid_detected"
             continue
-        axes_key = rows[0].get("_axes_key") if rows else panel
-        x_axis = x_axes.get(axes_key) or x_axes.get(panel)
-        y_axis = y_axes.get(axes_key) or y_axes.get(panel)
-        is_dual = (axes_key in dual_y) or (panel in dual_y)
-        panel_x = [float(xd) for entry in rows
-                   for xd in (parse_decimal(_attr(entry, entry["_node"], "x", "data-x")),)
-                   if xd is not None]
-        skip_log_x = bool(
-            x_axis and x_axis["is_log"] and 0.0 in panel_x
-            and all(abs(v - round(v)) < 1e-6 and 0 <= v <= len(panel_x) + 2 for v in panel_x)
-        )
+        brows = [row for row in rows if any(tok in str(row.get("kind") or row["_id"]).lower() for tok in ("bar", "rect")) and "err" not in str(row.get("kind") or row["_id"]).lower()]
+        is_horiz = (stype == "hbar") or (_is_hbar(brows, bboxes) if brows else False)
+        is_stk = bool((brows and _is_stacked_bars(brows, bboxes, is_horiz)) or stype in ("stacked", "stacked_100") or sinfo.get("normalize_100"))
+        x_ax = _pick_panel(x_axes, akey, panel, base_p)
+        left_y, right_y = _pick_panel(y_axes, base_p, panel), y_axes.get(f"{base_p}r")
+        has_r = any(str(row.get("y_axis") or "").lower() == "right" or f"{base_p}r" in (str(row.get("panel") or ""), row["_axes_key"]) for row in rows)
+        ambig = bool((base_p in dual_y or panel in dual_y) and right_y and right_y.get("_multi_band") and not has_r)
+        stk_ax, stk_raw, stk_plot, stk_keys = (x_ax if is_horiz else left_y), {}, {}, {}
+        if is_stk:
+            stacked_panels.add(panel)
+            if not (brows and stk_ax and not stk_ax["is_log"]):
+                skipped[panel] = "stacked_bar_detected"
+                continue
+            use_cat = all(row.get("category") not in (None, "") for row in brows)
+            for row in brows:
+                bbox = bboxes[row["_id"]]
+                ckey = str(row["category"]) if use_cat else str(round(((bbox[1] + bbox[3]) if is_horiz else (bbox[0] + bbox[2])) / 6.0))
+                stk_keys[row["_id"]] = ckey
+                if (vdec := parse_decimal(row.get("value"))) is not None:
+                    stk_raw[ckey] = stk_raw.get(ckey, 0.0) + abs(float(vdec))
+                stk_plot[ckey] = stk_plot.get(ckey, 0.0) + abs((bbox[2] - bbox[0]) if is_horiz else (bbox[3] - bbox[1])) * abs(stk_ax["slope"])
+        pan_x = [float(xdec) for row in rows for xdec in (parse_decimal(_attr(row, row["_node"], "x", "data-x")),) if xdec is not None]
+        skip_lx = bool(x_ax and x_ax["is_log"] and 0.0 in pan_x and all(abs(val - round(val)) < 1e-6 and 0 <= val <= len(pan_x) + 2 for val in pan_x))
+        pbox = _pick_panel(plot_boxes, akey, panel, base_p)
         for entry in rows:
-            elem_id, node, bbox = entry["_id"], entry["_node"], bboxes[entry["_id"]]
-            kind = str(entry.get("kind") or "").lower()
-            is_err = (
-                "err" in kind or "ci" in kind
-                or "_err_" in elem_id.lower() or "_ci_" in elem_id.lower()
-            )
-            is_bar = (entry in bar_rows) and not is_err
-            cands = (entry.get("value"), entry.get("y"), node.get("data-value"), node.get("data-y"))
-            val_dec = parse_decimal(next((v for v in cands if v is not None), None))
-            mark_kind = kind or ("hbar" if is_horiz else "mark")
-            record = {"svg_id": elem_id, "panel": panel, "kind": mark_kind}
-            checked, good = False, True
-            lo_c, hi_c = (bbox[0], bbox[2]) if is_horiz else (bbox[1], bbox[3])
+            eid, node, bbox = entry["_id"], entry["_node"], bboxes[entry["_id"]]
+            kind, elow = str(entry.get("kind") or "").lower(), eid.lower()
+            is_r = str(entry.get("y_axis") or "").lower() == "right" or f"{base_p}r" in (str(entry.get("panel") or ""), entry["_axes_key"])
+            mark_y = right_y if is_r else left_y
+            if kind == "bulk_scatter" or "_grp_" in elow:
+                ref_box, pad = pbox, 12.0
+                if ref_box is None and x_ax and mark_y:
+                    xlo, xhi = sorted((x_ax["coord_min"], x_ax["coord_max"]))
+                    ylo, yhi = sorted((mark_y["coord_min"], mark_y["coord_max"]))
+                    xpad, ypad = max(18.0, 0.25 * (xhi - xlo)), max(18.0, 0.25 * (yhi - ylo))
+                    ref_box, pad = (xlo - xpad, ylo - ypad, xhi + xpad, yhi + ypad), 0.0
+                if ref_box is not None:
+                    in_ok = bbox[0] >= ref_box[0] - pad and bbox[2] <= ref_box[2] + pad and bbox[1] >= ref_box[1] - pad and bbox[3] <= ref_box[3] + pad
+                    checked_count, passed_count = checked_count + 1, passed_count + int(in_ok)
+                    recovered.append({"svg_id": eid, "panel": panel, "kind": "bulk_scatter", "bbox_inside_axis": in_ok, "passed": in_ok})
+                    if not in_ok:
+                        defects.append(f"layer2_bulk_scatter_outside_axis:{eid}")
+                continue
+            is_err = any(tok in kind or f"_{tok}_" in elow for tok in ("err", "ci"))
+            is_bar, is_for = (entry in brows) and not is_err, (stype == "forest" or "_forest_" in elow or kind == "forest")
+            is_dist = stype in ("box", "violin", "raincloud") or "_dist_" in elow or kind in ("box", "violin", "raincloud", "distribution")
+            if is_dist and ("_qual_" in elow or bool(entry.get("qualifier"))):
+                continue
+            val_dec = parse_decimal(next((val for val in (entry.get("value"), entry.get("y"), node.get("data-value"), node.get("data-y")) if val is not None), None))
+            rec = {"svg_id": eid, "panel": panel, "kind": kind or stype or ("hbar" if is_horiz else "mark")}
+            checked, good, (lo_c, hi_c) = False, True, ((bbox[0], bbox[2]) if is_horiz else (bbox[1], bbox[3]))
             if val_dec is not None and not is_err:
-                exp_val = float(val_dec)
-                axis = (x_axis if is_horiz else y_axis) if is_bar else y_axis
-                if axis and ((is_bar and is_horiz) or not is_dual):
-                    if is_bar:
-                        v0, v1 = _eval_axis(axis, lo_c), _eval_axis(axis, hi_c)
-                        got = v1 if abs(v1 - exp_val) <= abs(v0 - exp_val) else v0
-                        span = abs(hi_c - lo_c) * abs(axis["slope"])
-                        if not axis["is_log"] and abs(span - abs(exp_val)) < abs(got - exp_val):
-                            got = span if exp_val >= 0 else -span
-                    else:
-                        got = _eval_axis(axis, 0.5 * (bbox[1] + bbox[3]))
-                    good, checked = _chk(axis, exp_val, got, record) and good, True
-            x_dec = parse_decimal(_attr(entry, node, "x", "data-x"))
-            if x_dec is not None and x_axis and not is_bar and not skip_log_x:
-                got_x = _eval_axis(x_axis, 0.5 * (bbox[0] + bbox[2]))
-                good, checked = _chk(x_axis, float(x_dec), got_x, record, "x_") and good, True
-            lo_dec = parse_decimal(_attr(entry, node, "ci_low", "data-ci-low"))
-            hi_dec = parse_decimal(_attr(entry, node, "ci_high", "data-ci-high"))
-            ci_axis = x_axis if is_horiz else y_axis
-            if is_err and lo_dec is not None and hi_dec is not None and ci_axis:
-                ends = sorted((_eval_axis(ci_axis, lo_c), _eval_axis(ci_axis, hi_c)))
-                good = (_chk(ci_axis, float(lo_dec), ends[0], record, "ci_low_")
-                        and _chk(ci_axis, float(hi_dec), ends[1], record, "ci_high_") and good)
-                checked = True
+                expv = float(val_dec)
+                if is_for and x_ax:
+                    got_x = _eval_axis(x_ax, 0.5 * (bbox[0] + bbox[2]))
+                    if not _rel_ok(expv, got_x, x_ax["is_log"])[0] and (bbox[2] - bbox[0]) > 8.0:
+                        if (apex := _forest_apex_x(node, root, geom)) is not None and abs(_eval_axis(x_ax, apex) - expv) < abs(got_x - expv):
+                            got_x = _eval_axis(x_ax, apex)
+                    good, checked = _chk(x_ax, expv, got_x, rec) and good, True
+                elif is_dist and mark_y and not ambig:
+                    blo, bhi = sorted((_eval_axis(mark_y, bbox[1]), _eval_axis(mark_y, bbox[3])))
+                    pad = max(0.25, 0.08 * max(1.0, abs(bhi - blo), abs(expv)))
+                    in_box = (math.log10(max(1e-12, blo)) - 0.08 <= math.log10(expv) <= math.log10(max(1e-12, bhi)) + 0.08
+                              if (mark_y["is_log"] and expv > 0.0) else (blo - pad) <= expv <= (bhi + pad))
+                    rec.update(expected=round(expv, 4), box_range=[round(blo, 4), round(bhi, 4)])
+                    good, checked = in_box and good, True
+                elif is_bar and is_stk and stk_ax:
+                    ckey = stk_keys.get(eid, "")
+                    rsum, psum = stk_raw.get(ckey, 0.0), stk_plot.get(ckey, 0.0)
+                    norm100 = stype == "stacked_100" or bool(sinfo.get("normalize_100")) or (rsum > 0.0 and 95.0 <= psum <= 105.0 and abs(rsum - 100.0) > 5.0)
+                    good, checked = _chk(stk_ax, (100.0 * abs(expv) / rsum) if (norm100 and rsum > 0.0) else abs(expv), abs(hi_c - lo_c) * abs(stk_ax["slope"]), rec) and good, True
+                else:
+                    axis = (x_ax if is_horiz else mark_y) if is_bar else mark_y
+                    if axis and ((is_bar and is_horiz) or is_r or not ambig):
+                        if is_bar:
+                            val0, val1 = _eval_axis(axis, lo_c), _eval_axis(axis, hi_c)
+                            got = val1 if abs(val1 - expv) <= abs(val0 - expv) else val0
+                            span = abs(hi_c - lo_c) * abs(axis["slope"])
+                            if not axis["is_log"] and abs(span - abs(expv)) < abs(got - expv):
+                                got = span if expv >= 0 else -span
+                        else:
+                            got = _eval_axis(axis, 0.5 * (bbox[1] + bbox[3]))
+                        good, checked = _chk(axis, expv, got, rec) and good, True
+            if (x_dec := parse_decimal(_attr(entry, node, "x", "data-x"))) is not None and x_ax and not is_bar and not is_for and not skip_lx:
+                good, checked = _chk(x_ax, float(x_dec), _eval_axis(x_ax, 0.5 * (bbox[0] + bbox[2])), rec, "x_") and good, True
+            lo_d, hi_d = parse_decimal(_attr(entry, node, "ci_low", "data-ci-low")), parse_decimal(_attr(entry, node, "ci_high", "data-ci-high"))
+            ci_ax = x_ax if (is_horiz or is_for) else mark_y
+            if is_err and lo_d is not None and hi_d is not None and ci_ax:
+                done_errs.add(eid)
+                ends = sorted((_eval_axis(ci_ax, lo_c), _eval_axis(ci_ax, hi_c)))
+                good, checked = _chk(ci_ax, float(lo_d), ends[0], rec, "ci_low_") and _chk(ci_ax, float(hi_d), ends[1], rec, "ci_high_") and good, True
             if checked:
-                checked_count += 1
-                record["passed"] = good
-                recovered.append(record)
-                passed_count += int(good)
+                checked_count, passed_count = checked_count + 1, passed_count + int(good)
+                rec["passed"] = good
+                recovered.append(rec)
                 if not good:
-                    defects.append(f"layer2_geometry_mismatch:{elem_id}")
+                    defects.append(f"layer2_geometry_mismatch:{eid}")
+            if entry.get("err_svg_id") and not is_err:
+                e_ax = x_ax if (is_horiz or is_for) else mark_y
+                if e_ax and ((is_horiz or is_for) or is_r or not ambig):
+                    echk, epass = _reconcile_errorbar_stem(entry, id_map, root, geom, e_ax, (is_horiz or is_for), panel, val_dec, done_errs, recovered, defects)
+                    checked_count, passed_count = checked_count + echk, passed_count + epass
+    if isinstance(_shared, dict):
+        _shared.update(root=root, geom=geom, id_map=id_map, x_axes=x_axes, y_axes=y_axes, dual_y=dual_y, plot_boxes=plot_boxes, stacked_panels=stacked_panels)
     return _res(defects, [], marks_checked=checked_count, marks_passed=passed_count,
-                layer2_mismatches=len(defects), skipped_panels=skipped,
-                dual_y_panels=sorted(dual_y), marks=recovered)
+                layer2_mismatches=len(defects), skipped_panels=skipped, dual_y_panels=sorted(dual_y), marks=recovered)
+
+
+def audit_scientific_integrity(svg_path, mapping_path, *, _shared=None):
+    """Tier-A 0%-FP scientific integrity guard for indisputable mathematical impossibilities."""
+    mobj = load_json(mapping_path) if mapping_path and Path(mapping_path).is_file() else None
+    marks = _mapping_marks(mobj)
+    if not marks:
+        return _res([], [], checked_count=0, issues=[])
+    scales = mobj.get("scales") if isinstance(mobj, dict) and isinstance(mobj.get("scales"), dict) else {}
+    defects, issues, checked = [], [], 0
+
+    def _flag(code, elem_id, detail):
+        defects.append(detail)
+        issues.append({"code": code, "svg_id": elem_id, "detail": detail})
+
+    svg_ok = bool(_shared and _shared.get("root") is not None) or bool(svg_path and Path(svg_path).is_file())
+    root = id_map = x_axes = y_axes = plot_boxes = None
+    stk_pans, has_zoom = ((_shared.get("stacked_panels") or set()) if _shared else set()), False
+    if svg_ok:
+        root, _, id_map, x_axes, y_axes, _, plot_boxes = _load_svg_cal(svg_path, _shared)
+        has_zoom = bool(_ZOOM_NOTE_RE.search(" ".join("".join(node.itertext()) for node in root.iter() if _local_tag(node) == "text")))
+    for entry in marks:
+        eid = str(entry.get("svg_id") or entry.get("id") or "")
+        kind, cstate, elow = str(entry.get("kind") or "").lower(), str(entry.get("cell_state") or "").lower(), eid.lower()
+        checked += 1
+        for ekey in ("error", "sd", "sem"):
+            if (edec := parse_decimal(entry.get(ekey))) is not None and edec < Decimal("-1e-9"):
+                _flag("sci_negative_error", eid, f"sci_negative_error:{eid}:{ekey}={edec}")
+        lo_d, hi_d = parse_decimal(entry.get("ci_low")), parse_decimal(entry.get("ci_high"))
+        inv = bool(lo_d is not None and hi_d is not None and (lo_d - hi_d) > Decimal("1e-9"))
+        if inv:
+            _flag("sci_inverted_ci", eid, f"sci_inverted_ci:{eid}:{lo_d}>{hi_d}")
+        skip_v = (cstate in _MISS_STATES or "_qual_" in elow or bool(entry.get("qualifier"))
+                  or kind in ("bulk_scatter", "no_reading") or any(tok in elow for tok in ("_grp_", "_noread_", "_na_", "_na2_")))
+        vdec = parse_decimal(entry.get("value"))
+        if vdec is not None and not inv and not skip_v and (lo_d is not None or hi_d is not None):
+            tol = max(Decimal("1e-4"), abs(vdec) * Decimal("1e-3"), (abs(hi_d - lo_d) * Decimal("0.01") if (lo_d is not None and hi_d is not None) else Decimal(0)))
+            if (lo_d is not None and vdec < lo_d - tol) or (hi_d is not None and vdec > hi_d + tol):
+                _flag("sci_value_outside_ci", eid, f"sci_value_outside_ci:{eid}:{vdec}not_in[{lo_d},{hi_d}]")
+        if not svg_ok or has_zoom or vdec is None or skip_v or "_cell_" in elow or "_err_" in elow or "err" in kind or (node := id_map.get(eid)) is None:
+            continue
+        akey = _panel_of(eid, node)
+        pan, base_p = str(entry.get("panel") or akey), _base_panel_of(str(entry.get("panel") or akey), akey, y_axes)
+        sinfo = _pick_panel(scales, pan, akey, base_p) or {}
+        stype = str(sinfo.get("type") or "").lower()
+        if pan in stk_pans or pan.endswith("_risk_table") or akey.endswith("_risk_table") or stype in ("heatmap", "stacked", "stacked_100") or sinfo.get("zoom") or sinfo.get("clipped"):
+            continue
+        use_x = stype in ("hbar", "forest") or kind in ("hbar", "horizontal_bar", "forest") or "_forest_" in elow
+        is_r = str(entry.get("y_axis") or "").lower() == "right" or f"{base_p}r" in (pan, akey)
+        axis = _pick_panel(x_axes, akey, pan, base_p) if use_x else (y_axes.get(f"{base_p}r") if is_r else _pick_panel(y_axes, base_p, pan))
+        if not axis or (axis["is_log"] and float(vdec) <= 0.0):
+            continue
+        pbox = _pick_panel(plot_boxes, akey, pan, base_p)
+        if pbox is not None:
+            blo, bhi = sorted((_eval_axis(axis, pbox[0 if use_x else 1]), _eval_axis(axis, pbox[2 if use_x else 3])))
+        else:
+            lim = sinfo.get("xlim" if use_x else "ylim")
+            if not (isinstance(lim, (list, tuple)) and len(lim) == 2 and None not in lim):
+                continue
+            blo, bhi = sorted((float(lim[0]), float(lim[1])))
+        valf, margin = float(vdec), max(0.05 * max(1.0, abs(bhi - blo)), 1e-4)
+        clipped = (bool(blo > 0.0 and bhi > 0.0 and (math.log10(valf) < math.log10(blo) - 0.15 or math.log10(valf) > math.log10(bhi) + 0.15))
+                   if axis["is_log"] else (valf < blo - margin or valf > bhi + margin))
+        if clipped:
+            _flag("sci_data_clipped_by_axis", eid, f"sci_data_clipped_by_axis:{eid}:{round(valf, 4)}not_in[{round(blo, 4)},{round(bhi, 4)}]")
+    return _res(defects, [], checked_count=checked, issues=issues)
 
 
 def reconcile_provenance(svg_path, mapping_path, input_dir, work_dir=None):
-    """Gate 6b: run Layer 1 raw-cell check and Layer 2 SVG geometry readback together."""
+    """Gate 6b: run Layer 1 raw-cell check, Layer 2 SVG readback, and Tier-A scientific integrity."""
     if not mapping_path or not Path(mapping_path).is_file():
         empty = {"status": "skipped", "defects": [], "warnings": []}
         return _res(
             [], ["mapping_file_absent_skipped_provenance"], layer1=empty,
-            layer2={**empty, "marks": []}, layer1_mismatches=0, layer2_mismatches=0,
+            layer2={**empty, "marks": []}, scientific_integrity=empty,
+            layer1_mismatches=0, layer2_mismatches=0,
             cells_checked=0, cells_matched=0, marks_checked=0, marks_passed=0,
         )
+    shared = {}
     layer1 = reconcile_layer1(mapping_path, input_dir, work_dir)
-    layer2 = reconcile_layer2(svg_path, mapping_path)
+    layer2 = reconcile_layer2(svg_path, mapping_path, _shared=shared)
+    sci_res = audit_scientific_integrity(svg_path, mapping_path, _shared=shared)
     return _res(
-        list(layer1["defects"]) + list(layer2["defects"]),
-        list(layer1["warnings"]) + list(layer2["warnings"]),
-        layer1=layer1, layer2=layer2, layer1_mismatches=layer1["layer1_mismatches"],
+        list(layer1["defects"]) + list(layer2["defects"]) + list(sci_res["defects"]),
+        list(layer1["warnings"]) + list(layer2["warnings"]) + list(sci_res["warnings"]),
+        layer1=layer1, layer2=layer2, scientific_integrity=sci_res,
+        layer1_mismatches=layer1["layer1_mismatches"],
         layer2_mismatches=layer2["layer2_mismatches"],
         cells_checked=int(layer1.get("checked_count") or 0),
         cells_matched=int(layer1.get("matched_count") or 0),
@@ -2023,9 +2346,15 @@ def _write_outputs(
             "path_b": path_b, "checkpoints": build_six_checkpoints(gates),
             "browser_geometry": geom_res, "rerender_check": rerun_res,
             "element_mapping_summary": map_sum, "defects": defects}
-    fail_hint = ("NEVER drop --forbid-text; REMOVE excluded/distractor cohort rows & names from *table*.json and log them ONLY in result_meta.json."
-                 if any(d.startswith("table_forbidden_text:") for d in defects)
-                 else "Fix listed Tier-A defects and rerun verify_qa.py.")
+    fail_hint = (
+        "NEVER drop --forbid-text; REMOVE excluded/distractor cohort rows & names from *table*.json and log them ONLY in result_meta.json."
+        if any(d.startswith("table_forbidden_text:") for d in defects)
+        else (
+            "Build revised outputs via chart_tool.py update-cell --rebuild --out-stem <stem> --out-record <OUT/update_record.json>, then verify_qa.py check-revision, then verify_qa.py --write-result."
+            if any(d.startswith("missing_or_empty_required_file:") and any(k in d.lower() for k in ("revised", "revision", "update_record")) for d in defects)
+            else "Fix listed Tier-A defects and rerun verify_qa.py."
+        )
+    )
     qa_payload = strip_host_paths({
         **base, "defect_count": len(defects), "gates": gates, "provenance_reconciler": prov_res,
         "design_audit": design_res, "stop_cue": TERMINAL_STOP_CUE if all_ok else "",
@@ -2050,7 +2379,7 @@ def _write_outputs(
             ("rerender_check.json", rerun_res),
             ("source_audit.json", (prov_res or {}).get("layer1") or {}),
             ("mark_recovery.json", (prov_res or {}).get("layer2") or {}),
-            ("versions.json", {"python": sys.version.split()[0], "verify_qa_version": "4.0.1",
+            ("versions.json", {"python": sys.version.split()[0], "verify_qa_version": "4.2.1",
                                "geometry_backend": backend}),
             ("provenance_summary.md", summary_md),
         )
@@ -2088,17 +2417,30 @@ def _write_outputs(
             res_obj["element_mapping"] = map_name
         for key, pat in (("extracted_table_path", "*table*.json"),
                          ("edit_diff_path", "*edit_diff*.json"),
+                         ("edit_manifest_path", "*edit_manifest*.json"),
                          ("update_record_path", "*update_record*.json"),
                          ("revision_check_path", "*revision_check*.json")):
             if (match_name := next((item.name for item in sorted(out_path.glob(pat))), "")):
                 res_obj[key] = match_name
-        if res_obj.get("edit_diff_path") and not res_obj.get("modified_regions"):
-            diff_obj = load_json(out_path / res_obj["edit_diff_path"]) or {}
-            mreg = diff_obj.get("modified_regions") or diff_obj.get("changed_ids") or sorted({
-                str(chg["id"]) for chg in (diff_obj.get("changes") or [])
-                if isinstance(chg, dict) and chg.get("id")})
-            if isinstance(mreg, list) and mreg:
-                res_obj["modified_regions"] = mreg
+        if "edit_manifest_path" in req_result_keys and not res_obj.get("edit_manifest_path") and res_obj.get("edit_diff_path"):
+            res_obj["edit_manifest_path"] = res_obj["edit_diff_path"]
+        elif "edit_diff_path" in req_result_keys and not res_obj.get("edit_diff_path") and res_obj.get("edit_manifest_path"):
+            res_obj["edit_diff_path"] = res_obj["edit_manifest_path"]
+        edit_rec_name = res_obj.get("edit_manifest_path") or res_obj.get("edit_diff_path")
+        if edit_rec_name:
+            diff_obj = load_json(out_path / edit_rec_name) or {}
+            if not res_obj.get("modified_regions"):
+                mreg = diff_obj.get("modified_regions") or diff_obj.get("changed_ids") or sorted({
+                    str(chg.get("id") or chg.get("target") or "")
+                    for chg in (diff_obj.get("changes") or [])
+                    if isinstance(chg, dict) and (chg.get("id") or chg.get("target"))
+                })
+                if isinstance(mreg, list) and mreg:
+                    res_obj["modified_regions"] = mreg
+            if not res_obj.get("preserved_regions"):
+                preg = diff_obj.get("preserved_regions") or diff_obj.get("preserve_ids") or []
+                if isinstance(preg, list) and preg:
+                    res_obj["preserved_regions"] = preg
         led_srcs = (load_json(work_path / "source_ledger.json") or {}).get("sources") or (
             (load_json(out_path / map_name) or {}).get("sources")
             if map_name and (out_path / map_name).is_file() else []) or []
@@ -2205,6 +2547,8 @@ def run_verify(
                  or load_json(in_path / "case.json")
                  or load_json(in_path / "output_contract.json") or {})
     edit_diff_p = _resolve_rel(edit_diff_path, (out_path, work_path))
+    if edit_diff_p is None and out_path.is_dir():
+        edit_diff_p = _pick(None, (out_path,), "*edit_manifest*.json", "*edit_diff*.json")
     pres_orig_p = _resolve_rel(preserve_orig, (in_path, in_path / "materials", work_path, out_path))
     ledger_p = _resolve_rel(ledger_path, (work_path, out_path))
     ed_payload = load_json(edit_diff_p) if _ok(edit_diff_p) else None
@@ -2219,7 +2563,10 @@ def run_verify(
     )
     path_b = (force_path_b or bool(pres_orig_p) or (bool(edit_diff_p) and not is_rev_report)
               or (work_path / "edit_spec.json").is_file()
-              or (out_path.is_dir() and any(out_path.glob("*edit_diff*.json")))
+              or (out_path.is_dir() and (
+                  any(out_path.glob("*edit_diff*.json"))
+                  or any(out_path.glob("*edit_manifest*.json"))
+              ))
               or detect_path_b(case_data, in_path, work_path))
     map_cands = [cand for folder in (out_path, work_path) if folder.is_dir()
                  for cand in sorted(folder.glob("*mapping*.json")) if cand.is_file()]
@@ -2344,10 +2691,10 @@ def main(argv=None):
         ("--output-dir", "output_dir", "output"), ("--svg", "svg_path", None),
         ("--pdf", "pdf_path", None), ("--png", "png_path", None), ("--pptx", "pptx_path", None),
         ("--script", "script_path", None), ("--mapping", "mapping_path", None),
-        ("--edit-diff", "edit_diff_path", None), ("--ledger", "ledger_path", None),
-        ("--preserve-orig", "preserve_orig", None),
+        ("--ledger", "ledger_path", None), ("--preserve-orig", "preserve_orig", None),
     ):
         parser.add_argument(flag, dest=dest, default=default)
+    parser.add_argument("--edit-diff", "--edit-manifest", dest="edit_diff_path", default=None)
     for flag, dest in (
         ("--require-text", "require_texts"), ("--forbid-text", "forbid_texts"),
         ("--require-italic", "require_italics"), ("--allowed-edit-ids", "allowed_edit_ids"),

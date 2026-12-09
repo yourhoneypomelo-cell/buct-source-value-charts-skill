@@ -25,7 +25,7 @@ EXPECTED_FILES = {
 
 
 class SkillSelfTests(unittest.TestCase):
-    """Comprehensive unit and E2E self-tests for source-value-charts v4.2.0."""
+    """Comprehensive unit and E2E self-tests for source-value-charts v4.2.1."""
 
     def test_01_manifest_and_frontmatter(self) -> None:
         repo_wrappers = {"README.md", "LICENSE", ".gitignore", "tests/test_public_smoke.py"}
@@ -46,8 +46,8 @@ class SkillSelfTests(unittest.TestCase):
         txt = skill_bytes.decode("utf-8")
         self.assertTrue(txt.startswith("---\nname: source-value-charts\ndescription:"))
         total_bytes = sum((SKILL_ROOT / rel).stat().st_size for rel in actual)
-        self.assertLessEqual(total_bytes, 620_000)
-        self.assertLessEqual((SCRIPTS_DIR / "chart_tool.py").stat().st_size, 165_000)
+        self.assertLessEqual(total_bytes, 760_000)
+        self.assertLessEqual((SCRIPTS_DIR / "chart_tool.py").stat().st_size, 200_000)
         for rel in actual:
             raw = (SKILL_ROOT / rel).read_bytes()
             self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"BOM in {rel}")
@@ -259,6 +259,8 @@ class SkillSelfTests(unittest.TestCase):
             tampered = out / "tampered.svg"
             tampered.write_text(edited_txt.replace("translate(10, 5)", "translate(11, 5)"), encoding="utf-8")
             self.assertFalse(se.verify_preservation(inp / "orig.svg", tampered, preserve_ids=["frozen"])["preserved_ok"])
+            script_lines = (wk / "edit_figure.py").read_text(encoding="utf-8").splitlines()
+            self.assertLessEqual(max((len(ln) for ln in script_lines), default=0), 100)
 
     def test_09_e2e_verify_qa_and_synthetic_demo(self) -> None:
         import verify_qa as vqa

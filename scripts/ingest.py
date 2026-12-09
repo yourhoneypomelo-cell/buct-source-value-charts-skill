@@ -24,7 +24,7 @@ import statistics
 import subprocess
 import tempfile
 import zipfile
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
@@ -59,6 +59,8 @@ _SKIP = _META | frozenset("output_contract grading rubric scoring checks metadat
 _FKEYS = frozenset("file filename path required optional format description type mime".split())
 _T95 = (0.0, 12.7062, 4.3027, 3.1824, 2.7764, 2.5706, 2.4469, 2.3646, 2.3060)
 _SP = re.compile(r"\s+")
+_BEZIER_CMD = re.compile(r"[CcQqSsTt]")
+_ITALIC_STYLE = re.compile(r"font-style\s*:\s*(?:italic|oblique)", re.I)
 _EXT = re.compile(r"\.(?:svg|pdf|png|jpe?g|tiff?|pptx?|docx?|xlsx?|csv|tsv|json|txt)$", re.I)
 _NUM = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 _US = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$")
@@ -1124,20 +1126,72 @@ def _ingest_pdf(path, *, ocr_dpi=220, work_dir=None):
 
 
 def _ingest_svg(path):
-    """Inspect SVG dimensions, panels, groups, transforms, CSS rules, and text nodes."""
+    """Inspect SVG dimensions, defs, comments, PIs, Bezier paths, transforms, CSS, and texts."""
     text, codec = _decode_bytes(path.read_bytes())
+    comments, pis = [], []
+
+    def _add_comment(raw_comment):
+        cleaned = _SP.sub(" ", str(raw_comment or "")).strip()
+        if cleaned and len(comments) < 40 and cleaned[:160] not in comments:
+            comments.append(cleaned[:160])
+
+    def _add_pi(target_name, body_text):
+        target = str(target_name or "").strip()
+        if not target or target.lower() == "xml" or len(pis) >= 20:
+            return
+        body = _SP.sub(" ", str(body_text or "")).strip()
+        rendered = (f"<?{target} {body}?>" if body else f"<?{target}?>")[:160]
+        if rendered not in pis:
+            pis.append(rendered)
+
     if importlib.util.find_spec("lxml"):
         from lxml import etree
 
-        root = etree.fromstring(text.encode(),
-            parser=etree.XMLParser(resolve_entities=False, no_network=True, recover=True),
+        parser = etree.XMLParser(
+            resolve_entities=False, no_network=True, recover=True,
+            remove_comments=False, remove_pis=False,
         )
+        root = etree.parse(BytesIO(text.encode("utf-8")), parser=parser).getroot()
+        preceding = []
+        cursor = root.getprevious()
+        while cursor is not None:
+            preceding.append(cursor)
+            cursor = cursor.getprevious()
+        preceding.reverse()
+        trailing = []
+        cursor = root.getnext()
+        while cursor is not None:
+            trailing.append(cursor)
+            cursor = cursor.getnext()
+        for sibling in preceding:
+            if isinstance(sibling, etree._Comment):
+                _add_comment(sibling.text)
+            elif isinstance(sibling, etree._ProcessingInstruction):
+                _add_pi(sibling.target, sibling.text)
+        for node in root.iter():
+            if isinstance(node, etree._Comment):
+                _add_comment(node.text)
+            elif isinstance(node, etree._ProcessingInstruction):
+                _add_pi(node.target, node.text)
+        for sibling in trailing:
+            if isinstance(sibling, etree._Comment):
+                _add_comment(sibling.text)
+            elif isinstance(sibling, etree._ProcessingInstruction):
+                _add_pi(sibling.target, sibling.text)
     else:
         root = ElementTree.fromstring(text)
+        for raw_cmt in re.findall(r"<!--(.*?)-->", text, flags=re.S):
+            _add_comment(raw_cmt)
+        for pi_target, pi_body in re.findall(r"<\?([^\s?]+)(?:\s+(.*?))?\?>", text, flags=re.S):
+            _add_pi(pi_target, pi_body)
+
     samples = {
-        tag_name: [] for tag_name in ("rect", "path", "circle", "ellipse", "polyline", "text")}
+        tag_name: [] for tag_name in (
+            "rect", "path", "line", "circle", "ellipse", "polyline", "text",
+        )
+    }
     counts, panels, groups, texts, classes, raster = {}, [], [], [], set(), False
-    transforms, css_rules = [], []
+    transforms, css_rules, defs_ids, bezier_ids = [], [], [], []
     for elem in root.iter():
         if not isinstance(elem.tag, str):
             continue
@@ -1146,9 +1200,21 @@ def _ingest_svg(path):
         elem_id = (elem.attrib.get("id") or "").strip()
         classes.update((elem.attrib.get("class") or "").split())
         if local == "image" or any(
-            "data:image/" in str(value).lower() for value in elem.attrib.values()):
+            "data:image/" in str(value).lower() for value in elem.attrib.values()
+        ):
             raster = True
-        if local == "g" and len(transforms) < 12:
+        if local == "defs":
+            for child in elem.iter():
+                if child is elem or not isinstance(child.tag, str):
+                    continue
+                def_id = (child.attrib.get("id") or "").strip()
+                if def_id and def_id not in defs_ids and len(defs_ids) < 60:
+                    defs_ids.append(def_id)
+        if local == "path":
+            path_data = elem.attrib.get("d") or ""
+            if _BEZIER_CMD.search(path_data) and len(bezier_ids) < 60:
+                bezier_ids.append(elem_id or f"path_{counts['path']}")
+        if local == "g" and len(transforms) < 24:
             trans_text = _SP.sub(" ", elem.attrib.get("transform") or "").strip()
             y_base = elem.attrib.get("data-y-baseline")
             y_scale = elem.attrib.get("data-y-scale")
@@ -1162,30 +1228,48 @@ def _ingest_svg(path):
                     "id": elem_id or f"g_{counts['g']}",
                     "transform": f"{trans_text if is_non_id else 'id'}{scale_tag}"[:90],
                 })
-        elif local == "style" and len(css_rules) < 16:
+        elif local == "style" and len(css_rules) < 32:
             css_body = re.sub(r"/\*.*?\*/", "", "".join(elem.itertext()), flags=re.S)
             for selector_group, decl_text in re.findall(r"([^{}]+)\{([^{}]*)\}", css_body):
                 selector = _SP.sub(" ", selector_group).strip()
-                if selector and len(css_rules) < 16:
+                if selector and len(css_rules) < 32:
                     css_rules.append({
                         "selector": selector[:60],
                         "style": _SP.sub(" ", decl_text).strip()[:80],
                     })
         if elem_id:
-            if local == "g" and len(groups) < 40:
+            if local == "g" and len(groups) < 80:
                 groups.append(elem_id)
             if re.search(r"panel|subplot|fig", elem_id, re.I) and len(panels) < 30:
                 panels.append(elem_id)
-            if local in samples and len(samples[local]) < 12:
+            if local in samples and len(samples[local]) < 20:
                 samples[local].append(elem_id)
-        if local == "text" and len(texts) < 60:
+        if local == "text" and len(texts) < 500:
             label = _SP.sub(" ", "".join(elem.itertext())).strip()
             if label:
-                texts.append({"id": elem_id, "text": label[:100],
-                              "x": elem.attrib.get("x", ""), "y": elem.attrib.get("y", "")})
-    return {"encoding": codec, "viewBox": root.attrib.get("viewBox", ""),
+                has_italic_tspan = False
+                for sub_node in elem.iter():
+                    if sub_node is elem or not isinstance(sub_node.tag, str):
+                        continue
+                    if sub_node.tag.rsplit("}", 1)[-1].lower() == "tspan":
+                        fstyle = (sub_node.attrib.get("font-style") or "").strip().lower()
+                        sattr = sub_node.attrib.get("style") or ""
+                        if fstyle in ("italic", "oblique") or _ITALIC_STYLE.search(sattr):
+                            has_italic_tspan = True
+                            break
+                texts.append({
+                    "id": elem_id, "text": label[:120],
+                    "x": elem.attrib.get("x", ""), "y": elem.attrib.get("y", ""),
+                    "transform": _SP.sub(" ", elem.attrib.get("transform") or "").strip()[:90],
+                    "class": _SP.sub(" ", elem.attrib.get("class") or "").strip()[:60],
+                    "italic_tspan": has_italic_tspan,
+                })
+    return {
+        "encoding": codec, "viewBox": root.attrib.get("viewBox", ""),
         "width": root.attrib.get("width", ""), "height": root.attrib.get("height", ""),
-        "panel_ids": panels, "group_ids": groups, "transforms": transforms, "css_rules": css_rules,
+        "panel_ids": panels, "group_ids": groups, "transforms": transforms,
+        "css_rules": css_rules, "comments": comments, "pis": pis,
+        "defs_ids": defs_ids, "bezier_path_ids": bezier_ids,
         "element_counts": counts,
         "sample_ids": {tag_name: vals for tag_name, vals in samples.items() if vals},
         "text_items": texts, "css_classes": sorted(classes)[:40], "has_embedded_raster": raster,
@@ -1629,25 +1713,46 @@ def format_compact_stdout(
                     + (" [EMBEDDED_RASTER]" if info["has_embedded_raster"] else ""))
                 if info["panel_ids"]:
                     lines.append("PANELS: " + ", ".join(info["panel_ids"][:12]))
+                if info.get("defs_ids"):
+                    lines.append("DEFS: " + ", ".join(info["defs_ids"][:12]))
+                if info.get("bezier_path_ids"):
+                    lines.append("BEZIER: " + ", ".join(info["bezier_path_ids"][:12]))
+                if info.get("comments"):
+                    cmt_line = "; ".join(cmt[:60] for cmt in info["comments"][:6])
+                    lines.append("COMMENTS: " + cmt_line[:240])
+                if info.get("pis"):
+                    pi_line = "; ".join(pi_txt[:60] for pi_txt in info["pis"][:6])
+                    lines.append("PIS: " + pi_line[:240])
                 if info.get("transforms"):
                     trans_line = "; ".join(
-                        f"{entry['id']}={entry['transform']}" for entry in info["transforms"][:6]
+                        f"{entry['id']}={entry['transform']}" for entry in info["transforms"][:8]
                     )
-                    lines.append("TRANSFORMS: " + trans_line[:280])
+                    lines.append("TRANSFORMS: " + trans_line[:300])
                 if info.get("css_rules"):
+                    css_cap = 10 if tlim >= 600 else 6
                     css_line = "; ".join(
-                        f"{rule['selector']}{{{rule['style'][:56]}}}"
-                        for rule in info["css_rules"][:6]
+                        f"{rule['selector']}{{{rule['style'][:52]}}}"
+                        for rule in info["css_rules"][:css_cap]
                     )
-                    lines.append("CSS: " + css_line[:320])
+                    lines.append("CSS: " + css_line[:(420 if tlim >= 600 else 280)])
                 if info["sample_ids"]:
-                    sids = "; ".join(f"{tag_name}:{','.join(vals[:6])}"
+                    sid_cap = 10 if tlim >= 600 else 6
+                    sids = "; ".join(f"{tag_name}:{','.join(vals[:sid_cap])}"
                                      for tag_name, vals in info["sample_ids"].items())
-                    lines.append("IDS: " + sids)
+                    lines.append("IDS: " + sids[:(520 if tlim >= 600 else 320)])
                 if info["text_items"]:
-                    tstr = " | ".join(f"{record['id'] or 't'}={record['text'][:28]}"
-                                      for record in info["text_items"][:12])
-                    lines.append("TEXTS: " + tstr)
+                    txt_cap = 20 if tlim >= 600 else 12
+                    tparts = []
+                    for record in info["text_items"][:txt_cap]:
+                        ital_tag = "[i]" if record.get("italic_tspan") else ""
+                        tparts.append(f"{record['id'] or 't'}{ital_tag}={record['text'][:26]}")
+                    extra_txt = (
+                        f" (+{len(info['text_items']) - txt_cap} more)"
+                        if len(info["text_items"]) > txt_cap else ""
+                    )
+                    lines.append(
+                        "TEXTS: " + (" | ".join(tparts))[:(720 if tlim >= 600 else 380)] + extra_txt
+                    )
             elif kind in ("docx", "pptx"):
                 off = item["office"]
                 charts, notes = off.get("charts") or [], off.get("notes") or []
