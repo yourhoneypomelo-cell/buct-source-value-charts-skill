@@ -1,21 +1,33 @@
-# Publication Chart Patterns (`v4.0.0`)
+# Publication Chart Patterns (`v5.0-lite`)
 
-| Archetype | Use For | Avoid When | Encoding & Layout |
+## 1. Twelve-Archetype Matrix
+
+| Archetype | Use For | Avoid | `chart_kit.py` Encoding |
 | --- | --- | --- | --- |
-| **Bar / Grouped Bar** | Zero-anchored group comparisons | Truncated baseline / skewed raw data | Baseline `0`; `#64748B` neg. control; true `0.00` retained (`data-value="0.0"`); `sample_col` for nested replicates. |
-| **Horizontal Bar (`hbar`)** | Long category / pathway names | Ordered time series | Auto-wraps full labels in left margin (up to 45% width), centered beside bar; intact source text in mapping. |
-| **Line + CI / Schedule** | Time-course, dose kinetics | Unordered categories | Independent per-series `x`; `np.nan` gaps; `schedule` no-reading track (square=reported missing, circle=planned absence); `<LOD` hollow markers. |
-| **Scatter + OLS / Volcano** | Correlation, parity, differential omics | Heavy overplot without alpha | Supports `xerr`/`yerr`; `fit_ols: true` auto-places `r`/`R²`/`p`/`n` stats box + 95% CI ribbon; numeric-x provenance (`x_source_col`). |
-| **Box / Violin + Jitter** | Replicate spread (`n >= 5`) | `n <= 3` (plot dots) | Deterministic jitter; explicit whisker rule; matched `sharey` when comparable. |
-| **Heatmap (Wide or Long)** | Expression, Z-score, matrix | 1D vector | `pcolormesh()` (never rasterized); `TwoSlopeNorm(vcenter=center)` for asymmetric diverging limits; measured `0.0` vs hatched `reported_missing` vs dotted `absent_pair`; retains all-NA rows. |
-| **Forest** | OR / HR + 95% CI | Raw group means | Log-x (`refline=1.0`), summary diamond, aligned right text column. |
-| **Dual-Y / Custom** | Paired distinct units, bespoke/Office | Unrelated series | `twinx` matched ticks; use concise pure-Matplotlib or native Office chart editor when outside the 8 archetypes. |
+| **Bar+error** | Zero-anchored vs control | Skew/trunc | Base `0`; `#64748B` Control; `add_errorbars`, `annotate_stacked_above(halo=True)`. |
+| **Grouped/h-bar** | 2-factor, long labels | `>4` stacks | `plot_grouped_bars`; h-bar `>14` chars (`left=0.22..0.28`, `fit_hbar_labels(..., 26)`). |
+| **Line+CI** | Time/dose kinetics | Unordered | `np.nan` gaps; translucent CI band; keep missing tracks. |
+| **Scatter+OLS** | Correlation, parity | Overplot | `plot_scatter_ols`: CI->fit->dots; *r*, *R*², *p*, *n*. |
+| **Box/violin** | Replicates (`n>=5`) | `n<=3` | Hide fliers; `default_rng(0)` jitter; `summarize_nested_samples`. |
+| **Heatmap** | Matrix, z-score | 1D vector | `plot_heatmap`: `pcolormesh`, `TwoSlopeNorm(vcenter=0)`, hatched `NA`, dotted `absent`, `wcag_text_color`. |
+| **Volcano** | `log2FC` vs `-log10p` | `<15` rows | Dashed thresholds; vector scatter; haloed hits. |
+| **KM+risk** | Survival | Non-surv % | Censored `|` ticks; aligned shared-x `GridSpec` risk table. |
+| **Forest** | OR/HR + 95% CI | Raw means | Log-x ratios (`refline=1.0`, diff `0.0`); `left=0.22..0.30`. |
+| **ROC/PR** | Threshold trade-offs | 1 cutoff | Square aspect; chance line; AUC `[CI]` in legend. |
+| **Dual-Y** | Paired distinct units | Unrelated | `right=0.88`; right spine; color-match labels; ticks `>=7.5 pt`. |
+| **Spectra** | XRD/FTIR/NMR/CV | Coarse | Invert x (FTIR `cm⁻¹`, NMR `ppm`); stacked traces. |
 
-## Core Guardrails
+## 2. Ten Guardrails & Layout
 
-1. **Nested Replicates**: Pass `sample_col` when technical replicates belong to independent biological samples — never pool replicates flat as independent `n`.
-2. **Pre-Reported Intervals**: Pass `ci_low_col`/`ci_high_col`; a single blank bound keeps the observation visible without inventing an interval.
-3. **Zero vs. Missing vs. Qualified**: Plot true `0.0` on numeric scale; never impute `NA`/`NR`/`ND`; preserve `<LOD`/`>ULOD` bounds with explicit qualifier markers.
-4. **Long Labels & Legends**: Both `hbar` categories and right/bottom legends auto-wrap while preserving plotting area and exact source strings in `element_mapping.json`.
-5. **Typography & 16:9 Slide**: Editable `<text>` (`svg.fonttype="none"`), true `−` (`U+2212`), italic genes/species/*n*/*p*/*r*/*R*², `DejaVu Sans` for `U+2070..209F`; `chart_tool.py build-pptx` creates deterministic 16:9 slides (`word_wrap=True`, pinned `2000-01-01` ZIP timestamps).
-6. **Path B SVG Edit**: `svg_edit.py apply-edit --verify` locks `viewBox`, XML comments/PIs, ancestor CTMs, `preserve_ids`, and `allowed_edit_ids`.
+1. **Zero baseline & matched Y**: Anchor bars at `0`; match paired Y-axes (`MaxNLocator(nbins=5)`).
+2. **Floors & footnotes**: `top - bottom >= 0.50` (`h_fill >= 0.48`), body/ticks `>= 7.5 pt`, footnote `y >= 0.042` (`add_figure_footnote`, `>= 7.2 pt`), humanized `snake_case`.
+3. **H-bar wrap**: `fit_hbar_labels(ax, labels, style, max_chars=26)`; keep raw labels in mapping.
+4. **Nested samples**: `summarize_nested_samples(rows, group_col, sample_col, value_col, error="sem")`.
+5. **Diverging heatmap**: `vcenter=0.0` (`TwoSlopeNorm`), true `0.0` (`"0.00"`), hatched `NA`, dotted `absent`.
+6. **`<LOD` & gaps**: Never cast `<LOD`/`BLQ`/`ND` to `0`; log in `result_meta.json["uncertainty"]`.
+7. **Honest stats**: Label SD/SEM/95% CI/IQR + *n*; asymmetric `(lo, hi)` via `add_errorbars`; no invented *p*.
+8. **Colorblind-safe**: Okabe-Ito/NPG (`assign_series_colors`) + hatch; `#64748B` neg. control.
+9. **WCAG AA `4.5:1`**: `wcag_text_color()`, white pill on `"NA"`, white halo (`halo=True, zorder=6`).
+10. **Unicode & italics**: True `−` (`fmt_minus`), spaces around `=`/`<`/`±`, italic *n*/*p*/*r*/*R*²/genes/species (`draw_rich_text`), upright proteins/units, `DejaVu Sans` for `⁻`.
+- **Single (`89–120×75–100 mm`)**: `top=0.81, bottom=0.22, left=0.15, right=0.95`. **Multi**: 1-row (`175–185×100–112 mm`) `top=0.78, bottom=0.28, wspace=0.36` (`0.46` cbar); 2-row (`180×145–175 mm`) `top=0.87, bottom=0.16, hspace=0.44, wspace=0.38`.
+- **Path B / PPTX / Scope**: 9-op `svg_edit.py apply-edit`; `build_pptx_preview`. **No** stat selection, exp. design, or non-data schematics.

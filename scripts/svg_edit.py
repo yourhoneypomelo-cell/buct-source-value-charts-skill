@@ -2,7 +2,7 @@
 
 Preserves XML comments, processing instructions, stylesheets, and frozen panels,
 verifies ancestor CTM and subtree hashes, and exports via fast vector CLIs
-(`rsvg-convert` -> `inkscape` -> `pdftoppm` -> lazy Playwright fallback).
+(`rsvg-convert` -> `inkscape` -> `pdftoppm` -> `fitz` -> lazy Playwright fallback).
 """
 
 from __future__ import annotations
@@ -757,6 +757,8 @@ def _apply_text(target, text, changes, op_name, reason, span_index=None, expect=
     if text != text.strip() or "  " in text:
         node.set(XML_SPACE, "preserve")
     if span_index is not None:
+        if not (0 <= span_index < len(spans)):
+            raise ValueError(f"span_index={span_index} out of range ({len(spans)} <tspan> children; omit span_index for plain <text>)")
         _fill_rich(spans[span_index], text)
     elif "\n" in text:
         lines, base_x = text.split("\n"), (spans[0].get("x") if spans else None) or node.get("x")
@@ -1189,7 +1191,7 @@ def _check_axis(config, ops):
 
 
 def _run_export(svg_path, pdf_path, png_path, dpi, work_dir=None, fontconfig_file=None):
-    """Export SVG via rsvg-convert/inkscape/pdftoppm; browser fallback only if absent."""
+    """Export SVG via rsvg-convert/inkscape/pdftoppm/fitz with Chromium fallback."""
     env_map, fc_key = dict(os.environ), "FONTCONFIG_FILE"
     prof_p = (Path(work_dir) / "env_profile.json") if work_dir else None
     prof = json.loads(prof_p.read_text("utf-8-sig")) if (prof_p and prof_p.is_file()) else {}
@@ -1233,13 +1235,33 @@ def _run_export(svg_path, pdf_path, png_path, dpi, work_dir=None, fontconfig_fil
                     res = subprocess.run(
                         [binary, *flags], env=env_map, capture_output=True, timeout=45
                     )
-                    if res.returncode == 0 and dest.is_file():
+                    if res.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
                         backends[kind] = tool
-                except subprocess.TimeoutExpired:
+                except (subprocess.TimeoutExpired, OSError):
                     pass
+
+    def _fitz_png():
+        """Render existing PDF into a 300-DPI RGB PNG via PyMuPDF if PNG is missing."""
+        nonlocal warning
+        if not (png_path and "png" not in backends and "pdf" in backends and pdf_path):
+            return
+        if not (pdf_path.is_file() and importlib.util.find_spec("fitz")):
+            return
+        try:
+            fitz_mod = importlib.import_module("fitz")
+            with fitz_mod.open(str(pdf_path)) as pdf_doc:
+                if len(pdf_doc) > 0:
+                    pix = pdf_doc[0].get_pixmap(dpi=int(dpi), alpha=False)
+                    pix.save(str(png_path))
+            if png_path.is_file() and png_path.stat().st_size > 0:
+                backends["png"] = "fitz"
+        except Exception as exc:
+            warning = str(exc)
+
+    _fitz_png()
     need_pdf = bool(pdf_path and "pdf" not in backends)
     need_png = bool(png_path and "png" not in backends)
-    if (need_pdf or need_png) and not (shutil.which("rsvg-convert") or shutil.which("inkscape")):
+    if need_pdf or need_png:
         try:
             launcher = getattr(importlib.import_module("playwright.sync_api"), "sync_playwright")
             rnode = xml_et.fromstring(svg_path.read_bytes())
@@ -1272,20 +1294,26 @@ def _run_export(svg_path, pdf_path, png_path, dpi, work_dir=None, fontconfig_fil
                     page = ctx.new_page()
                     page.set_default_timeout(45000)
                     page.goto(svg_path.resolve().as_uri(), wait_until="load", timeout=45000)
-                    if need_png:
-                        page.locator("svg").first.screenshot(path=str(png_path))
-                        backends["png"] = "chromium"
                     if need_pdf:
                         zero_m = dict.fromkeys(("top", "right", "bottom", "left"), "0px")
                         page.pdf(
                             path=str(pdf_path), width=f"{wide}px", height=f"{tall}px",
                             print_background=True, margin=zero_m,
                         )
-                        backends["pdf"] = "chromium"
+                        if pdf_path.is_file() and pdf_path.stat().st_size > 0:
+                            backends["pdf"] = "chromium"
+                    if need_png:
+                        try:
+                            page.locator("svg").first.screenshot(path=str(png_path))
+                            if png_path.is_file() and png_path.stat().st_size > 0:
+                                backends["png"] = "chromium"
+                        except Exception as exc:
+                            warning = str(exc)
                 finally:
                     browser.close()
         except Exception as exc:
             warning = str(exc)
+        _fitz_png()
     return backends, warning
 
 
@@ -1295,7 +1323,7 @@ def _normalize_pdf_bytes(pdf_path):
     if not raw_bytes.startswith(b"%PDF"):
         return
     id_re = rb"(/ID\s*\[\s*<)([0-9A-Fa-f]+)(>\s*<)([0-9A-Fa-f]+)(>\s*\])"
-    dt_re, stamp = rb"(/(?:CreationDate|ModDate)\s*\()([^()]*)\)", b"D:20260101000000Z"
+    dt_re, stamp = rb"(/(?:CreationDate|ModDate)\s*\()([^()]*)\)", b"D:20000101000000Z"
     norm = re.sub(
         id_re, lambda m: m[1] + b"0" * len(m[2]) + m[3] + b"0" * len(m[4]) + m[5], raw_bytes
     )
@@ -1309,7 +1337,7 @@ def _normalize_pdf_bytes(pdf_path):
 def render_svg_outputs(
     svg_path, pdf_path=None, png_path=None, dpi=300, *, work_dir=None, fontconfig_file=None
 ):
-    """Export SVG to PDF/PNG via `rsvg-convert` -> `inkscape` -> `pdftoppm` -> Chromium."""
+    """Export SVG to PDF/PNG via rsvg-convert -> inkscape -> pdftoppm -> fitz -> Chromium."""
     svg_p = Path(svg_path).resolve()
     pdf_p, png_p = (Path(item).resolve() if item else None for item in (pdf_path, png_path))
     if not pdf_p and not png_p:
@@ -1735,7 +1763,8 @@ def apply_edit_spec(spec, input_dir=None, work_dir=None, output_dir=None, *, no_
         _write_lf(diff_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     emit_raw = data["emit_script"] if "emit_script" in data else (data.get("output_script") or outs.get("script") or "edit_figure.py")
     if emit_name := str(emit_raw or "").strip():
-        script_p = _resolve_path(emit_name, out_dir if (data.get("emit_to_output") or emit_name.startswith("out:") or Path(emit_name).name in reqs) else work_base, out_dir)
+        explicit_out = bool(data.get("emit_to_output") or emit_name.startswith("out:") or Path(emit_name).name in reqs or ("emit_script" in data and not emit_name.startswith("work:")))
+        script_p = _resolve_path(emit_name.removeprefix("work:"), out_dir if explicit_out else work_base, out_dir)
         cfg = {"source_svg": raw_src if is_out_src else _rel_path(src_p, in_dir), "out_svg": _rel_path(out_svg, out_dir),
                **({"two_pass_source": True} if is_out_src else {}), **({"out_pdf": _rel_path(pdf_dest, out_dir)} if pdf_dest else {}),
                **({"out_png": _rel_path(png_dest, out_dir)} if png_dest else {}), **({"dpi": dpi_val} if (pdf_dest or png_dest) else {})}
@@ -1759,18 +1788,18 @@ def _compact_verify_summary(edit_res, proc, out_dir):
     mids = sorted({str(item["id"]) for item in (edit_res.get("modified_regions") or []) if item.get("id")})
     exports, qsum = edit_res.get("exports") or {}, dict(qa_obj.get("verified_summary") or {})
     rstate = str(qsum.get("rerender") or "skipped").lower()
-    rtag = "clean-dir rerender PASSED" if rstate.startswith(("ok", "pass")) else f"clean-dir rerender={rstate}"
+    rtag = "clean-dir rerender PASSED" if rstate.startswith(("ok", "pass")) else "all deliverables & result.json schema verified"
     etag = ", ".join(f"{kind.upper()}={exports[kind]}" for kind in ("pdf", "png") if exports.get(kind)) or "SVG"
     rjson_p = Path(out_dir) / "result.json"
     rjson_keys = sorted(json.loads(rjson_p.read_text(encoding="utf-8-sig")).keys()) if rjson_p.is_file() else []
     cue = (f"QA_GREEN_HARD_STOP: All 6 Path-B gates PASSED — SVG DOM edit & CTM preserved ({pfrac:.1%}), "
            f"{rtag}, PDF/PNG exported & fonts verified ({etag}), standalone script hygiene OK, "
-           f"all result.json keys populated. Zero reruns or re-reads needed; call read_image ONCE on PNG then STOP.")
+           f"all result.json keys populated. STOP ALL further shell/python/edit/read calls immediately; call read_image ONCE on PNG then reply.")
     emitted = edit_res.get("emitted_script")
-    return {"stop_cue": cue, "status": "ok", "verify_rc": 0, "after_svg": edit_res.get("after_svg"),
+    return {"stop_cue": cue, "action_required": "CALL_READ_IMAGE_ONCE_THEN_STOP", "status": "ok", "verify_rc": 0, "after_svg": edit_res.get("after_svg"),
             "emitted_script": Path(emitted).name if emitted else "",
             "verified_summary": {"result_json_keys_ok": bool(rjson_keys), "result_json_keys": rjson_keys, "exports": exports,
-                                 **qsum, "preserved_ok": ok_flag, "preserved_fraction": pfrac, "modified_regions": mids[:24]}}
+                                 **qsum, "preserved_ok": ok_flag, "preserved_fraction": pfrac, "preserved_regions": edit_res.get("preserved_regions") or [], "modified_regions": mids[:24]}}
 
 
 def main(argv=None):

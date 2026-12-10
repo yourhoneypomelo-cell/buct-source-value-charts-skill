@@ -30,13 +30,14 @@ class PublicSkillSmokeTests(unittest.TestCase):
             "GITHUB_URL.txt",
             "LICENSE.txt",
             "scripts/ingest.py",
-            "scripts/chart_tool.py",
-            "scripts/codegen.py",
+            "scripts/chart_kit.py",
             "scripts/svg_edit.py",
             "scripts/verify_qa.py",
             "references/journal_styles.json",
             "references/method.md",
             "references/chart_patterns.md",
+            "examples/synthetic_minimal_example.md",
+            "examples/synthetic_table.json",
             "examples/run_synthetic_example.py",
             "tests/test_skill_selftest.py",
         ):
@@ -49,12 +50,16 @@ class PublicSkillSmokeTests(unittest.TestCase):
         )
         self.assertIsNotNone(mm, "SKILL.md missing Bundled Files Manifest section")
         manifest_paths = re.findall(r"^\|\s*`([^`]+)`\s*\|", mm.group(1), re.MULTILINE)
-        self.assertEqual(len(manifest_paths), 13, f"Unexpected manifest: {manifest_paths}")
+        self.assertEqual(len(manifest_paths), 14, f"Unexpected manifest: {manifest_paths}")
         for mrel in manifest_paths:
             self.assertTrue((SKILL_ROOT / mrel).is_file(), f"Missing manifest file {mrel}")
 
     def test_02_end_to_end_synthetic_chart_and_6gate_verify(self) -> None:
-        import chart_tool as ct
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import chart_kit as ck
         import svg_edit as se
 
         with tempfile.TemporaryDirectory(prefix="svc_pub_smoke_") as td:
@@ -86,29 +91,54 @@ class PublicSkillSmokeTests(unittest.TestCase):
             )
             self.assertTrue((work / "source_ledger.json").is_file(), p1.stdout)
 
-            spec = {
-                "case_id": "public_smoke_case", "preset": "nature_double",
-                "width_mm": 180.0, "height_mm": 85.0, "grid": [1, 2],
-                "title": "Cohort Response in *Genus species* (*n* = 6)",
-                "outputs": {"svg": "fig.svg", "pdf": "fig.pdf", "png": "fig.png", "script": "build.py", "mapping": "element_mapping.json"},
-                "panels": [
-                    {
-                        "id": "panel_a", "label": "A", "type": "bar", "title": "Cohort Response",
-                        "ylabel": "Response (a.u.)", "categories": ["Control", "Treatment", "Zero", "Missing"],
-                        "series": [{"name": "Mean", "values": [10.0, 18.5, 0.0, None], "err": [0.8, 1.2, None, None], "source_file": "materials/cohort.csv", "source_col": "mean", "source_rows": [2, 3, 4, 5]}],
-                        "sig_brackets": [{"x0": 0, "x1": 1, "p": 0.002}],
-                    },
-                    {
-                        "id": "panel_b", "label": "B", "type": "line", "title": "Secondary View",
-                        "xlabel": "Dose", "ylabel": "Fold Change", "categories": ["0", "1", "2"],
-                        "series": [{"name": "Series A", "values": [1.0, 2.2, 3.8]}],
-                    },
-                ],
-            }
-            spec_p = work / "chart_spec.json"
-            spec_p.write_text(json.dumps(spec), encoding="utf-8")
-            summ = ct.run_build(spec_p, inp, work, out, verify=True, skip_browser=True, require_italic=["Genus species"], skip_rerender=True)
-            self.assertEqual(int(summ.get("verify_rc", 0)), 0, f"chart_tool run --verify failed: {summ}")
+            style = ck.setup_journal_style("nature_double", cjk=False, work_dir=work, dpi=300, width_mm=180.0, height_mm=100.0)
+            fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=style["figsize_in"])
+            fig.subplots_adjust(left=0.12, right=0.96, top=0.78, bottom=0.28, wspace=0.38)
+            ck.apply_axes_style(ax_l, style, title="Cohort Response", xlabel="Group", ylabel="Response (a.u.)", panel_label="A", panel_id="panel_a")
+            _, marks_l = ck.plot_grouped_bars(
+                ax_l,
+                ["Control", "Treatment", "Zero", "Missing"],
+                {"Mean": [10.0, 18.5, 0.0, None]},
+                style,
+                yerr={"Mean": [0.8, 1.2, None, None]},
+                source_file="materials/cohort.csv",
+                source_col="mean",
+                source_rows=[2, 3, 4, 5],
+                panel_id="panel_a",
+                prefix="bar_a",
+            )
+            ck.add_sig_bracket(ax_l, 0, 1, 20.5, 0.002, style)
+            ck.apply_axes_style(ax_r, style, title="Secondary View", xlabel="Dose", ylabel="Fold Change", panel_label="B", panel_id="panel_b")
+            _, marks_r = ck.plot_lines_ci(
+                ax_r,
+                [0, 1, 2],
+                {"Series A": [1.0, 2.2, 3.8]},
+                style,
+                x_labels=["0", "1", "2"],
+                panel_id="panel_b",
+                prefix="pt_b",
+            )
+            fig.text(0.5, 0.94, "Cohort Response Summary", ha="center", va="center", fontsize=11.5, fontweight="bold")
+            ck.draw_rich_text(fig, 0.5, 0.88, "*Genus species* (*n* = 6; *p* = 0.002)", style, fontsize=8.5, color="#475569", ha="center", va="center")
+            ck.add_figure_footnote(fig, "Source: materials/cohort.csv (Mean ± SD).", style, y=0.042)
+            ck.save_clean_svg(
+                fig,
+                out / "fig.svg",
+                mapping={"marks": marks_l + marks_r},
+                mapping_path=out / "element_mapping.json",
+                pdf_path=out / "fig.pdf",
+                png_path=out / "fig.png",
+                dpi=300,
+                style=style,
+                input_dir=inp,
+            )
+            plt.close(fig)
+            (out / "build.py").write_text('#!/usr/bin/env python3\n"""Synthetic public smoke build script."""\nstatus_msg = "ok"\n', encoding="utf-8")
+            p2 = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "verify_qa.py"), "--input-dir", str(inp), "--work-dir", str(work), "--output-dir", str(out), "--ledger", str(work / "source_ledger.json"), "--require-italic", "Genus species", "--skip-rerender", "--skip-browser", "--write-result"],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(p2.returncode, 0, f"verify_qa failed: {p2.stdout}\n{p2.stderr}")
 
             orig_svg = inp / "orig.svg"
             orig_svg.write_text(
